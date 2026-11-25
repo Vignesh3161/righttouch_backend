@@ -13,6 +13,20 @@ import {
   technicianGetMyRefundsInternal,
 } from "../Services/complaintService.js";
 
+import {
+  getPenaltyPolicy,
+  setPenaltyPolicy,
+} from "../Services/penaltyPolicyService.js";
+import {
+  recommendPostCompletionPenalty,
+  approvePostCompletionPenalty,
+  rejectPostCompletionPenalty,
+  waivePostCompletionPenalty,
+  recommendPenaltyReversal,
+  approvePenaltyReversal,
+  rejectPenaltyReversal,
+} from "../Services/penaltyWalletService.js";
+import { rupeesToPaise } from "../Utils/money.js";
 import { ok, fail } from "../Utils/apiResponse.js";
 
 export const customerCreateReport = async (req, res) => {
@@ -184,5 +198,162 @@ export const technicianGetMyRefunds = async (req, res) => {
     return ok(res, 200, "Your refund/clawback history", { refunds });
   } catch (e) {
     return fail(res, 500, e.message);
+  }
+};
+
+export const adminGetPenaltyPolicy = async (req, res) => {
+  try {
+    const policy = await getPenaltyPolicy();
+    return ok(res, 200, "Penalty policy", { policy });
+  } catch (e) {
+    return fail(res, e.statusCode || 500, e.message);
+  }
+};
+
+export const ownerUpdatePenaltyPolicy = async (req, res) => {
+  try {
+    const { amountPaise, amount } = req.body || {};
+    const resolvedPaise =
+      amountPaise !== undefined && amountPaise !== null
+        ? Math.round(Number(amountPaise))
+        : rupeesToPaise(amount);
+
+    if (!Number.isFinite(resolvedPaise)) {
+      return fail(res, 400, "amountPaise must be a positive integer");
+    }
+
+    const policy = await setPenaltyPolicy({
+      amountPaise: resolvedPaise,
+      adminUser: req.user,
+    });
+    return ok(res, 200, "Penalty policy updated", { policy });
+  } catch (e) {
+    return fail(res, e.statusCode || 500, e.message);
+  }
+};
+
+export const adminRecommendComplaintPenalty = async (req, res) => {
+  try {
+    const { note } = req.body || {};
+    const { report, noChange } = await recommendPostCompletionPenalty({
+      reportId: req.params.id,
+      note,
+      adminUser: req.user,
+    });
+    return ok(
+      res,
+      200,
+      noChange ? "Penalty recommendation already pending" : "Penalty recommended for Owner approval",
+      { report }
+    );
+  } catch (e) {
+    return fail(res, e.statusCode || 500, e.message);
+  }
+};
+
+export const ownerApproveComplaintPenalty = async (req, res) => {
+  try {
+    const { note } = req.body || {};
+    const result = await approvePostCompletionPenalty({
+      reportId: req.params.id,
+      note,
+      adminUser: req.user,
+    });
+    return ok(
+      res,
+      200,
+      result.noChange ? "Penalty already applied" : "Penalty applied",
+      {
+        report: result.report,
+        availableDebitedPaise: result.availableDebitedPaise || 0,
+        duesAddedPaise: result.duesAddedPaise || 0,
+      }
+    );
+  } catch (e) {
+    return fail(res, e.statusCode || 500, e.message);
+  }
+};
+
+export const ownerRejectComplaintPenalty = async (req, res) => {
+  try {
+    const { note } = req.body || {};
+    const { report, noChange } = await rejectPostCompletionPenalty({
+      reportId: req.params.id,
+      note,
+      adminUser: req.user,
+    });
+    return ok(res, 200, noChange ? "Penalty already rejected" : "Penalty rejected", {
+      report,
+    });
+  } catch (e) {
+    return fail(res, e.statusCode || 500, e.message);
+  }
+};
+
+export const ownerWaiveComplaintPenalty = async (req, res) => {
+  try {
+    const { note } = req.body || {};
+    const { report, noChange } = await waivePostCompletionPenalty({
+      reportId: req.params.id,
+      note,
+      adminUser: req.user,
+    });
+    return ok(res, 200, noChange ? "Penalty already waived" : "Penalty waived", {
+      report,
+    });
+  } catch (e) {
+    return fail(res, e.statusCode || 500, e.message);
+  }
+};
+
+export const adminRecommendComplaintPenaltyReversal = async (req, res) => {
+  try {
+    const { amountPaise, amountRupees, note } = req.body || {};
+    const parsedAmountPaise = amountPaise != null
+      ? amountPaise
+      : (amountRupees != null ? rupeesToPaise(amountRupees) : null);
+
+    const { report } = await recommendPenaltyReversal({
+      reportId: req.params.id,
+      amountPaise: parsedAmountPaise,
+      note,
+      adminUser: req.user,
+    });
+    return ok(res, 200, "Penalty reversal recommended for Owner approval", { report });
+  } catch (e) {
+    return fail(res, e.statusCode || 500, e.message);
+  }
+};
+
+export const ownerApproveComplaintPenaltyReversal = async (req, res) => {
+  try {
+    const { amountPaise, amountRupees, note } = req.body || {};
+    const parsedAmountPaise = amountPaise != null
+      ? amountPaise
+      : (amountRupees != null ? rupeesToPaise(amountRupees) : null);
+
+    const result = await approvePenaltyReversal({
+      reportId: req.params.id,
+      amountPaise: parsedAmountPaise,
+      note,
+      adminUser: req.user,
+    });
+    return ok(res, 200, "Penalty reversal approved and credited", result);
+  } catch (e) {
+    return fail(res, e.statusCode || 500, e.message);
+  }
+};
+
+export const ownerRejectComplaintPenaltyReversal = async (req, res) => {
+  try {
+    const { note } = req.body || {};
+    const { report } = await rejectPenaltyReversal({
+      reportId: req.params.id,
+      note,
+      adminUser: req.user,
+    });
+    return ok(res, 200, "Penalty reversal recommendation rejected", { report });
+  } catch (e) {
+    return fail(res, e.statusCode || 500, e.message);
   }
 };

@@ -1,0 +1,1386 @@
+import mongoose from "mongoose";
+import ServiceBooking from "../Schemas/ServiceBooking.js";
+import TechnicianProfile from "../Schemas/TechnicianProfile.js";
+import TechnicianKyc from "../Schemas/TechnicianKYC.js";
+import TechnicianSlot from "../Schemas/TechnicianSlot.js";
+import TechnicianBookingOffer from "../Schemas/TechnicianBookingOffer.js";
+import User from "../Schemas/User.js";
+import { writeAuditLog } from "../Utils/audit.js";
+import { emitJobsChanged, notifyCustomerJobAccepted } from "../Utils/sendNotification.js";
+import { getSlotForTime, startOfBusinessDayUtc } from "../Utils/slots.js";
+import {
+  isScheduledPoolClaimable,
+  isScheduledPoolBooking,
+} from "../Utils/scheduledPoolConfig.js";
+import {
+  checkTechnicianEligibility,
+  getAllowedDistrictIds,
+  getAllowedZoneIds,
+  getTechnicianOrigin,
+} from "./technicianEligibilityService.js";
+import { evaluateJobFeasibility, loadCommittedQueues } from "../Utils/technicianMatching.js";
+import {
+  confirmScheduledSlot,
+  confirmSlotCapacity,
+  releaseScheduledSlot,
+} from "./slotCapacityService.js";
+
+const DISPATCH_LOCK_MS = 10000;
+
+const httpError = (statusCode, message, code = undefined) => {
+  const error = new Error(message);
+  error.statusCode = statusCode;
+  if (code) error.code = code;
+  return error;
+};
+
+const technicianServiceIds = (technician) =>
+  (technician?.skills || [])
+    .map((skill) => skill?.serviceId?._id || skill?.serviceId)
+    .filter(Boolean);
+
+const poolListFilter = (now) => ({
+  bookingType: "schedule",
+  status: { $in: ["pending", "broadcasted"] },
+  technicianId: null,
+  scheduledAt: { $gt: now },
+  "scheduledPool.enabled": true,
+  "scheduledPool.overdueAt": null,
+  "scheduledPool.adminReviewStatus": "none",
+});
+
+const publicPoolJob = (booking, eligibility, now) => {
+  const service = booking.serviceId || {};
+  const distanceMeters = eligibility?.details?.distanceMeters;
+  return {
+    bookingId: booking._id,
+    serviceId: service._id || booking.serviceId,
+    serviceName: service.serviceName || "Service",
+    description: service.description || null,
+    durationMinutes: booking.estimatedDurationMinutes || service.durationMinutes || 60,
+    scheduledAt: booking.scheduledAt,
+    scheduledDateLocal: booking.scheduledDateLocal || null,
+    scheduledTimeLocal: booking.scheduledTimeLocal || null,
+    slotKey: booking.slotKey || null,
+    slotValue: booking.slotValue || null,
+    slotLabel: booking.slotLabel || null,
+    slotStartAt: booking.slotStartAt || null,
+    slotEndAt: booking.slotEndAt || null,
+    serviceArea: booking.addressSnapshot?.locality || booking.addressSnapshot?.city || null,
+    distanceMeters: distanceMeters != null ? Math.round(distanceMeters) : null,
+    distanceKm: distanceMeters != null ? Number((distanceMeters / 1000).toFixed(1)) : null,
+    technicianAmount: Number(service.technicianAmount ?? booking.technicianAmount ?? 0),
+    escalationAt: booking.scheduledPool?.escalationAt || null,
+    isEscalated: booking.scheduledPool?.adminReviewStatus === "open",
+    claimable: isScheduledPoolClaimable(booking, now),
+  };
+};
+
+/**
+ * Technician-facing single job details. Privacy-safe: omits customer mobile,
+ * customer name, and exact address coordinates until a claim is successful.
+ */
+export const getScheduledPoolJobDetails = async ({
+  bookingId,
+  technicianProfileId,
+  now = new Date(),
+}) => {
+  const candidate = await ServiceBooking.findById(bookingId)
+    .populate({ path: "serviceId", select: "serviceName durationMinutes technicianAmount description" })
+    .lean();
+  if (!candidate) throw httpError(404, "Booking not found", "BOOKING_NOT_FOUND");
+  assertPoolClaimWindow(candidate, now);
+
+  const technician = await TechnicianProfile.findById(technicianProfileId)
+    .select("location locationUpdatedAt serviceBaseLocation availability skills serviceRadiusKm enabledDistrictIds allowedCityIds enabledCityZoneIds workStatus profileComplete trainingCompleted")
+    .lean();
+  if (!technician) throw httpError(404, "Technician profile not found", "TECHNICIAN_NOT_FOUND");
+
+  const [kyc, eligibility] = await Promise.all([
+    TechnicianKyc.findOne({ technicianId: technicianProfileId })
+      .select("verificationStatus bankVerified bankVerificationStatus kycVerified")
+      .lean(),
+    checkTechnicianEligibility({
+      technician,
+      booking: candidate,
+      mode: "FETCH",
+    }),
+  ]);
+
+  if (!eligibility.eligible) {
+    throw httpError(403, "You are not eligible to view this job.", "NOT_ELIGIBLE");
+  }
+
+  return publicPoolJob(candidate, eligibility, now);
+};
+
+/**
+ * Technician records a decline for a pooled job. Leaves the job in the pool
+ * for other technicians; records the decline in offer/audit history.
+ */
+export const declineScheduledPoolJob = async ({
+  bookingId,
+  technicianProfileId,
+  reason = "declined_by_technician",
+  now = new Date(),
+}) => {
+  const booking = await ServiceBooking.findById(bookingId)
+    .select("bookingType status scheduledPool")
+    .lean();
+  if (!booking) throw httpError(404, "Booking not found", "BOOKING_NOT_FOUND");
+  if (!isScheduledPoolBooking(booking)) {
+    throw httpError(409, "This booking is not in the scheduled job pool.", "NOT_POOL_BOOKING");
+  }
+
+  await TechnicianBookingOffer.findOneAndUpdate(
+    { bookingId, technicianId: technicianProfileId },
+    {
+      $set: {
+        decision: "declined",
+        rejectReason: String(reason || "declined_by_technician"),
+        respondedAt: now,
+      },
+      $setOnInsert: {
+        offeredAt: now,
+        channel: "broadcast",
+      },
+    },
+    { upsert: true, new: true }
+  );
+
+  return { success: true, message: "Job declined" };
+};
+
+/**
+ * Technician-facing pool list. Deliberately excludes customer identity and the
+ * exact address; those are only revealed after a successful claim.
+ */
+export const listScheduledPoolJobs = async ({ technicianProfileId, now = new Date() }) => {
+  const technician = await TechnicianProfile.findById(technicianProfileId)
+    .select("location locationUpdatedAt serviceBaseLocation availability skills serviceRadiusKm enabledDistrictIds allowedCityIds enabledCityZoneIds notificationPreferences workStatus profileComplete trainingCompleted")
+    .lean();
+  if (!technician) return [];
+
+  const serviceIds = technicianServiceIds(technician);
+  if (serviceIds.length === 0) return [];
+
+  const query = poolListFilter(now);
+  query.serviceId = { $in: serviceIds };
+
+  const allowedZones = getAllowedZoneIds(technician);
+  const allowedDistricts = getAllowedDistrictIds(technician);
+  if (allowedZones.length > 0) {
+    query.cityZoneId = { $in: allowedZones };
+  } else if (allowedDistricts.length > 0) {
+    query.districtId = { $in: allowedDistricts };
+  } else {
+    return [];
+  }
+
+  const [kyc, bookings] = await Promise.all([
+    TechnicianKyc.findOne({ technicianId: technicianProfileId })
+      .select("verificationStatus bankVerified bankVerificationStatus kycVerified")
+      .lean(),
+    ServiceBooking.find(query)
+      .populate({ path: "serviceId", select: "serviceName durationMinutes technicianAmount" })
+      .sort({ scheduledAt: 1 })
+      .limit(100)
+      .lean(),
+  ]);
+
+  const jobs = [];
+  for (const booking of bookings) {
+    const eligibility = await checkTechnicianEligibility({
+      technician,
+      booking,
+      mode: "FETCH",
+      context: { technicianKyc: kyc },
+    });
+    if (!eligibility.eligible) continue;
+    jobs.push(publicPoolJob(booking, eligibility, now));
+  }
+  return jobs.slice(0, 50);
+};
+
+const assertPoolClaimWindow = (booking, now) => {
+  if (!isScheduledPoolBooking(booking)) {
+    throw httpError(409, "This booking is not in the scheduled job pool.", "NOT_POOL_BOOKING");
+  }
+  if (booking.technicianId || !["pending", "broadcasted"].includes(booking.status)) {
+    throw httpError(409, "This scheduled job has already been claimed.", "POOL_ALREADY_CLAIMED");
+  }
+  if (booking.scheduledPool?.adminReviewStatus === "closed") {
+    throw httpError(409, "This scheduled job is no longer available.", "POOL_CLOSED");
+  }
+  if (booking.scheduledPool?.adminReviewStatus === "open") {
+    throw httpError(409, "This scheduled job is currently under admin review.", "POOL_UNDER_REVIEW");
+  }
+  if (!isScheduledPoolClaimable(booking, now)) {
+    throw httpError(409, "This scheduled job is no longer available.", "POOL_NOT_CLAIMABLE");
+  }
+};
+
+const ensureQueueFeasible = ({ candidate, queue, technician }) => {
+  const candidateSlot = candidate.slotKey
+    ? { slotKey: candidate.slotKey }
+    : getSlotForTime(candidate.scheduledAt);
+  if (!candidateSlot?.slotKey) {
+    throw httpError(409, "This scheduled booking has no valid slot. Please refresh and try again.", "SLOT_MISSING");
+  }
+
+  const techLocation = getTechnicianOrigin(technician, "schedule")?.location || null;
+  const feasibility = evaluateJobFeasibility({
+    techLocation,
+    candidateJob: candidate,
+    queue,
+  });
+  if (!feasibility.feasible) {
+    const message = feasibility.reason === "slot_conflict"
+      ? "You already have a scheduled job in this slot."
+      : "This time slot conflicts with an appointment you already accepted.";
+    throw httpError(409, message, feasibility.reason || "SLOT_CONFLICT");
+  }
+
+  const dayStart = startOfBusinessDayUtc(new Date(candidate.scheduledAt));
+  const dayEnd = new Date(dayStart.getTime() + 24 * 60 * 60 * 1000);
+  const scheduledToday = (queue?.slots || []).filter((slot) => {
+    const start = new Date(slot.slotStartAt).getTime();
+    return start >= dayStart.getTime() && start < dayEnd.getTime();
+  }).length;
+  const maxDaily = technician?.notificationPreferences?.maxScheduledJobsPerDay ?? 3;
+  if (scheduledToday >= maxDaily) {
+    throw httpError(
+      409,
+      `You have reached your daily scheduled job limit (${maxDaily}).`,
+      "DAILY_SCHEDULED_CAP"
+    );
+  }
+};
+
+const assertNoActiveImmediateJob = async (technicianProfileId) => {
+  const activeJob = await ServiceBooking.findOne({
+    technicianId: technicianProfileId,
+    $or: [
+      { status: { $in: ["on_the_way", "reached", "in_progress"] } },
+      { status: { $in: ["accepted", "ACCEPTED"] }, bookingType: "instant" },
+    ],
+  }).select("_id status bookingType");
+  if (activeJob) {
+    throw httpError(
+      409,
+      activeJob.status === "ACCEPTED" || activeJob.status === "accepted"
+        ? "Please start travel for your current job before accepting a new one."
+        : "Please complete your current job before accepting a new one.",
+      "ACTIVE_JOB"
+    );
+  }
+};
+
+const createDirectSlotForLegacyHold = async ({
+  booking,
+  technicianId,
+  slot,
+  session,
+}) => {
+  await TechnicianSlot.create(
+    [
+      {
+        technicianId,
+        bookingId: booking._id,
+        slotKey: slot.slotKey,
+        slotStartAt: slot.slotStartAt,
+        slotEndAt: slot.slotEndAt,
+        role: "primary",
+        active: true,
+        source: "booking",
+      },
+    ],
+    { session }
+  );
+};
+
+/**
+ * Atomic technician claim for a pooled scheduled booking. The per-technician
+ * dispatch mutex serializes the same technician's concurrent claims; the
+ * TechnicianSlot unique index is the final cross-booking guard.
+ */
+export const claimScheduledPoolBooking = async ({
+  bookingId,
+  technicianProfileId,
+  io = null,
+  now = new Date(),
+}) => {
+  const candidate = await ServiceBooking.findById(bookingId)
+    .select("bookingType scheduledAt slotKey slotValue slotLabel slotStartAt slotEndAt location status autoCancelAt assignmentAttempts serviceId districtId cityZoneId technicianId estimatedDurationMinutes scheduledPool")
+    .lean();
+  if (!candidate) throw httpError(404, "Booking not found", "BOOKING_NOT_FOUND");
+  assertPoolClaimWindow(candidate, now);
+  await assertNoActiveImmediateJob(technicianProfileId);
+
+  const technician = await TechnicianProfile.findById(technicianProfileId)
+    .select("userId location locationUpdatedAt serviceBaseLocation availability notificationPreferences skills serviceRadiusKm enabledDistrictIds allowedCityIds enabledCityZoneIds workStatus profileComplete trainingCompleted")
+    .lean();
+  if (!technician) throw httpError(404, "Technician profile not found", "TECHNICIAN_NOT_FOUND");
+
+  const [queueMap, eligibility] = await Promise.all([
+    loadCommittedQueues([technicianProfileId]),
+    checkTechnicianEligibility({ technician, booking: candidate, mode: "ACCEPT" }),
+  ]);
+  if (!eligibility.eligible) {
+    throw httpError(403, "You are no longer eligible to claim this job.", "NOT_ELIGIBLE");
+  }
+  ensureQueueFeasible({
+    candidate,
+    queue: queueMap.get(String(technicianProfileId)),
+    technician,
+  });
+
+  const dispatchLockAt = new Date(Date.now() + DISPATCH_LOCK_MS);
+  const locked = await TechnicianProfile.findOneAndUpdate(
+    {
+      _id: technicianProfileId,
+      $or: [
+        { dispatchLockUntil: null },
+        { dispatchLockUntil: { $lte: new Date() } },
+      ],
+    },
+    { $set: { dispatchLockUntil: dispatchLockAt } },
+    { new: true, projection: { _id: 1 } }
+  ).lean();
+  if (!locked) {
+    throw httpError(409, "Another request is being processed, please try again.", "DISPATCH_LOCKED");
+  }
+
+  let session = null;
+  try {
+    session = await mongoose.startSession();
+    session.startTransaction();
+
+    const live = await ServiceBooking.findById(bookingId)
+      .session(session)
+      .select("bookingType scheduledAt slotKey slotValue slotLabel slotStartAt slotEndAt location status autoCancelAt assignmentAttempts serviceId districtId cityZoneId technicianId estimatedDurationMinutes scheduledPool");
+    if (!live) throw httpError(404, "Booking not found", "BOOKING_NOT_FOUND");
+    assertPoolClaimWindow(live, now);
+
+    const liveEligibility = await checkTechnicianEligibility({
+      technician,
+      booking: live,
+      mode: "ACCEPT",
+    });
+    if (!liveEligibility.eligible) {
+      throw httpError(403, "You are no longer eligible to claim this job.", "NOT_ELIGIBLE");
+    }
+
+    const slot = live.slotKey
+      ? {
+          slotKey: live.slotKey,
+          slotValue: live.slotValue,
+          slotLabel: live.slotLabel,
+          slotStartAt: live.slotStartAt,
+          slotEndAt: live.slotEndAt,
+        }
+      : getSlotForTime(live.scheduledAt);
+    if (!slot?.slotKey) {
+      throw httpError(409, "This scheduled booking has no valid slot. Please refresh and try again.", "SLOT_MISSING");
+    }
+
+    const user = await User.findById(technician.userId)
+      .session(session)
+      .select("fname lname mobileNumber");
+    if (!user) throw httpError(404, "Technician user not found", "TECHNICIAN_USER_NOT_FOUND");
+
+    const technicianSnapshot = {
+      name: `${user.fname || ""} ${user.lname || ""}`.trim() || "Unknown",
+      mobile: user.mobileNumber || "",
+      deleted: false,
+    };
+    const attemptCount = Array.isArray(live.assignmentAttempts) ? live.assignmentAttempts.length : 0;
+
+    const booking = await ServiceBooking.findOneAndUpdate(
+      {
+        _id: bookingId,
+        status: { $in: ["pending", "broadcasted"] },
+        technicianId: null,
+        scheduledAt: { $gt: now },
+        "scheduledPool.enabled": true,
+        "scheduledPool.overdueAt": null,
+        "scheduledPool.adminReviewStatus": "none",
+      },
+      {
+        $set: {
+          technicianId: technicianProfileId,
+          status: "accepted",
+          assignmentStatus: "assigned",
+          assignedAt: now,
+          technicianSnapshot,
+          slotKey: slot.slotKey,
+          slotValue: slot.slotValue || null,
+          slotLabel: slot.slotLabel || null,
+          slotStartAt: slot.slotStartAt || null,
+          slotEndAt: slot.slotEndAt || null,
+          customerStatusLabel: null,
+          dispatchEligibleAt: null,
+          autoCancelAt: null,
+          broadcastedAt: null,
+          "scheduledPool.claimedAt": now,
+          "scheduledPool.claimedBy": technicianProfileId,
+          "scheduledPool.claimedVia": "technician",
+          "scheduledPool.adminReviewStatus": "closed",
+          "scheduledPool.overdueAt": null,
+          completionPinnedAt: null,
+          completionOtpRequestedAt: null,
+        },
+        $inc: { version: 1 },
+        $push: {
+          assignmentAttempts: {
+            technicianId: technicianProfileId,
+            attemptNumber: (attemptCount || 0) + 1,
+            status: "assigned",
+            acceptedAt: now,
+            feasibilitySnapshot: null,
+          },
+        },
+      },
+      { new: true, session }
+    )
+      .populate("customerId")
+      .populate({ path: "serviceId", populate: { path: "categoryId" } });
+
+    if (!booking) {
+      throw httpError(
+        409,
+        "This scheduled job has already been claimed by another technician.",
+        "POOL_ALREADY_CLAIMED"
+      );
+    }
+
+    let confirmedHold = null;
+    try {
+      const confirmed = await confirmScheduledSlot({
+        bookingId,
+        technicianId: technicianProfileId,
+        session,
+        adjustCapacity: false,
+      });
+      confirmedHold = confirmed.hold;
+    } catch (slotError) {
+      if (slotError.code === "SLOT_HOLD_MISSING") {
+        await createDirectSlotForLegacyHold({
+          booking,
+          technicianId: technicianProfileId,
+          slot,
+          session,
+        });
+      } else if (slotError.code === "SLOT_BUSY" || slotError.code === 11000) {
+        throw httpError(409, "You already have a scheduled job in this slot.", "SLOT_BUSY");
+      } else {
+        throw slotError;
+      }
+    }
+
+    await writeAuditLog({
+      actor: technician.userId,
+      actorRole: "Technician",
+      action: "SCHEDULED_POOL_CLAIM",
+      targetType: "ServiceBooking",
+      targetId: bookingId,
+      before: { status: live.status, technicianId: null },
+      after: {
+        status: "accepted",
+        technicianId: String(technicianProfileId),
+        slotKey: slot.slotKey,
+      },
+      reason: "Technician claimed pooled scheduled job",
+      session,
+    });
+
+    await session.commitTransaction();
+
+    const customerId = booking.customerId?._id || booking.customerId;
+    if (io && customerId) {
+      await notifyCustomerJobAccepted(io, customerId, {
+        bookingId: booking._id,
+        technicianId: technicianProfileId,
+        technicianName: technicianSnapshot.name,
+        status: "accepted",
+      });
+      emitJobsChanged(io, technicianProfileId, {
+        action: "scheduled_pool_claimed",
+        bookingId: booking._id,
+      });
+      io.to("admin_dashboard").emit("scheduled_pool_claimed", {
+        bookingId: String(booking._id),
+        technicianId: String(technicianProfileId),
+      });
+    }
+
+    return booking;
+  } catch (error) {
+    try {
+      if (session?.inTransaction()) await session.abortTransaction();
+    } catch {
+      /* already aborted */
+    }
+    if (error?.code === 11000) {
+      throw httpError(409, "You already have a scheduled job in this slot.", "SLOT_BUSY");
+    }
+    if (error?.code === 112) {
+      throw httpError(
+        409,
+        "This scheduled job has already been claimed by another technician.",
+        "POOL_ALREADY_CLAIMED"
+      );
+    }
+    throw error;
+  } finally {
+    try {
+      session?.endSession();
+    } catch {
+      /* already ended */
+    }
+    TechnicianProfile.updateOne(
+      { _id: technicianProfileId, dispatchLockUntil: dispatchLockAt },
+      { $set: { dispatchLockUntil: new Date() } }
+    ).catch(() => {});
+  }
+};
+
+export const listAdminScheduledPool = async ({
+  status = "unassigned",
+  reviewStatus = null,
+  page = 1,
+  limit = 20,
+  from = null,
+  to = null,
+} = {}) => {
+  const safePage = Math.max(1, Number(page) || 1);
+  const safeLimit = Math.max(1, Math.min(100, Number(limit) || 20));
+  const query = { "scheduledPool.enabled": true };
+  if (status === "unassigned") {
+    query.status = { $in: ["pending", "broadcasted"] };
+    query.technicianId = null;
+  } else if (status) {
+    query.status = status;
+  }
+  if (reviewStatus) query["scheduledPool.adminReviewStatus"] = reviewStatus;
+  if (from || to) {
+    query.scheduledAt = {};
+    if (from) query.scheduledAt.$gte = new Date(from);
+    if (to) query.scheduledAt.$lte = new Date(to);
+  }
+
+  const [rows, total] = await Promise.all([
+    ServiceBooking.find(query)
+      .populate("serviceId", "serviceName durationMinutes technicianAmount")
+      .populate("customerId", "fname lname mobileNumber")
+      .populate("technicianId", "userId")
+      .sort({ scheduledAt: 1 })
+      .skip((safePage - 1) * safeLimit)
+      .limit(safeLimit)
+      .lean(),
+    ServiceBooking.countDocuments(query),
+  ]);
+
+  return {
+    page: safePage,
+    limit: safeLimit,
+    total,
+    jobs: rows.map((booking) => ({
+      bookingId: booking._id,
+      status: booking.status,
+      scheduledAt: booking.scheduledAt,
+      scheduledDateLocal: booking.scheduledDateLocal || null,
+      scheduledTimeLocal: booking.scheduledTimeLocal || null,
+      slotKey: booking.slotKey || null,
+      slotLabel: booking.slotLabel || null,
+      serviceId: booking.serviceId?._id || booking.serviceId,
+      serviceName: booking.serviceId?.serviceName || "Service",
+      customerId: booking.customerId?._id || null,
+      customerName: booking.customerId
+        ? `${booking.customerId.fname || ""} ${booking.customerId.lname || ""}`.trim()
+        : null,
+      customerMobile: booking.customerId?.mobileNumber || null,
+      technicianId: booking.technicianId?._id || null,
+      scheduledPool: booking.scheduledPool || null,
+      createdAt: booking.createdAt,
+    })),
+  };
+};
+
+export const reviewScheduledPoolBooking = async ({
+  bookingId,
+  status,
+  note = null,
+  adminUser,
+}) => {
+  const nextStatus = String(status || "").trim().toLowerCase();
+  if (!["open", "reviewed", "closed"].includes(nextStatus)) {
+    throw httpError(400, "status must be open, reviewed, or closed", "INVALID_POOL_REVIEW_STATUS");
+  }
+  const now = new Date();
+  const booking = await ServiceBooking.findOneAndUpdate(
+    { _id: bookingId, "scheduledPool.enabled": true },
+    {
+      $set: {
+        "scheduledPool.adminReviewStatus": nextStatus,
+        "scheduledPool.reviewedAt": now,
+        "scheduledPool.reviewedBy": adminUser?.userId || null,
+        "scheduledPool.reviewNote": note ? String(note).trim() : null,
+      },
+      $inc: { version: 1 },
+    },
+    { new: true }
+  ).lean();
+  if (!booking) throw httpError(404, "Pooled booking not found", "BOOKING_NOT_FOUND");
+
+  await writeAuditLog({
+    actor: adminUser?.userId || null,
+    actorRole: adminUser?.role || null,
+    action: "SCHEDULED_POOL_REVIEW",
+    targetType: "ServiceBooking",
+    targetId: bookingId,
+    after: { adminReviewStatus: nextStatus },
+    reason: note || null,
+  });
+  return booking;
+};
+
+/**
+ * Admin eligible technician discovery for an unassigned scheduled booking.
+ * Evaluates skill, district/zone, radius, KYC, and schedule feasibility
+ * across candidates, returning eligible technicians and granular failure reasons.
+ */
+export const getAdminEligibleTechniciansForBooking = async ({
+  bookingId,
+  now = new Date(),
+}) => {
+  const booking = await ServiceBooking.findById(bookingId)
+    .populate({ path: "serviceId", select: "serviceName durationMinutes technicianAmount" })
+    .lean();
+  if (!booking) throw httpError(404, "Booking not found", "BOOKING_NOT_FOUND");
+  if (booking.bookingType !== "schedule") {
+    throw httpError(400, "Booking is not a scheduled booking", "INVALID_BOOKING_TYPE");
+  }
+
+  const serviceId = booking.serviceId?._id || booking.serviceId;
+  const targetDistrictId = booking.districtId ? String(booking.districtId._id || booking.districtId) : null;
+  const targetZoneId = booking.cityZoneId ? String(booking.cityZoneId._id || booking.cityZoneId) : null;
+
+  const candidateFilter = {
+    workStatus: { $in: ["approved", "pending", "trained", "suspended"] },
+    "skills.serviceId": serviceId,
+  };
+  if (targetZoneId) {
+    candidateFilter.enabledCityZoneIds = new mongoose.Types.ObjectId(targetZoneId);
+  } else if (targetDistrictId) {
+    candidateFilter.$or = [
+      { enabledDistrictIds: new mongoose.Types.ObjectId(targetDistrictId) },
+      { allowedCityIds: new mongoose.Types.ObjectId(targetDistrictId) },
+    ];
+  }
+
+  const candidates = await TechnicianProfile.find(candidateFilter)
+    .populate("userId", "fname lname mobileNumber")
+    .lean();
+
+  if (candidates.length === 0) {
+    return { bookingId, eligible: [], ineligible: [] };
+  }
+
+  const candidateIds = candidates.map((c) => c._id);
+  const [kycDocs, queueMap] = await Promise.all([
+    TechnicianKyc.find({ technicianId: { $in: candidateIds } })
+      .select("technicianId verificationStatus bankVerified bankVerificationStatus kycVerified")
+      .lean(),
+    loadCommittedQueues(candidateIds),
+  ]);
+
+  const kycMap = new Map(kycDocs.map((k) => [String(k.technicianId), k]));
+
+  const eligible = [];
+  const ineligible = [];
+
+  for (const tech of candidates) {
+    const techIdStr = String(tech._id);
+    const kyc = kycMap.get(techIdStr);
+    const eligibility = await checkTechnicianEligibility({
+      technician: tech,
+      booking,
+      mode: "FETCH",
+      context: { technicianKyc: kyc },
+    });
+
+    const user = tech.userId || {};
+    const techName = `${user.fname || ""} ${user.lname || ""}`.trim() || "Technician";
+    const queue = queueMap.get(techIdStr);
+
+    let feasibilityResult = { feasible: true, reason: null };
+    try {
+      ensureQueueFeasible({ candidate: booking, queue, technician: tech });
+    } catch (feasErr) {
+      feasibilityResult = { feasible: false, reason: feasErr.code || feasErr.message };
+    }
+
+    const activeImmediate = await ServiceBooking.findOne({
+      technicianId: tech._id,
+      $or: [
+        { status: { $in: ["on_the_way", "reached", "in_progress"] } },
+        { status: { $in: ["accepted", "ACCEPTED"] }, bookingType: "instant" },
+      ],
+    }).select("_id status").lean();
+
+    const isFullyEligible =
+      eligibility.eligible && feasibilityResult.feasible && !activeImmediate;
+
+    const summary = {
+      technicianId: tech._id,
+      name: techName,
+      mobile: user.mobileNumber || "",
+      rating: tech.rating?.avg || 0,
+      distanceKm: eligibility.details?.distanceKm ?? null,
+      serviceRadiusKm: tech.serviceRadiusKm || 10,
+      activeJobsCount: (queue?.schedules || []).length,
+      hasActiveImmediateJob: Boolean(activeImmediate),
+      feasibility: feasibilityResult,
+      isEligible: isFullyEligible,
+      reasons: [
+        ...eligibility.reasons,
+        ...(feasibilityResult.feasible ? [] : [feasibilityResult.reason]),
+        ...(activeImmediate ? ["ACTIVE_JOB_IN_PROGRESS"] : []),
+      ],
+    };
+
+    if (isFullyEligible) {
+      eligible.push(summary);
+    } else {
+      ineligible.push(summary);
+    }
+  }
+
+  eligible.sort((a, b) => (a.distanceKm ?? 999) - (b.distanceKm ?? 999));
+
+  return { bookingId, eligible, ineligible };
+};
+
+/**
+ * Admin manual assignment for an unassigned scheduled booking.
+ * Validates eligibility & schedule feasibility, acquires mutex, confirms slot,
+ * updates ServiceBooking and audit trail inside a MongoDB transaction.
+ */
+export const adminAssignScheduledPoolBooking = async ({
+  bookingId,
+  technicianProfileId,
+  adminUser,
+  io = null,
+  now = new Date(),
+}) => {
+  const candidate = await ServiceBooking.findById(bookingId).lean();
+  if (!candidate) throw httpError(404, "Booking not found", "BOOKING_NOT_FOUND");
+  if (candidate.bookingType !== "schedule") {
+    throw httpError(400, "Booking is not a scheduled booking", "INVALID_BOOKING_TYPE");
+  }
+  if (candidate.technicianId || !["pending", "broadcasted"].includes(candidate.status)) {
+    throw httpError(409, "Booking is already assigned or closed", "BOOKING_ALREADY_ASSIGNED");
+  }
+
+  const technician = await TechnicianProfile.findById(technicianProfileId)
+    .select("userId location locationUpdatedAt serviceBaseLocation availability notificationPreferences skills serviceRadiusKm enabledDistrictIds allowedCityIds enabledCityZoneIds workStatus profileComplete trainingCompleted")
+    .lean();
+  if (!technician) throw httpError(404, "Technician profile not found", "TECHNICIAN_NOT_FOUND");
+
+  const [queueMap, eligibility] = await Promise.all([
+    loadCommittedQueues([technicianProfileId]),
+    checkTechnicianEligibility({ technician, booking: candidate, mode: "ACCEPT" }),
+  ]);
+  if (!eligibility.eligible) {
+    throw httpError(403, `Technician is not eligible: ${eligibility.reasons.join(", ")}`, "NOT_ELIGIBLE");
+  }
+
+  ensureQueueFeasible({
+    candidate,
+    queue: queueMap.get(String(technicianProfileId)),
+    technician,
+  });
+
+  const dispatchLockAt = new Date(Date.now() + DISPATCH_LOCK_MS);
+  const locked = await TechnicianProfile.findOneAndUpdate(
+    {
+      _id: technicianProfileId,
+      $or: [
+        { dispatchLockUntil: null },
+        { dispatchLockUntil: { $lte: new Date() } },
+      ],
+    },
+    { $set: { dispatchLockUntil: dispatchLockAt } },
+    { new: true, projection: { _id: 1 } }
+  ).lean();
+  if (!locked) {
+    throw httpError(409, "Technician is currently processing another request, please retry.", "DISPATCH_LOCKED");
+  }
+
+  let session = null;
+  try {
+    session = await mongoose.startSession();
+    session.startTransaction();
+
+    const live = await ServiceBooking.findById(bookingId).session(session);
+    if (!live || live.technicianId || !["pending", "broadcasted"].includes(live.status)) {
+      throw httpError(409, "Booking is no longer available for assignment", "BOOKING_NOT_AVAILABLE");
+    }
+
+    const slot = live.slotKey
+      ? {
+          slotKey: live.slotKey,
+          slotValue: live.slotValue,
+          slotLabel: live.slotLabel,
+          slotStartAt: live.slotStartAt,
+          slotEndAt: live.slotEndAt,
+        }
+      : getSlotForTime(live.scheduledAt);
+    if (!slot?.slotKey) {
+      throw httpError(409, "Booking has no valid slot.", "SLOT_MISSING");
+    }
+
+    const user = await User.findById(technician.userId)
+      .session(session)
+      .select("fname lname mobileNumber");
+    const technicianSnapshot = {
+      name: `${user?.fname || ""} ${user?.lname || ""}`.trim() || "Technician",
+      mobile: user?.mobileNumber || "",
+      deleted: false,
+    };
+    const attemptCount = Array.isArray(live.assignmentAttempts) ? live.assignmentAttempts.length : 0;
+
+    const booking = await ServiceBooking.findOneAndUpdate(
+      {
+        _id: bookingId,
+        status: { $in: ["pending", "broadcasted"] },
+        technicianId: null,
+      },
+      {
+        $set: {
+          technicianId: technicianProfileId,
+          status: "accepted",
+          assignmentStatus: "assigned",
+          assignedAt: now,
+          technicianSnapshot,
+          slotKey: slot.slotKey,
+          slotValue: slot.slotValue || null,
+          slotLabel: slot.slotLabel || null,
+          slotStartAt: slot.slotStartAt || null,
+          slotEndAt: slot.slotEndAt || null,
+          customerStatusLabel: null,
+          dispatchEligibleAt: null,
+          autoCancelAt: null,
+          broadcastedAt: null,
+          "scheduledPool.claimedAt": now,
+          "scheduledPool.claimedBy": technicianProfileId,
+          "scheduledPool.claimedVia": "admin",
+          "scheduledPool.assignedBy": adminUser?.userId || null,
+          "scheduledPool.adminReviewStatus": "closed",
+          "scheduledPool.overdueAt": null,
+          completionPinnedAt: null,
+          completionOtpRequestedAt: null,
+        },
+        $inc: { version: 1 },
+        $push: {
+          assignmentAttempts: {
+            technicianId: technicianProfileId,
+            attemptNumber: (attemptCount || 0) + 1,
+            status: "assigned",
+            acceptedAt: now,
+            assignedBy: adminUser?.userId || null,
+            assignedByRole: adminUser?.role || "Admin",
+          },
+        },
+      },
+      { new: true, session }
+    )
+      .populate("customerId")
+      .populate({ path: "serviceId", populate: { path: "categoryId" } });
+
+    if (!booking) {
+      throw httpError(409, "Booking assignment conflict", "BOOKING_ASSIGNMENT_CONFLICT");
+    }
+
+    try {
+      await confirmScheduledSlot({
+        bookingId,
+        technicianId: technicianProfileId,
+        session,
+        adjustCapacity: false,
+      });
+    } catch (slotError) {
+      if (slotError.code === "SLOT_HOLD_MISSING") {
+        await createDirectSlotForLegacyHold({
+          booking,
+          technicianId: technicianProfileId,
+          slot,
+          session,
+        });
+      } else if (slotError.code === "SLOT_BUSY" || slotError.code === 11000) {
+        throw httpError(409, "Technician already has a scheduled job in this slot.", "SLOT_BUSY");
+      } else {
+        throw slotError;
+      }
+    }
+
+    await writeAuditLog({
+      actor: adminUser?.userId || null,
+      actorRole: adminUser?.role || "Admin",
+      action: "ADMIN_SCHEDULED_POOL_ASSIGN",
+      targetType: "ServiceBooking",
+      targetId: bookingId,
+      before: { status: live.status, technicianId: null },
+      after: {
+        status: "accepted",
+        technicianId: String(technicianProfileId),
+        assignedBy: adminUser?.userId || null,
+      },
+      reason: "Admin manually assigned scheduled pool booking",
+      session,
+    });
+
+    await session.commitTransaction();
+
+    const customerId = booking.customerId?._id || booking.customerId;
+    if (io && customerId) {
+      await notifyCustomerJobAccepted(io, customerId, {
+        bookingId: booking._id,
+        technicianId: technicianProfileId,
+        technicianName: technicianSnapshot.name,
+        status: "accepted",
+      });
+      emitJobsChanged(io, technicianProfileId, {
+        action: "scheduled_pool_assigned_by_admin",
+        bookingId: booking._id,
+      });
+      io.to("admin_dashboard").emit("scheduled_pool_assigned", {
+        bookingId: String(booking._id),
+        technicianId: String(technicianProfileId),
+        assignedBy: String(adminUser?.userId || ""),
+      });
+    }
+
+    return booking;
+  } catch (error) {
+    if (session?.inTransaction()) await session.abortTransaction();
+    if (error?.code === 11000) {
+      throw httpError(409, "Technician already has a scheduled job in this slot.", "SLOT_BUSY");
+    }
+    throw error;
+  } finally {
+    session?.endSession();
+    TechnicianProfile.updateOne(
+      { _id: technicianProfileId, dispatchLockUntil: dispatchLockAt },
+      { $set: { dispatchLockUntil: new Date() } }
+    ).catch(() => {});
+  }
+};
+
+/**
+ * Admin reassignment for an already assigned scheduled booking.
+ * Releases previous technician's active slot, validates replacement technician,
+ * creates new slot and updates assignment history within a transaction.
+ */
+export const adminReassignScheduledPoolBooking = async ({
+  bookingId,
+  toTechnicianId,
+  reason = null,
+  adminUser,
+  io = null,
+  now = new Date(),
+}) => {
+  const current = await ServiceBooking.findById(bookingId).lean();
+  if (!current) throw httpError(404, "Booking not found", "BOOKING_NOT_FOUND");
+  if (!current.technicianId) {
+    throw httpError(400, "Booking is not currently assigned. Use manual assign instead.", "BOOKING_NOT_ASSIGNED");
+  }
+  if (!["accepted", "pending", "broadcasted"].includes(current.status)) {
+    throw httpError(400, `Cannot reassign booking in status ${current.status}`, "INVALID_STATUS_FOR_REASSIGN");
+  }
+  const oldTechnicianId = current.technicianId;
+  if (String(oldTechnicianId) === String(toTechnicianId)) {
+    throw httpError(400, "Replacement technician must be different from current technician", "SAME_TECHNICIAN");
+  }
+
+  const replacementTech = await TechnicianProfile.findById(toTechnicianId)
+    .select("userId location locationUpdatedAt serviceBaseLocation availability notificationPreferences skills serviceRadiusKm enabledDistrictIds allowedCityIds enabledCityZoneIds workStatus profileComplete trainingCompleted")
+    .lean();
+  if (!replacementTech) throw httpError(404, "Replacement technician not found", "TECHNICIAN_NOT_FOUND");
+
+  const candidateForEligibility = { ...current, technicianId: null };
+  const [queueMap, eligibility] = await Promise.all([
+    loadCommittedQueues([toTechnicianId]),
+    checkTechnicianEligibility({ technician: replacementTech, booking: candidateForEligibility, mode: "ACCEPT" }),
+  ]);
+  if (!eligibility.eligible) {
+    throw httpError(403, `Replacement technician is not eligible: ${eligibility.reasons.join(", ")}`, "NOT_ELIGIBLE");
+  }
+
+  ensureQueueFeasible({
+    candidate: current,
+    queue: queueMap.get(String(toTechnicianId)),
+    technician: replacementTech,
+  });
+
+  const dispatchLockAt = new Date(Date.now() + DISPATCH_LOCK_MS);
+  const locked = await TechnicianProfile.findOneAndUpdate(
+    {
+      _id: toTechnicianId,
+      $or: [
+        { dispatchLockUntil: null },
+        { dispatchLockUntil: { $lte: new Date() } },
+      ],
+    },
+    { $set: { dispatchLockUntil: dispatchLockAt } },
+    { new: true, projection: { _id: 1 } }
+  ).lean();
+  if (!locked) {
+    throw httpError(409, "Replacement technician is currently busy, please retry.", "DISPATCH_LOCKED");
+  }
+
+  let session = null;
+  try {
+    session = await mongoose.startSession();
+    session.startTransaction();
+
+    await TechnicianSlot.updateMany(
+      { bookingId, technicianId: oldTechnicianId, active: true },
+      { $set: { active: false, releasedAt: now, releaseReason: "admin_reassigned" } },
+      { session }
+    );
+
+    const slot = current.slotKey
+      ? {
+          slotKey: current.slotKey,
+          slotValue: current.slotValue,
+          slotLabel: current.slotLabel,
+          slotStartAt: current.slotStartAt,
+          slotEndAt: current.slotEndAt,
+        }
+      : getSlotForTime(current.scheduledAt);
+
+    await TechnicianSlot.create(
+      [
+        {
+          technicianId: toTechnicianId,
+          bookingId,
+          slotKey: slot.slotKey,
+          slotStartAt: slot.slotStartAt,
+          slotEndAt: slot.slotEndAt,
+          role: "primary",
+          active: true,
+          source: "replacement",
+          assignedAt: now,
+          metadata: { reassignedBy: adminUser?.userId, reason },
+        },
+      ],
+      { session }
+    );
+
+    const user = await User.findById(replacementTech.userId)
+      .session(session)
+      .select("fname lname mobileNumber");
+    const technicianSnapshot = {
+      name: `${user?.fname || ""} ${user?.lname || ""}`.trim() || "Technician",
+      mobile: user?.mobileNumber || "",
+      deleted: false,
+    };
+    const attemptCount = Array.isArray(current.assignmentAttempts) ? current.assignmentAttempts.length : 0;
+
+    const updatedBooking = await ServiceBooking.findOneAndUpdate(
+      { _id: bookingId },
+      {
+        $set: {
+          technicianId: toTechnicianId,
+          status: "accepted",
+          assignmentStatus: "assigned",
+          assignedAt: now,
+          technicianSnapshot,
+          "scheduledPool.claimedAt": now,
+          "scheduledPool.claimedBy": toTechnicianId,
+          "scheduledPool.claimedVia": "admin",
+          "scheduledPool.assignedBy": adminUser?.userId || null,
+          "scheduledPool.adminReviewStatus": "closed",
+        },
+        $inc: { version: 1 },
+        $push: {
+          assignmentAttempts: {
+            $each: [
+              {
+                technicianId: oldTechnicianId,
+                attemptNumber: attemptCount + 1,
+                status: "released",
+                releasedAt: now,
+                releaseReason: `admin_reassigned: ${reason || "Reassigned by admin"}`,
+                assignedBy: adminUser?.userId || null,
+              },
+              {
+                technicianId: toTechnicianId,
+                attemptNumber: attemptCount + 2,
+                status: "assigned",
+                acceptedAt: now,
+                assignedBy: adminUser?.userId || null,
+              },
+            ],
+          },
+        },
+      },
+      { new: true, session }
+    )
+      .populate("customerId")
+      .populate({ path: "serviceId", populate: { path: "categoryId" } });
+
+    await writeAuditLog({
+      actor: adminUser?.userId || null,
+      actorRole: adminUser?.role || "Admin",
+      action: "ADMIN_SCHEDULED_POOL_REASSIGN",
+      targetType: "ServiceBooking",
+      targetId: bookingId,
+      before: { technicianId: String(oldTechnicianId) },
+      after: { technicianId: String(toTechnicianId), reason },
+      reason: reason || "Admin reassigned technician",
+      session,
+    });
+
+    await session.commitTransaction();
+
+    const customerId = updatedBooking.customerId?._id || updatedBooking.customerId;
+    if (io) {
+      if (customerId) {
+        await notifyCustomerJobAccepted(io, customerId, {
+          bookingId: updatedBooking._id,
+          technicianId: toTechnicianId,
+          technicianName: technicianSnapshot.name,
+          status: "accepted",
+        });
+      }
+      emitJobsChanged(io, oldTechnicianId, {
+        action: "job_reassigned_away",
+        bookingId: updatedBooking._id,
+      });
+      emitJobsChanged(io, toTechnicianId, {
+        action: "job_assigned",
+        bookingId: updatedBooking._id,
+      });
+      io.to("admin_dashboard").emit("scheduled_pool_reassigned", {
+        bookingId: String(updatedBooking._id),
+        fromTechnicianId: String(oldTechnicianId),
+        toTechnicianId: String(toTechnicianId),
+        adminUserId: String(adminUser?.userId || ""),
+      });
+    }
+
+    return updatedBooking;
+  } catch (error) {
+    if (session?.inTransaction()) await session.abortTransaction();
+    if (error?.code === 11000) {
+      throw httpError(409, "Replacement technician already has a job in this slot.", "SLOT_BUSY");
+    }
+    throw error;
+  } finally {
+    session?.endSession();
+    TechnicianProfile.updateOne(
+      { _id: toTechnicianId, dispatchLockUntil: dispatchLockAt },
+      { $set: { dispatchLockUntil: new Date() } }
+    ).catch(() => {});
+  }
+};
+
+/**
+ * Admin reopening for an unassigned scheduled pool booking.
+ * Resets admin review status to "none" and restores pool discovery.
+ */
+export const adminReopenScheduledPoolBooking = async ({
+  bookingId,
+  adminUser,
+  io = null,
+  now = new Date(),
+}) => {
+  const booking = await ServiceBooking.findById(bookingId).lean();
+  if (!booking) throw httpError(404, "Booking not found", "BOOKING_NOT_FOUND");
+  if (!isScheduledPoolBooking(booking)) {
+    throw httpError(400, "Booking is not in the scheduled job pool", "NOT_POOL_BOOKING");
+  }
+  if (booking.technicianId || !["pending", "broadcasted"].includes(booking.status)) {
+    throw httpError(400, "Cannot reopen an assigned or closed booking", "BOOKING_NOT_REOPENABLE");
+  }
+  if (new Date(booking.scheduledAt).getTime() <= now.getTime()) {
+    throw httpError(400, "Cannot reopen a booking whose appointment time has already passed", "BOOKING_PAST_DUE");
+  }
+
+  const updated = await ServiceBooking.findOneAndUpdate(
+    {
+      _id: bookingId,
+      technicianId: null,
+      status: { $in: ["pending", "broadcasted"] },
+    },
+    {
+      $set: {
+        "scheduledPool.adminReviewStatus": "none",
+        "scheduledPool.overdueAt": null,
+        "scheduledPool.claimedAt": null,
+        "scheduledPool.claimedBy": null,
+        "scheduledPool.claimedVia": null,
+        "scheduledPool.assignedBy": null,
+        "scheduledPool.reviewNote": null,
+        "scheduledPool.reviewedAt": now,
+        "scheduledPool.reviewedBy": adminUser?.userId || null,
+        autoCancelAt: null,
+        customerStatusLabel: "Awaiting scheduled job pool claim",
+      },
+      $inc: { version: 1 },
+    },
+    { new: true }
+  ).lean();
+
+  if (!updated) throw httpError(409, "Failed to reopen booking", "REOPEN_FAILED");
+
+  await writeAuditLog({
+    actor: adminUser?.userId || null,
+    actorRole: adminUser?.role || "Admin",
+    action: "ADMIN_SCHEDULED_POOL_REOPEN",
+    targetType: "ServiceBooking",
+    targetId: bookingId,
+    before: { adminReviewStatus: booking.scheduledPool?.adminReviewStatus },
+    after: { adminReviewStatus: "none" },
+    reason: "Admin reopened pooled scheduled booking",
+  });
+
+  if (io) {
+    io.to("admin_dashboard").emit("scheduled_pool_reopened", {
+      bookingId: String(bookingId),
+    });
+  }
+
+  return updated;
+};
+
+/**
+ * 5-minute pool watchdog:
+ *  1. Escalates due unclaimed jobs to the admin queue (never cancels them).
+ *  2. Marks past-scheduledAt jobs overdue and releases only the temporary
+ *     capacity hold when no TechnicianSlot was created.
+ */
+export const runScheduledPoolWatchdog = async ({ io = null, now = new Date(), limit = 100 } = {}) => {
+  const dueEscalations = await ServiceBooking.find({
+    bookingType: "schedule",
+    status: { $in: ["pending", "broadcasted"] },
+    technicianId: null,
+    scheduledAt: { $gt: now },
+    "scheduledPool.enabled": true,
+    "scheduledPool.adminReviewStatus": "none",
+    "scheduledPool.escalationAt": { $lte: now },
+  })
+    .select("_id")
+    .limit(limit)
+    .lean();
+
+  let escalated = 0;
+  for (const row of dueEscalations) {
+    const result = await ServiceBooking.updateOne(
+      {
+        _id: row._id,
+        status: { $in: ["pending", "broadcasted"] },
+        technicianId: null,
+        "scheduledPool.enabled": true,
+        "scheduledPool.adminReviewStatus": "none",
+      },
+      {
+        $set: {
+          "scheduledPool.adminReviewStatus": "open",
+          "scheduledPool.escalatedAt": now,
+        },
+        $inc: { version: 1 },
+      }
+    );
+    if (result.modifiedCount > 0) {
+      escalated += 1;
+      if (io) {
+        io.to("admin_dashboard").emit("scheduled_pool_escalated", {
+          bookingId: String(row._id),
+          escalationAt: now.toISOString(),
+        });
+      }
+    }
+  }
+
+  const overdue = await ServiceBooking.find({
+    bookingType: "schedule",
+    status: { $in: ["pending", "broadcasted"] },
+    technicianId: null,
+    scheduledAt: { $lte: now },
+    "scheduledPool.enabled": true,
+    "scheduledPool.overdueAt": null,
+  })
+    .select("_id")
+    .limit(limit)
+    .lean();
+
+  let markedOverdue = 0;
+  for (const row of overdue) {
+    const result = await ServiceBooking.updateOne(
+      {
+        _id: row._id,
+        status: { $in: ["pending", "broadcasted"] },
+        technicianId: null,
+        "scheduledPool.enabled": true,
+        "scheduledPool.overdueAt": null,
+      },
+      {
+        $set: {
+          "scheduledPool.overdueAt": now,
+          "scheduledPool.adminReviewStatus": "open",
+          "scheduledPool.escalatedAt": now,
+        },
+        $inc: { version: 1 },
+      }
+    );
+    if (result.modifiedCount === 0) continue;
+
+    const activeAssignment = await ServiceBooking.exists({
+      _id: row._id,
+      $or: [
+        { technicianId: { $ne: null } },
+        { status: { $in: ["accepted", "on_the_way", "reached", "in_progress", "completed"] } },
+      ],
+    });
+    if (!activeAssignment) {
+      const activeSlot = await TechnicianSlot.exists({ bookingId: row._id, active: true });
+      if (!activeSlot) {
+        await releaseScheduledSlot({
+          bookingId: row._id,
+          reason: "scheduled_pool_overdue",
+          expired: false,
+        });
+      }
+    }
+
+    markedOverdue += 1;
+    if (io) {
+      io.to("admin_dashboard").emit("scheduled_pool_overdue", {
+        bookingId: String(row._id),
+        scheduledAt: now.toISOString(),
+      });
+    }
+  }
+
+  return { escalated, markedOverdue };
+};
+
+export const scheduledPoolService = {
+  listScheduledPoolJobs,
+  getScheduledPoolJobDetails,
+  claimScheduledPoolBooking,
+  declineScheduledPoolJob,
+  listAdminScheduledPool,
+  reviewScheduledPoolBooking,
+  getAdminEligibleTechniciansForBooking,
+  adminAssignScheduledPoolBooking,
+  adminReassignScheduledPoolBooking,
+  adminReopenScheduledPoolBooking,
+  runScheduledPoolWatchdog,
+};
+
+export default scheduledPoolService;

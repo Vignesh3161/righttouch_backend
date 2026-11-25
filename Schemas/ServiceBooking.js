@@ -174,6 +174,47 @@ const serviceBookingSchema = new mongoose.Schema(
       index: true,
     },
 
+    // Opt-in scheduled job pool. Per-booking enabled is immutable after
+    // creation; the global setting only affects new bookings. Pooled jobs have
+    // no auto-cancel deadline and are claimable until scheduledAt.
+    scheduledPool: {
+      enabled: { type: Boolean, default: false, index: true },
+      enteredAt: { type: Date, default: null },
+      escalationAt: { type: Date, default: null, index: true },
+      escalatedAt: { type: Date, default: null },
+      adminReviewStatus: {
+        type: String,
+        enum: ["none", "open", "reviewed", "closed"],
+        default: "none",
+        index: true,
+      },
+      claimedAt: { type: Date, default: null },
+      claimedBy: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "TechnicianProfile",
+        default: null,
+      },
+      claimedVia: {
+        type: String,
+        enum: ["technician", "admin", "system", null],
+        default: null,
+      },
+      assignedBy: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "User",
+        default: null,
+      },
+      overdueAt: { type: Date, default: null, index: true },
+      reviewedAt: { type: Date, default: null },
+      reviewedBy: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "User",
+        default: null,
+      },
+      reviewNote: { type: String, trim: true, default: null },
+      adminEscalationReason: { type: String, trim: true, default: null },
+    },
+
     // Reschedule state (customer-initiated, unassigned scheduled bookings).
     rescheduleStatus: {
       type: String,
@@ -815,6 +856,15 @@ serviceBookingSchema.index({ slotKey: 1, status: 1 });
 serviceBookingSchema.index({ technicianId: 1, slotKey: 1, status: 1 });
 serviceBookingSchema.index({ slotStartAt: 1, status: 1 });
 serviceBookingSchema.index({ lateCompletionAtRisk: 1, status: 1 });
+
+// Scheduled job pool hot paths
+serviceBookingSchema.index({ "scheduledPool.enabled": 1, status: 1, scheduledAt: 1, technicianId: 1 });
+serviceBookingSchema.index({
+  "scheduledPool.enabled": 1,
+  "scheduledPool.escalationAt": 1,
+  "scheduledPool.adminReviewStatus": 1,
+});
+serviceBookingSchema.index({ "scheduledPool.enabled": 1, "scheduledPool.overdueAt": 1, scheduledAt: 1 });
 
 // Worker lease / expiry hot path
 serviceBookingSchema.index({ leaseUntil: 1, status: 1 });

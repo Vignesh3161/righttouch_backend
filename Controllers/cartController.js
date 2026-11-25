@@ -33,6 +33,7 @@ import {
   getScheduleDaysCount,
 } from "../Utils/slots.js";
 import { refreshSlotConfigIfStale } from "../Utils/slotConfig.js";
+import { getScheduledPoolConfig } from "../Utils/scheduledPoolConfig.js";
 
 
 
@@ -1185,6 +1186,9 @@ export const checkout = async (req, res) => {
                 quantity: cartItem.quantity || 1,
                 cityZoneId: resolvedZoneId,
                 districtId: resolvedDistrictId,
+                scheduledPoolConfig: schedule.bookingType === "schedule"
+                    ? await getScheduledPoolConfig()
+                    : null,
             });
 
             // 💸 Fail fast: online payments require a total of ₹0 (free) or at least ₹1.

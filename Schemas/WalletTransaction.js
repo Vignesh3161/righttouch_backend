@@ -17,7 +17,7 @@ const walletTransactionSchema = new mongoose.Schema(
     },
     source: {
       type: String,
-      enum: ["job", "tip", "withdraw", "adjustment", "bonus", "penalty", "refund"],
+      enum: ["job", "tip", "withdraw", "adjustment", "bonus", "penalty", "refund", "penalty_reversal"],
       required: true,
     },
     // Global idempotency key — "job:<bookingId>", "withdrawal:<withdrawalId>",

@@ -1379,6 +1379,15 @@ export const listRewardTransactionsForAdmin = async ({
   const [items, total] = await Promise.all([
     RewardTransaction.find(filter)
       .select("customerId bookingId coins rupees type balanceAfterCoins policyVersion status note createdAt")
+      .populate("customerId", "fname lname mobileNumber email")
+      .populate({
+        path: "bookingId",
+        select: "serviceId technicianId",
+        populate: [
+          { path: "serviceId", select: "serviceName" },
+          { path: "technicianId", select: "userId", populate: { path: "userId", select: "fname lname mobileNumber" } },
+        ],
+      })
       .sort({ createdAt: -1 })
       .skip((pageNum - 1) * limitNum)
       .limit(limitNum)

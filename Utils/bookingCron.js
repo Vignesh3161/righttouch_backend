@@ -22,6 +22,7 @@ import { hasActiveCompletionChallenge, closeActiveChallengesForBooking } from ".
 import { expireUnassignedBooking, resolveExpiryCancelReason } from "./bookingExpiry.js";
 import { releaseScheduledSlot, expireStaleSlotHolds, reconcileSlotCapacity, cleanupZeroCapacityRows } from "../Services/slotCapacityService.js";
 import { runLateCompletionWatchdog } from "../Services/lateCompletionService.js";
+import { runScheduledPoolWatchdog } from "../Services/scheduledPoolService.js";
 
 const LEASE_TTL_MS = 2 * 60 * 1000; // worker claim TTL (crash recovery)
 const MAX_RELEASES_BEFORE_CANCEL = 2; // instant OTW-timeout policy
@@ -750,6 +751,22 @@ export const initBookingCrons = (io) => {
             }
         } catch (err) {
             console.error("[Cron:SlotMaintenance Error]", err);
+        }
+    });
+
+    /**
+     * ─── CRON 9: SCHEDULED JOB POOL WATCHDOG (Every 5 min) ───────────────
+     * Escalates due pool jobs to admin and marks past-scheduled jobs overdue.
+     * Pooled bookings are never auto-cancelled; only their temporary capacity
+     * hold is released when no technician slot exists.
+     * ──────────────────────────────────────────────────────────────────────
+     */
+    cron.schedule("*/5 * * * *", async () => {
+        try {
+            if (!dbReady()) return;
+            await runScheduledPoolWatchdog({ io });
+        } catch (err) {
+            console.error("[Cron:ScheduledPool Error]", err);
         }
     });
 

@@ -162,6 +162,22 @@ export const createRewardPolicy = async (req, res) => {
             maxCoinsPerBooking: req.body?.maxCoinsPerBooking != null ? Math.max(1, toInt(req.body.maxCoinsPerBooking)) : null,
             expiryMonths,
             notes: req.body?.notes || null,
+            technicianRewards: req.body?.technicianRewards
+              ? {
+                  enabled: req.body.technicianRewards.enabled !== false,
+                  coinsPerRupee: Math.max(1, toInt(req.body.technicianRewards.coinsPerRupee, 100)),
+                  onTimeArrivalBonusCoins: Math.max(0, toInt(req.body.technicianRewards.onTimeArrivalBonusCoins, 50)),
+                  onTimeArrivalEnabled: req.body.technicianRewards.onTimeArrivalEnabled !== false,
+                  fiveStarRatingBonusCoins: Math.max(0, toInt(req.body.technicianRewards.fiveStarRatingBonusCoins, 100)),
+                  fiveStarRatingEnabled: req.body.technicianRewards.fiveStarRatingEnabled !== false,
+                  weeklyMilestoneBonusCoins: Math.max(0, toInt(req.body.technicianRewards.weeklyMilestoneBonusCoins, 500)),
+                  weeklyMilestoneThresholdJobs: Math.max(1, toInt(req.body.technicianRewards.weeklyMilestoneThresholdJobs, 20)),
+                  weeklyMilestoneEnabled: req.body.technicianRewards.weeklyMilestoneEnabled !== false,
+                  zeroCancellationStreakBonusCoins: Math.max(0, toInt(req.body.technicianRewards.zeroCancellationStreakBonusCoins, 250)),
+                  zeroCancellationStreakDays: Math.max(1, toInt(req.body.technicianRewards.zeroCancellationStreakDays, 7)),
+                  zeroCancellationStreakEnabled: req.body.technicianRewards.zeroCancellationStreakEnabled !== false,
+                }
+              : undefined,
             createdBy: req.user?.userId || null,
             createdByRole: req.user?.role || null,
           },

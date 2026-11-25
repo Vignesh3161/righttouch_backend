@@ -112,10 +112,6 @@ const serviceSchema = new mongoose.Schema(
       type: String, // "30 days"
     },
 
-    cancellationPolicy: {
-      type: String,
-    },
-
     frequentlyAskedQuestions: {
       type: [String], // Array of Q&A strings or logic if needed, simple strings for now
       default: [],

@@ -201,6 +201,7 @@ const technicianProfileSchema = new mongoose.Schema(
     walletBalance: {
       type: Number,
       default: 0,
+      min: 0,
     },
 
     /* ──────────────────────────────────────────────────────────────
@@ -415,6 +416,27 @@ technicianProfileSchema.index({
   workStatus: 1,
   "availability.isOnline": 1,
   locationUpdatedAt: -1,
+});
+
+// Financial integrity: keep legacy rupee walletBalance and authoritative availableBalancePaise in sync
+technicianProfileSchema.pre("validate", function (next) {
+  if (this.availableBalancePaise !== undefined && this.availableBalancePaise !== null) {
+    this.availableBalancePaise = Math.max(0, Math.round(Number(this.availableBalancePaise) || 0));
+    this.walletBalance = Math.round(this.availableBalancePaise) / 100;
+  } else if (this.walletBalance !== undefined && this.walletBalance !== null) {
+    this.walletBalance = Math.max(0, Number(this.walletBalance) || 0);
+    this.availableBalancePaise = Math.round(this.walletBalance * 100);
+  }
+  if (this.reservedBalancePaise !== undefined && this.reservedBalancePaise !== null) {
+    this.reservedBalancePaise = Math.max(0, Math.round(Number(this.reservedBalancePaise) || 0));
+  }
+  if (this.reserveBalancePaise !== undefined && this.reserveBalancePaise !== null) {
+    this.reserveBalancePaise = Math.max(0, Math.round(Number(this.reserveBalancePaise) || 0));
+  }
+  if (this.outstandingDuesPaise !== undefined && this.outstandingDuesPaise !== null) {
+    this.outstandingDuesPaise = Math.max(0, Math.round(Number(this.outstandingDuesPaise) || 0));
+  }
+  next();
 });
 
 export default mongoose.models.TechnicianProfile ||

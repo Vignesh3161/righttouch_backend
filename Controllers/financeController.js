@@ -297,6 +297,7 @@ export const getFinanceBreakdown = async (req, res) => {
           "paymentProvider paymentMode paymentProviderPaymentId paidAmount paidAmountPaise " +
           "settlementStatus settledAt paymentId createdAt"
         )
+        .populate("customerId", "fname lname mobileNumber email")
         .populate("serviceId", "serviceName serviceType")
         .populate({
           path: "technicianId",
@@ -328,8 +329,24 @@ export const getFinanceBreakdown = async (req, res) => {
         return {
           bookingId: b._id,
           service: b.serviceId?.serviceName || null,
+          serviceType: b.serviceId?.serviceType || null,
+          customer: b.customerId
+            ? {
+                id: b.customerId._id,
+                name: `${b.customerId.fname || ""} ${b.customerId.lname || ""}`.trim() || "Customer",
+                mobile: b.customerId.mobileNumber || null,
+                email: b.customerId.email || null,
+              }
+            : null,
           technician: b.technicianId?.userId
             ? `${b.technicianId.userId.fname || ""} ${b.technicianId.userId.lname || ""}`.trim()
+            : null,
+          technicianDetails: b.technicianId?.userId
+            ? {
+                id: b.technicianId._id,
+                name: `${b.technicianId.userId.fname || ""} ${b.technicianId.userId.lname || ""}`.trim() || "Technician",
+                mobile: b.technicianId.userId.mobileNumber || null,
+              }
             : null,
           status: b.status,
           paymentStatus: b.paymentStatus,
@@ -344,6 +361,7 @@ export const getFinanceBreakdown = async (req, res) => {
           gstPercentage: b.gstPercentage || 0,
           gstAmount: round2(b.gstAmount || 0),
           tipAmount: round2(b.tipAmount || 0),
+          totalAmount: round2(b.totalAmount ?? (b.baseAmount + (b.gstAmount || 0) + (b.tipAmount || 0))),
           commissionPercentage: b.commissionPercentage || 0,
           commissionAmount: round2(b.commissionAmount || 0),
           technicianAmount: round2(b.technicianAmount || 0),
@@ -389,6 +407,15 @@ export const getPaymentsLedger = async (req, res) => {
           "totalAmount commissionAmount technicianAmount commissionRuleSource providerOrderId " +
           "providerPaymentId offlineDetails verifiedAt createdAt"
         )
+        .populate({
+          path: "bookingId",
+          select: "_id customerId serviceId technicianId settlementStatus status",
+          populate: [
+            { path: "customerId", select: "fname lname mobileNumber email" },
+            { path: "technicianId", select: "userId", populate: { path: "userId", select: "fname lname mobileNumber" } },
+            { path: "serviceId", select: "serviceName serviceType" }
+          ]
+        })
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(limit)
@@ -398,28 +425,55 @@ export const getPaymentsLedger = async (req, res) => {
 
     res.json({
       success: true,
-      result: rows.map((p) => ({
-        paymentId: p._id,
-        bookingId: p.bookingId,
-        itemType: p.itemType,
-        provider: p.provider || "razorpay",
-        mode: p.mode || "online",
-        status: p.status,
-        serviceAmount: round2(p.serviceAmount ?? p.baseAmount ?? 0),
-        gstPercentage: p.gstPercentage || 0,
-        gstAmount: round2(p.gstAmount || 0),
-        tipAmount: round2(p.tipAmount || 0),
-        totalAmount: round2(p.totalAmount || 0),
-        commissionAmount: round2(p.commissionAmount || 0),
-        technicianAmount: round2(p.technicianAmount || 0),
-        commissionRuleSource: p.commissionRuleSource,
-        providerOrderId: p.providerOrderId,
-        providerPaymentId: p.providerPaymentId,
-        paymentDetailsSummary: buildPaymentDetailsSummary(p),
-        offlineDetails: p.offlineDetails || null,
-        paidAt: p.verifiedAt,
-        createdAt: p.createdAt,
-      })),
+      result: rows.map((p) => {
+        const b = p.bookingId;
+        const cust = b?.customerId;
+        const techUser = b?.technicianId?.userId;
+        return {
+          paymentId: p._id,
+          bookingId: b?._id || p.bookingId,
+          itemType: p.itemType,
+          service: b?.serviceId?.serviceName || null,
+          serviceType: b?.serviceId?.serviceType || null,
+          customer: cust
+            ? {
+                id: cust._id,
+                name: `${cust.fname || ""} ${cust.lname || ""}`.trim() || "Customer",
+                mobile: cust.mobileNumber || null,
+                email: cust.email || null,
+              }
+            : null,
+          technician: techUser
+            ? `${techUser.fname || ""} ${techUser.lname || ""}`.trim()
+            : null,
+          technicianDetails: techUser
+            ? {
+                id: b?.technicianId?._id,
+                name: `${techUser.fname || ""} ${techUser.lname || ""}`.trim() || "Technician",
+                mobile: techUser.mobileNumber || null,
+              }
+            : null,
+          bookingStatus: b?.status || null,
+          settlementStatus: b?.settlementStatus || null,
+          provider: p.provider || "razorpay",
+          mode: p.mode || "online",
+          status: p.status,
+          serviceAmount: round2(p.serviceAmount ?? p.baseAmount ?? 0),
+          gstPercentage: p.gstPercentage || 0,
+          gstAmount: round2(p.gstAmount || 0),
+          tipAmount: round2(p.tipAmount || 0),
+          totalAmount: round2(p.totalAmount || 0),
+          commissionAmount: round2(p.commissionAmount || 0),
+          technicianAmount: round2(p.technicianAmount || 0),
+          commissionRuleSource: p.commissionRuleSource,
+          providerOrderId: p.providerOrderId,
+          providerPaymentId: p.providerPaymentId,
+          paymentDetailsSummary: buildPaymentDetailsSummary(p),
+          offlineDetails: p.offlineDetails || null,
+          paidAt: p.verifiedAt,
+          createdAt: p.createdAt,
+        };
+      }),
       meta: { page, limit, total, totalPages: Math.ceil(total / limit) || 1 },
     });
   } catch (error) {

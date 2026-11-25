@@ -130,6 +130,22 @@ export const NOTIFICATION_EVENTS = {
     socketEvent: SOCKET_EVENTS.CLAWBACK_APPLIED,
     recipientTypes: ["technician"],
   },
+  PENALTY_APPLIED: {
+    defaultChannels: ["socket", "push"],
+    priority: "high",
+    category: "financial",
+    dndAllowed: false,
+    socketEvent: SOCKET_EVENTS.PENALTY_APPLIED,
+    recipientTypes: ["technician"],
+  },
+  PENALTY_CLEARED: {
+    defaultChannels: ["socket", "push"],
+    priority: "normal",
+    category: "financial",
+    dndAllowed: true,
+    socketEvent: SOCKET_EVENTS.PENALTY_CLEARED,
+    recipientTypes: ["technician"],
+  },
   HOLD_RELEASED: {
     defaultChannels: ["socket", "push"],
     priority: "normal",

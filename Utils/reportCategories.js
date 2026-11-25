@@ -54,6 +54,14 @@ export const STATIC_REPORT_CATEGORIES = [
     defaultFaultParty: "platform",
   },
   {
+    key: "post_completion_cancellation",
+    label: "Post-Completion Cancellation",
+    description: "Technician cancelled after the service was marked complete.",
+    bookingTypes: ["service"],
+    defaultFaultParty: "technician",
+    penaltyPolicy: "post_completion_cancellation",
+  },
+  {
     key: "other",
     label: "Other",
     description: "Any other complaint not covered above.",
@@ -66,15 +74,27 @@ export const REPORT_CATEGORY_KEYS = STATIC_REPORT_CATEGORIES.map((c) => c.key);
 
 const KEY = "report.categories";
 
+const mergeCategories = (stored = []) => {
+  const merged = new Map(STATIC_REPORT_CATEGORIES.map((category) => [category.key, category]));
+  for (const category of stored) {
+    if (!category?.key) continue;
+    merged.set(category.key, { ...(merged.get(category.key) || {}), ...category });
+  }
+  return Array.from(merged.values());
+};
+
 export const getReportCategories = async () => {
   try {
     const doc = await GlobalSetting.findOne({ key: KEY }).lean();
-    const stored = doc?.value && Array.isArray(doc.value) ? doc.value : null;
-    return stored && stored.length ? stored : STATIC_REPORT_CATEGORIES;
+    const stored = doc?.value && Array.isArray(doc.value) ? doc.value : [];
+    return mergeCategories(stored);
   } catch {
     return STATIC_REPORT_CATEGORIES;
   }
 };
 
-export const isValidCategory = (category) =>
-  typeof category === "string" && REPORT_CATEGORY_KEYS.includes(category);
+export const isValidCategory = async (category) => {
+  if (typeof category !== "string") return false;
+  const categories = await getReportCategories();
+  return categories.some((item) => item.key === category);
+};

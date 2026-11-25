@@ -6,6 +6,7 @@ import Address from "../Schemas/Address.js";
 import ServiceBooking from "../Schemas/ServiceBooking.js";
 import Otp from "../Schemas/Otp.js";
 import TempUser from "../Schemas/TempUser.js";
+import WithdrawalRequest from "../Schemas/WithdrawalRequest.js";
 
 /**
  * Internal Account Service
@@ -59,10 +60,41 @@ export const deleteMyAccountInternal = async ({ userId, tokenRole }) => {
 
       if (user.role === "Technician") {
         const techProfile = await TechnicianProfile.findOne({ userId })
-          .select("_id")
+          .select("_id availableBalancePaise walletBalance reservedBalancePaise reserveBalancePaise outstandingDuesPaise")
           .session(session);
 
         if (techProfile) {
+          const availablePaise = Number(techProfile.availableBalancePaise) || (Number(techProfile.walletBalance) || 0) * 100 || 0;
+          const reservedPaise = Number(techProfile.reservedBalancePaise) || 0;
+          const reservePaise = Number(techProfile.reserveBalancePaise) || 0;
+          const totalActiveBalancePaise = availablePaise + reservedPaise + reservePaise;
+
+          if (totalActiveBalancePaise > 0) {
+            const err = new Error(`Cannot delete account with active wallet balance of ₹${(totalActiveBalancePaise / 100).toFixed(2)}. Please withdraw or settle your balance before deleting your account.`);
+            err.statusCode = 400;
+            err.code = "WALLET_BALANCE_ACTIVE";
+            throw err;
+          }
+
+          if ((Number(techProfile.outstandingDuesPaise) || 0) > 0) {
+            const err = new Error(`Cannot delete account with outstanding dues of ₹${(techProfile.outstandingDuesPaise / 100).toFixed(2)}. Please settle all dues before deleting your account.`);
+            err.statusCode = 400;
+            err.code = "OUTSTANDING_DUES_EXIST";
+            throw err;
+          }
+
+          const hasPendingPayout = await WithdrawalRequest.exists({
+            technicianId: techProfile._id,
+            status: { $in: ["pending", "requested", "approved", "processing", "manual_review"] },
+          });
+
+          if (hasPendingPayout) {
+            const err = new Error("Cannot delete account while payout requests are pending or in-flight.");
+            err.statusCode = 400;
+            err.code = "PENDING_PAYOUTS_EXIST";
+            throw err;
+          }
+
           const techProfileId = techProfile._id;
           await ServiceBooking.updateMany(
             { technicianId: techProfileId },
@@ -147,10 +179,41 @@ export const deleteUserByIdInternal = async ({ adminUser, targetUserId }) => {
 
       if (user.role === "Technician") {
         const techProfile = await TechnicianProfile.findOne({ userId: targetUserId })
-          .select("_id")
+          .select("_id availableBalancePaise walletBalance reservedBalancePaise reserveBalancePaise outstandingDuesPaise")
           .session(session);
 
         if (techProfile) {
+          const availablePaise = Number(techProfile.availableBalancePaise) || (Number(techProfile.walletBalance) || 0) * 100 || 0;
+          const reservedPaise = Number(techProfile.reservedBalancePaise) || 0;
+          const reservePaise = Number(techProfile.reserveBalancePaise) || 0;
+          const totalActiveBalancePaise = availablePaise + reservedPaise + reservePaise;
+
+          if (totalActiveBalancePaise > 0) {
+            const err = new Error(`Cannot delete technician account with active wallet balance of ₹${(totalActiveBalancePaise / 100).toFixed(2)}. All funds must be settled prior to account deletion.`);
+            err.statusCode = 400;
+            err.code = "WALLET_BALANCE_ACTIVE";
+            throw err;
+          }
+
+          if ((Number(techProfile.outstandingDuesPaise) || 0) > 0) {
+            const err = new Error(`Cannot delete technician account with outstanding dues of ₹${(techProfile.outstandingDuesPaise / 100).toFixed(2)}. Unsettled dues must be recovered prior to deletion.`);
+            err.statusCode = 400;
+            err.code = "OUTSTANDING_DUES_EXIST";
+            throw err;
+          }
+
+          const hasPendingPayout = await WithdrawalRequest.exists({
+            technicianId: techProfile._id,
+            status: { $in: ["pending", "requested", "approved", "processing", "manual_review"] },
+          });
+
+          if (hasPendingPayout) {
+            const err = new Error("Cannot delete technician account while payout requests are pending or in-flight.");
+            err.statusCode = 400;
+            err.code = "PENDING_PAYOUTS_EXIST";
+            throw err;
+          }
+
           await ServiceBooking.updateMany(
             { technicianId: techProfile._id },
             {

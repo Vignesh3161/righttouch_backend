@@ -1,70 +1,114 @@
-# Node.js dependencies
-/node_modules
+# ==============================================================================
+# Righttouch Backend — Git Ignore Rules
+# ==============================================================================
+
+# ── Dependencies ─────────────────────────────────────────────────────────────
+node_modules/
+.pnpm-store/
+.npm/
+
+# ── Environment & Secrets ────────────────────────────────────────────────────
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+
+# Security, Credentials & Certificates
+*.pem
+*.key
+*.cert
+*.crt
+*.pfx
+*.p12
+*Account.json
+*credentials*.json
+*serviceAccount*.json
+serverAccount.json
+serviceAccount.json
+config/firebase-credentials.json
+config/*credentials*.json
+config/*serviceAccount*.json
+
+# ── Documentation ────────────────────────────────────────────────────────────
+docs/
+*.doc
+*.docx
+*.pdf
+
+# ── Tests & Test Artifacts ───────────────────────────────────────────────────
+test/
+tests/
+*.test.js
+*.spec.js
+coverage/
+.nyc_output/
+*.lcov
+.node_repl_history
+
+# ── Postman Collections & Tooling ────────────────────────────────────────────
+postman/
+*postman*
+*Postman*
+
+# ── Logs & Debugging ─────────────────────────────────────────────────────────
+logs/
+*.log
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
+lerna-debug.log*
 
-# Environment variables
-.env
-.env.local
-.env.development.local
-.env.test.local
-.env.production.local
-
-
-# Logs
-logs
-*.log
-logs/*
-pids
+# Process IDs
+pids/
 *.pid
 *.seed
 *.pid.lock
 
-# OS files
-.DS_Store
-Thumbs.db
+# ── Runtime, Cache & Temporary Files ─────────────────────────────────────────
+.cache/
+.temporary/
+temp/
+tmp/
+uploads/
+scratch_*.js
+*.scratch.*
+*.tmp
+*.tmp.*
+*.bak
+*.tgz
+*.tar.gz
+*.zip
 
-# Build artifacts
-/dist
-/build
-/coverage
-/.next
-/out
+# ── Build & Distribution Artifacts ───────────────────────────────────────────
+dist/
+build/
+out/
+.next/
+.nuxt/
+.vercel/
+.serverless/
 
-# IDE / Editor files
+# ── IDEs, Editors & AI Agents ────────────────────────────────────────────────
 .vscode/
 .idea/
+.cursor/
+.agents/
 *.suo
 *.ntvs*
 *.njsproj
 *.sln
+*.swp
+*.swo
+*~
 
-# Temporary & Scratch Files
-scratch_*.js
-*.scratch.js
-*.tmp
-*.tmp.js
-
-# Runtime data
-*.tgz
-.cache/
-.temporary/
-node_modules/.cache/
-.vercel
-.env*.local
-
-
-# Postman: track the canonical collection, ignore local docs/scratch files.
-postman/*
-!postman/postmancollection/
-!postman/postmancollection/**
-postman/postmancollection/docs/
-
-
-# Project documentation and operational scripts are tracked
-config/firebase-credentials.json
-*Account.json
-serverAccount.json
-serviceAccount.json
+# ── Operating System Files ───────────────────────────────────────────────────
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+ehthumbs.db
+Desktop.ini

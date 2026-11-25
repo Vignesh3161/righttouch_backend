@@ -517,7 +517,11 @@ export async function revalidateTechniciansForService(serviceId, districtId, cit
 export const AVAILABILITY_BACKFILL_LIMIT = 25;
 
 export async function backfillBroadcastsForScope({ serviceId = null, districtId = null, cityZoneId = null, limit = AVAILABILITY_BACKFILL_LIMIT, io = null } = {}) {
-  const filter = { status: { $in: ["pending", "broadcasted"] }, technicianId: null };
+  const filter = {
+    status: { $in: ["pending", "broadcasted"] },
+    technicianId: null,
+    "scheduledPool.enabled": { $ne: true },
+  };
   if (serviceId) filter.serviceId = serviceId;
   if (districtId) filter.districtId = districtId;
   if (cityZoneId && mongoose.Types.ObjectId.isValid(String(cityZoneId))) filter.cityZoneId = cityZoneId;

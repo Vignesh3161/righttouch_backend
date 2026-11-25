@@ -5,6 +5,7 @@ import User from "../Schemas/User.js";
 import Service from "../Schemas/Service.js";
 import ServiceBooking from "../Schemas/ServiceBooking.js";
 import JobBroadcast from "../Schemas/TechnicianBroadcast.js";
+import WithdrawalRequest from "../Schemas/WithdrawalRequest.js";
 import { broadcastPendingJobsToTechnician } from "../Utils/technicianMatching.js";
 import { geoAdd, geoRemove } from "../Utils/technicianGeo.js";
 import { handleLocationUpdate, revalidateActiveBroadcasts } from "../Utils/technicianLocation.js";
@@ -17,8 +18,9 @@ import {
 import ZoneServiceMapping from "../Schemas/ZoneServiceMapping.js";
 import { getAvailabilitySnapshot } from "../Services/serviceAvailabilityService.js";
 import CityZone from "../Schemas/CityZone.js";
-import TechnicianSkillRequest from "../Schemas/TechnicianSkillRequest.js";
 import { okLegacy } from "../Utils/apiResponse.js";
+import { getIo } from "../Utils/ioAccess.js";
+import { SOCKET_ROOMS, SOCKET_EVENTS } from "../Utils/socketConstants.js";
 import { getDekForKycDoc, decryptBankDetails } from "../Utils/kycFieldCrypto.js";
 import { maskAccount } from "../Utils/kycPrivacy.js";
 import { writeAuditLog } from "../Utils/audit.js";
@@ -188,9 +190,11 @@ const TECHNICIAN_STATUSES = ["pending", "trained", "approved", "suspended", "del
 const validateSkills = (skills) => {
   if (skills === undefined) return true;
   if (!Array.isArray(skills)) return false;
-  return skills.every((item) =>
-    item && item.serviceId && isValidObjectId(item.serviceId)
-  );
+  return skills.every((item) => {
+    if (!item) return false;
+    const sid = item.serviceId?._id || item.serviceId || item;
+    return sid && isValidObjectId(sid);
+  });
 };
 
 const normalizeServiceIdsInput = (body) => {
@@ -364,40 +368,91 @@ export const addTechnicianSkills = async (req, res) => {
       });
     }
 
-    // Strict per-zone mapping: no active mapping = not available, regardless
-    // of the legacy zoneRestricted flag.
-    {
-      const blockedIds = await findSkillsBlockedByZone({
-        technician,
-        serviceIds: serviceObjectIds,
-      });
-      if (blockedIds.length > 0) {
-        return res.status(400).json({
-          success: false,
-          message: "Some services are not available in your zone",
-          result: { blockedServiceIds: blockedIds },
-        });
-      }
-    }
-
     // Filter out serviceIds that the technician already has
     const existingServiceIds = technician.skills.map((skill) => String(skill.serviceId));
+    const alreadyHadIds = serviceIds.filter((sid) => existingServiceIds.includes(String(sid)));
     const newServiceObjectIds = serviceObjectIds.filter((sid) => !existingServiceIds.includes(String(sid)));
 
     if (newServiceObjectIds.length > 0) {
-      const exp = experienceYears !== undefined ? Number(experienceYears) : 0;
+      const exp = experienceYears !== undefined ? Number(experienceYears) : (technician.experienceYears || 0);
       const newSkills = newServiceObjectIds.map((sid) => ({ serviceId: sid, experienceYears: exp }));
       technician.skills.push(...newSkills);
       await technician.save();
     }
 
     // Populate skills for the response
-    await technician.populate("skills.serviceId", "serviceName");
+    await technician.populate("skills.serviceId", "serviceName category image price description");
+
+    // Fetch catalog active services to separate: already have, newly added, and don't have
+    const allCatalogServices = await Service.find({ isActive: true })
+      .select("_id serviceName category image price description")
+      .sort({ serviceName: 1 })
+      .lean();
+
+    const currentSkillSet = new Set(technician.skills.map((s) => String(s.serviceId?._id || s.serviceId)));
+
+    const additionallyAddedSkills = allCatalogServices.filter((s) =>
+      newServiceObjectIds.some((id) => String(id) === String(s._id))
+    );
+
+    const alreadyExistingSkills = allCatalogServices.filter((s) =>
+      alreadyHadIds.some((id) => String(id) === String(s._id))
+    );
+
+    const allMySkills = allCatalogServices.filter((s) =>
+      currentSkillSet.has(String(s._id))
+    );
+
+    const doesntHaveSkills = allCatalogServices.filter((s) =>
+      !currentSkillSet.has(String(s._id))
+    );
+
+    const counts = {
+      newlyAddedCount: additionallyAddedSkills.length,
+      alreadyExistingCount: alreadyExistingSkills.length,
+      totalMySkillsCount: allMySkills.length,
+      doesntHaveCount: doesntHaveSkills.length,
+    };
+
+    // 📡 Emit real-time Socket.IO event to technician room
+    const io = req.io || getIo();
+    if (io) {
+      const socketPayload = {
+        technicianId: String(technicianProfileId),
+        action: "skills_added",
+        additionallyAddedSkills,
+        alreadyExistingSkills,
+        allMySkills,
+        doesntHaveSkills,
+        counts,
+        updatedAt: new Date().toISOString(),
+      };
+
+      io.to(SOCKET_ROOMS.TECHNICIAN(technicianProfileId)).emit(
+        SOCKET_EVENTS.TECH_SKILLS_UPDATED,
+        socketPayload
+      );
+      if (req.user?.userId) {
+        io.to(SOCKET_ROOMS.USER(req.user.userId)).emit(
+          SOCKET_EVENTS.TECH_SKILLS_UPDATED,
+          socketPayload
+        );
+      }
+    }
 
     return res.status(200).json({
       success: true,
-      message: "Skills added successfully",
-      result: technician,
+      message: newServiceObjectIds.length > 0
+        ? `Successfully added ${newServiceObjectIds.length} skill(s)`
+        : "No new skills to add; services are already on your profile",
+      result: {
+        technician,
+        additionallyAddedSkills,
+        alreadyExistingSkills,
+        allMySkills,
+        doesntHaveSkills,
+        counts,
+      },
     });
   } catch (error) {
     return res.status(500).json({
@@ -450,7 +505,7 @@ export const removeTechnicianSkills = async (req, res) => {
       },
       { new: true, runValidators: true }
     )
-      .populate("skills.serviceId", "serviceName")
+      .populate("skills.serviceId", "serviceName category image price description")
       .select("-password");
 
     if (!technician) {
@@ -461,10 +516,147 @@ export const removeTechnicianSkills = async (req, res) => {
       });
     }
 
+    const allCatalogServices = await Service.find({ isActive: true })
+      .select("_id serviceName category image price description")
+      .sort({ serviceName: 1 })
+      .lean();
+
+    const currentSkillSet = new Set(technician.skills.map((s) => String(s.serviceId?._id || s.serviceId)));
+
+    const removedSkills = allCatalogServices.filter((s) =>
+      serviceIds.includes(String(s._id))
+    );
+
+    const allMySkills = allCatalogServices.filter((s) =>
+      currentSkillSet.has(String(s._id))
+    );
+
+    const doesntHaveSkills = allCatalogServices.filter((s) =>
+      !currentSkillSet.has(String(s._id))
+    );
+
+    const counts = {
+      removedCount: removedSkills.length,
+      totalMySkillsCount: allMySkills.length,
+      doesntHaveCount: doesntHaveSkills.length,
+    };
+
+    // 📡 Emit real-time Socket.IO event to technician room
+    const io = req.io || getIo();
+    if (io) {
+      const socketPayload = {
+        technicianId: String(technicianProfileId),
+        action: "skills_removed",
+        removedSkills,
+        allMySkills,
+        doesntHaveSkills,
+        counts,
+        updatedAt: new Date().toISOString(),
+      };
+
+      io.to(SOCKET_ROOMS.TECHNICIAN(technicianProfileId)).emit(
+        SOCKET_EVENTS.TECH_SKILLS_UPDATED,
+        socketPayload
+      );
+      if (req.user?.userId) {
+        io.to(SOCKET_ROOMS.USER(req.user.userId)).emit(
+          SOCKET_EVENTS.TECH_SKILLS_UPDATED,
+          socketPayload
+        );
+      }
+    }
+
     return res.status(200).json({
       success: true,
       message: "Skills removed successfully",
-      result: technician,
+      result: {
+        technician,
+        removedSkills,
+        allMySkills,
+        doesntHaveSkills,
+        counts,
+      },
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: "Server error",
+      result: { error: error.message },
+    });
+  }
+};
+
+/* ================= GET TECHNICIAN SKILLS (I HAVE VS DOESN'T HAVE) ================= */
+export const getTechnicianSkills = async (req, res) => {
+  try {
+    const technicianProfileId = req.user?.technicianProfileId;
+
+    if (!technicianProfileId || !isValidObjectId(technicianProfileId)) {
+      return res.status(401).json({
+        success: false,
+        message: "Unauthorized",
+        result: {},
+      });
+    }
+
+    const technician = await TechnicianProfile.findById(technicianProfileId)
+      .select("skills experienceYears")
+      .populate("skills.serviceId", "serviceName category image price description")
+      .lean();
+
+    if (!technician) {
+      return res.status(404).json({
+        success: false,
+        message: "Technician profile not found",
+        result: {},
+      });
+    }
+
+    const currentSkillMap = new Map();
+    for (const sk of technician.skills || []) {
+      const srvId = String(sk.serviceId?._id || sk.serviceId);
+      currentSkillMap.set(srvId, sk);
+    }
+
+    const allCatalogServices = await Service.find({ isActive: true })
+      .select("_id serviceName category image price description")
+      .sort({ serviceName: 1 })
+      .lean();
+
+    const skillsIHave = [];
+    const skillsIDoNotHave = [];
+
+    for (const srv of allCatalogServices) {
+      const srvId = String(srv._id);
+      if (currentSkillMap.has(srvId)) {
+        const userSkill = currentSkillMap.get(srvId);
+        skillsIHave.push({
+          ...srv,
+          hasSkill: true,
+          experienceYears: userSkill.experienceYears ?? technician.experienceYears ?? 0,
+        });
+      } else {
+        skillsIDoNotHave.push({
+          ...srv,
+          hasSkill: false,
+        });
+      }
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Technician skills retrieved successfully",
+      result: {
+        technicianId: technicianProfileId,
+        overallExperienceYears: technician.experienceYears || 0,
+        skillsIHave,
+        skillsIDoNotHave,
+        counts: {
+          totalCatalogServices: allCatalogServices.length,
+          skillsIHaveCount: skillsIHave.length,
+          skillsIDoNotHaveCount: skillsIDoNotHave.length,
+        },
+      },
     });
   } catch (error) {
     return res.status(500).json({
@@ -783,9 +975,8 @@ export const getZoneServicesForTechnician = async (req, res) => {
       zoneIds: [zone._id],
     });
 
-    // If technician is authenticated, fetch their current skills and pending skill requests
+    // If technician is authenticated, fetch their current skills
     let techSkillSet = new Set();
-    let pendingRequestMap = new Map();
 
     if (req.user?.technicianProfileId) {
       const techProfile = await TechnicianProfile.findById(req.user.technicianProfileId)
@@ -794,30 +985,13 @@ export const getZoneServicesForTechnician = async (req, res) => {
       if (techProfile?.skills) {
         techSkillSet = new Set(techProfile.skills.map((s) => String(s.serviceId)));
       }
-
-      const pendingRequests = await TechnicianSkillRequest.find({
-        technicianId: req.user.technicianProfileId,
-        status: { $in: ["pending", "rejected"] },
-      }).lean();
-
-      for (const pr of pendingRequests) {
-        pendingRequestMap.set(String(pr.serviceId), pr);
-      }
     }
 
     const formattedServices = allServices.map((srv) => {
       const srvId = String(srv._id);
       const mappingData = activeMappedServiceMap.get(srvId) || null;
-      const isMapped = Boolean(mappingData);
       const evaluation = availabilitySnapshot.evaluate(srv._id, districtId, zone._id);
-
-      let skillStatus = "not_added";
-      if (techSkillSet.has(srvId)) {
-        skillStatus = "approved";
-      } else if (pendingRequestMap.has(srvId)) {
-        const pr = pendingRequestMap.get(srvId);
-        skillStatus = pr.status === "pending" ? "pending_approval" : "rejected";
-      }
+      const hasSkill = techSkillSet.has(srvId);
 
       return {
         _id: srv._id,
@@ -828,14 +1002,16 @@ export const getZoneServicesForTechnician = async (req, res) => {
         price: srv.price,
         isAvailableInZone: evaluation.available,
         pricingMultiplier: mappingData?.pricingMultiplier || 1.0,
-        skillStatus,
-        hasSkill: techSkillSet.has(srvId),
-        canRequestSkill: !techSkillSet.has(srvId) && skillStatus !== "pending_approval",
+        skillStatus: hasSkill ? "approved" : "not_added",
+        hasSkill,
+        canRequestSkill: !hasSkill,
       };
     });
 
     const availableServices = formattedServices.filter((s) => s.isAvailableInZone);
     const unavailableServices = formattedServices.filter((s) => !s.isAvailableInZone);
+    const skillsIHave = formattedServices.filter((s) => s.hasSkill);
+    const skillsIDoNotHave = formattedServices.filter((s) => !s.hasSkill);
 
     return res.status(200).json({
       success: true,
@@ -850,6 +1026,15 @@ export const getZoneServicesForTechnician = async (req, res) => {
         services: formattedServices,
         availableServices,
         unavailableServices,
+        skillsIHave,
+        skillsIDoNotHave,
+        counts: {
+          totalServicesCount: formattedServices.length,
+          skillsIHaveCount: skillsIHave.length,
+          skillsIDoNotHaveCount: skillsIDoNotHave.length,
+          availableInZoneCount: availableServices.length,
+          unavailableInZoneCount: unavailableServices.length,
+        },
       },
     });
   } catch (error) {
@@ -857,164 +1042,6 @@ export const getZoneServicesForTechnician = async (req, res) => {
     return res.status(500).json({
       success: false,
       message: "Server error fetching zone services",
-      result: { error: error.message },
-    });
-  }
-};
-
-/* ==========================================================================
-   📝 STEP 6: SUBMIT TECHNICIAN SKILL / NEW SERVICE REQUEST
-   Allows technician to request approval for a new skill/service.
-   ========================================================================== */
-export const submitTechnicianSkillRequest = async (req, res) => {
-  try {
-    const technicianProfileId = req.user?.technicianProfileId;
-    const authUserId = req.user?.userId;
-
-    if (!technicianProfileId || !isValidObjectId(technicianProfileId)) {
-      return res.status(401).json({
-        success: false,
-        message: "Unauthorized",
-        result: {},
-      });
-    }
-
-    const { serviceId, experienceYears = 0, reason, documentUrls = [], zoneId } = req.body;
-
-    if (!serviceId || !isValidObjectId(serviceId)) {
-      return res.status(400).json({
-        success: false,
-        message: "Valid serviceId is required",
-        result: {},
-      });
-    }
-
-    if (!reason || typeof reason !== "string" || !reason.trim()) {
-      return res.status(400).json({
-        success: false,
-        message: "Reason for requesting the service is required",
-        result: {},
-      });
-    }
-
-    const exp = Number(experienceYears);
-    if (!Number.isFinite(exp) || exp < 0 || exp > 15) {
-      return res.status(400).json({
-        success: false,
-        message: "Experience years must be between 0 and 15",
-        result: {},
-      });
-    }
-
-    const serviceDoc = await Service.findById(serviceId).lean();
-    if (!serviceDoc || !serviceDoc.isActive) {
-      return res.status(404).json({
-        success: false,
-        message: "Service not found or inactive",
-        result: {},
-      });
-    }
-
-    const techProfile = await TechnicianProfile.findById(technicianProfileId);
-    if (!techProfile) {
-      return res.status(404).json({
-        success: false,
-        message: "Technician profile not found",
-        result: {},
-      });
-    }
-
-    // Check if skill is already approved
-    const alreadyHasSkill = (techProfile.skills || []).some(
-      (s) => String(s.serviceId) === String(serviceId)
-    );
-    if (alreadyHasSkill) {
-      return res.status(400).json({
-        success: false,
-        message: "You already have this skill approved on your profile",
-        result: {},
-      });
-    }
-
-    // Check if there is an existing pending request
-    const existingPending = await TechnicianSkillRequest.findOne({
-      technicianId: technicianProfileId,
-      serviceId,
-      status: "pending",
-    });
-    if (existingPending) {
-      return res.status(400).json({
-        success: false,
-        message: "A request for this service is already pending admin review",
-        result: { requestId: existingPending._id },
-      });
-    }
-
-    const effectiveZoneId = zoneId && isValidObjectId(zoneId) ? zoneId : techProfile.cityZoneId;
-    const effectiveDistrictId = techProfile.primaryDistrictId || techProfile.primaryCityId;
-
-    const skillRequest = await TechnicianSkillRequest.create({
-      technicianId: technicianProfileId,
-      userId: authUserId,
-      districtId: effectiveDistrictId,
-      zoneId: effectiveZoneId,
-      serviceId,
-      serviceName: serviceDoc.serviceName,
-      experienceYears: exp,
-      reason: reason.trim(),
-      documentUrls: Array.isArray(documentUrls) ? documentUrls : [],
-      status: "pending",
-    });
-
-    return res.status(201).json({
-      success: true,
-      message: "Skill request submitted successfully. It will be reviewed by Admin.",
-      result: skillRequest,
-    });
-  } catch (error) {
-    console.error("submitTechnicianSkillRequest Error:", error);
-    return res.status(500).json({
-      success: false,
-      message: "Server error submitting skill request",
-      result: { error: error.message },
-    });
-  }
-};
-
-/* ==========================================================================
-   📜 GET MY TECHNICIAN SKILL REQUESTS
-   ========================================================================== */
-export const getMyTechnicianSkillRequests = async (req, res) => {
-  try {
-    const technicianProfileId = req.user?.technicianProfileId;
-
-    if (!technicianProfileId || !isValidObjectId(technicianProfileId)) {
-      return res.status(401).json({
-        success: false,
-        message: "Unauthorized",
-        result: {},
-      });
-    }
-
-    const requests = await TechnicianSkillRequest.find({
-      technicianId: technicianProfileId,
-    })
-      .sort({ createdAt: -1 })
-      .populate("serviceId", "serviceName image category price")
-      .populate("districtId", "name code")
-      .populate("zoneId", "name zoneCode")
-      .lean();
-
-    return res.status(200).json({
-      success: true,
-      message: "Skill requests fetched successfully",
-      result: requests,
-    });
-  } catch (error) {
-    console.error("getMyTechnicianSkillRequests Error:", error);
-    return res.status(500).json({
-      success: false,
-      message: "Server error fetching skill requests",
       result: { error: error.message },
     });
   }
@@ -1179,32 +1206,12 @@ export const createTechnician = async (req, res) => {
       }
     }
 
-    // Strict per-zone mapping gate for skill updates.
-    if (skills !== undefined && Array.isArray(skills) && skills.length > 0) {
-      const techDoc = await TechnicianProfile.findById(technicianProfileId)
-        .select("enabledCityZoneIds")
-        .lean();
-      const skillServiceIds = skills.map((s) => new mongoose.Types.ObjectId(s.serviceId));
-      const unapprovedIds = await findSkillsBlockedByZone({
-        technician: techDoc,
-        serviceIds: skillServiceIds,
+    if (skills !== undefined && Array.isArray(skills)) {
+      profileUpdate.skills = skills.map((s) => {
+        const sid = s?.serviceId?._id || s?.serviceId || s;
+        const exp = s?.experienceYears !== undefined ? Number(s.experienceYears) : (experienceYears !== undefined ? Number(experienceYears) : 0);
+        return { serviceId: sid, experienceYears: exp };
       });
-
-      if (unapprovedIds.length > 0) {
-        const unapprovedDocs = await Service.find({ _id: { $in: unapprovedIds } }).select("serviceName").lean();
-        const unapprovedNames = unapprovedDocs.map((d) => d.serviceName).join(", ");
-        return res.status(400).json({
-          success: false,
-          code: "SERVICE_NOT_AVAILABLE_IN_ZONE",
-          message: `The following services are not available in your service area: ${unapprovedNames}. Please submit a skill request for approval.`,
-          result: {
-            blockedServiceIds: unapprovedIds,
-            unapprovedNames,
-          },
-        });
-      }
-
-      profileUpdate.skills = skills;
     } else if (skills !== undefined) {
       profileUpdate.skills = skills;
     }
@@ -1626,10 +1633,6 @@ export const updateTechnician = async (req, res) => {
       if (!validateSkills(skills)) {
         return res.status(400).json({ success: false, message: "Invalid skills format", result: {} });
       }
-      const hasOverExperience = skills.some(s => s.experienceYears !== undefined && s.experienceYears > 15);
-      if (hasOverExperience) {
-        return res.status(400).json({ success: false, message: "Experience cannot exceed 15 years", result: {} });
-      }
     }
 
     let technician = await TechnicianProfile.findById(technicianProfileId);
@@ -1654,21 +1657,6 @@ export const updateTechnician = async (req, res) => {
       requestedOnline: availability?.isOnline === true,
     };
 
-    if (skills !== undefined && Array.isArray(skills) && skills.length > 0) {
-      const skillServiceIds = skills.map((s) => new mongoose.Types.ObjectId(s.serviceId));
-      const blockedIds = await findSkillsBlockedByZone({ technician, serviceIds: skillServiceIds });
-      if (blockedIds.length > 0) {
-        const blockedDocs = await Service.find({ _id: { $in: blockedIds } }).select("serviceName").lean();
-        const blockedNames = blockedDocs.map((d) => d.serviceName).join(", ");
-        return res.status(400).json({
-          success: false,
-          code: "SERVICE_NOT_AVAILABLE_IN_ZONE",
-          message: `The following services are not available in your service area: ${blockedNames}. Please submit a skill request for approval.`,
-          result: { blockedServiceIds: blockedIds, unapprovedNames: blockedNames },
-        });
-      }
-    }
-
     await session.withTransaction(async () => {
       // 1. Update TechnicianProfile fields
       if (locality !== undefined) technician.locality = locality;
@@ -1678,7 +1666,13 @@ export const updateTechnician = async (req, res) => {
       if (pincode !== undefined) technician.pincode = pincode;
       if (experienceYears !== undefined) technician.experienceYears = experienceYears;
       if (specialization !== undefined) technician.specialization = specialization;
-      if (skills !== undefined) technician.skills = skills;
+      if (skills !== undefined && Array.isArray(skills)) {
+        technician.skills = skills.map((s) => {
+          const sid = s?.serviceId?._id || s?.serviceId || s;
+          const exp = s?.experienceYears !== undefined ? Number(s.experienceYears) : (technician.experienceYears || 0);
+          return { serviceId: sid, experienceYears: exp };
+        });
+      }
 
       // GPS supplied with the availability toggle is persisted atomically so
       // the freshness gate below cannot race a separate /location request.
@@ -2099,6 +2093,52 @@ export const deleteTechnician = async (req, res) => {
         success: false,
         message: "Access denied",
         result: {},
+      });
+    }
+
+    // 🛡️ FINANCIAL INTEGRITY GUARD:
+    // Prevent deletion of technician profiles with active wallet balance, pending payouts, or outstanding dues.
+    const availablePaise = Number(technician.availableBalancePaise) || (Number(technician.walletBalance) || 0) * 100 || 0;
+    const reservedPaise = Number(technician.reservedBalancePaise) || 0;
+    const reservePaise = Number(technician.reserveBalancePaise) || 0;
+    const totalActiveBalancePaise = availablePaise + reservedPaise + reservePaise;
+
+    if (totalActiveBalancePaise > 0) {
+      await session.abortTransaction();
+      return res.status(400).json({
+        success: false,
+        code: "WALLET_BALANCE_ACTIVE",
+        message: `Cannot delete technician with active wallet balance of ₹${(totalActiveBalancePaise / 100).toFixed(2)}. All funds must be withdrawn or settled prior to deletion.`,
+        result: {
+          availableBalance: availablePaise / 100,
+          reservedBalance: reservedPaise / 100,
+          reserveBalance: reservePaise / 100,
+        },
+      });
+    }
+
+    if ((Number(technician.outstandingDuesPaise) || 0) > 0) {
+      await session.abortTransaction();
+      return res.status(400).json({
+        success: false,
+        code: "OUTSTANDING_DUES_EXIST",
+        message: `Cannot delete technician with outstanding dues of ₹${(technician.outstandingDuesPaise / 100).toFixed(2)}. Unsettled dues must be recovered prior to deletion.`,
+        result: { outstandingDues: technician.outstandingDuesPaise / 100 },
+      });
+    }
+
+    const pendingWithdrawal = await WithdrawalRequest.findOne({
+      technicianId: technician._id,
+      status: { $in: ["pending", "requested", "approved", "processing", "manual_review"] },
+    });
+
+    if (pendingWithdrawal) {
+      await session.abortTransaction();
+      return res.status(400).json({
+        success: false,
+        code: "PENDING_PAYOUTS_EXIST",
+        message: "Cannot delete technician while payout requests are pending or in-flight.",
+        result: { pendingWithdrawalId: pendingWithdrawal._id },
       });
     }
 

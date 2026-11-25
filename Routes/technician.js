@@ -9,6 +9,7 @@ import {
   getTechnicianById,
   getMyTechnician,
   updateTechnician,
+  getTechnicianSkills,
   addTechnicianSkills,
   removeTechnicianSkills,
   updateTechnicianStatus,
@@ -20,8 +21,6 @@ import {
   getRegistrationZones,
   validateRegistrationLocation,
   getZoneServicesForTechnician,
-  submitTechnicianSkillRequest,
-  getMyTechnicianSkillRequests,
   getTechnicianServiceBaseLocation,
   updateTechnicianServiceBaseLocation,
   updateMyServiceBaseLocation,
@@ -29,6 +28,12 @@ import {
 } from "../Controllers/technician.js";
 import { technicianLogin, verifyTechnicianOtp } from "../Controllers/User.js";
 import { respondToJob, getMyJobs } from "../Controllers/technicianBroadcastController.js";
+import {
+  technicianListScheduledPool,
+  technicianGetScheduledJobDetails,
+  technicianClaimScheduledPoolJob,
+  technicianDeclineScheduledPoolJob,
+} from "../Controllers/scheduledPoolController.js";
 import { initiateBookingCall } from "../Controllers/callLogController.js";
 import {
   submitTechnicianKyc,
@@ -128,10 +133,6 @@ router.post("/registration/validate-location", validateRegistrationLocation);
 router.get("/registration/zone-services", getZoneServicesForTechnician);
 router.get("/zone-services", Auth, isTechnician, getZoneServicesForTechnician);
 
-// Step 6: Technician Skill Requests (Requesting unapproved/new skills)
-router.post("/skill-requests", Auth, isTechnician, submitTechnicianSkillRequest);
-router.get("/skill-requests", Auth, isTechnician, getMyTechnicianSkillRequests);
-
 /* ================= TECHNICIAN AUTH ================= */
 // H2: login OTP issuance + verification must be rate-limited like every other
 // OTP endpoint (these previously had no limiter at all).
@@ -151,6 +152,7 @@ router.get("/technicianAll", Auth, authorizeRoles("Admin", "Owner"), getAllTechn
 router.get("/technicianById/:id", Auth, getTechnicianById);
 router.get("/technician/me", Auth, getMyTechnician);
 router.put("/updateTechnician", Auth, updateTechnician);
+router.get("/technician/skills", Auth, isTechnician, getTechnicianSkills);
 router.put("/technician/skills/add", Auth, isTechnician, addTechnicianSkills);
 router.put("/technician/skills/remove", Auth, isTechnician, removeTechnicianSkills);
 router.put("/technician/status", Auth, authorizeRoles("Owner"), updateTechnicianStatus);
@@ -242,6 +244,12 @@ router.delete("/technician/kyc/orphaned/:kycId", Auth, authorizeRoles("Admin", "
 router.get("/job-broadcast/my-jobs", Auth, isTechnician, getMyJobs);
 
 router.put("/job-broadcast/respond/:id", Auth, isTechnician, respondToJob);
+
+/* ================= SCHEDULED JOB POOL ================= */
+router.get("/scheduled-pool", Auth, isTechnician, technicianListScheduledPool);
+router.get("/scheduled-pool/:id", Auth, isTechnician, technicianGetScheduledJobDetails);
+router.post("/scheduled-pool/:id/claim", Auth, isTechnician, technicianClaimScheduledPoolJob);
+router.post("/scheduled-pool/:id/decline", Auth, isTechnician, technicianDeclineScheduledPoolJob);
 router.put("/booking/technician/cancel/:id", Auth, isTechnician, technicianCancelBooking);
 router.put("/booking/reaccept/:id", Auth, isTechnician, acceptCancelledJob); // Re-accept cancelled job (optional % penalty, admin-configured)
 

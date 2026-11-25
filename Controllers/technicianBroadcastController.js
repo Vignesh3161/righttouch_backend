@@ -707,6 +707,8 @@ export const respondToJob = async (req, res) => {
       acceptUpdate.slotEndAt = slot.slotEndAt || null;
       acceptUpdate.customerStatusLabel = null;
       acceptUpdate.dispatchEligibleAt = null;
+      // Scheduled booking accepted by technician: clear unassigned autoCancel deadline
+      acceptUpdate.autoCancelAt = null;
     }
 
     const claimFilter = {

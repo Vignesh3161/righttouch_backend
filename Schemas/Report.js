@@ -65,6 +65,7 @@ const reportSchema = new mongoose.Schema(
         "technician_misconduct",
         "goodwill",
         "product_issue",
+        "post_completion_cancellation",
         "other",
       ],
       default: "quality_dispute",
@@ -95,6 +96,89 @@ const reportSchema = new mongoose.Schema(
       default: null,
     },
 
+    // Post-completion cancellation penalty lifecycle. Kept separate from the
+    // complaint status so Admin investigation and Owner financial approval
+    // remain independently auditable.
+    penaltyPolicy: {
+      type: String,
+      enum: ["post_completion_cancellation", null],
+      default: null,
+    },
+    penaltyStatus: {
+      type: String,
+      enum: [
+        "none",
+        "pending_investigation",
+        "pending_owner_approval",
+        "applying",
+        "applied",
+        "rejected",
+        "waived",
+        "reversal_recommended",
+        "reversed",
+        "partially_reversed",
+      ],
+      default: "none",
+      index: true,
+    },
+    policyAmountPaise: { type: Number, default: 0, min: 0 },
+    recommendedPenaltyPaise: { type: Number, default: 0, min: 0 },
+    approvedPenaltyPaise: { type: Number, default: 0, min: 0 },
+    penaltyAppliedPaise: { type: Number, default: 0, min: 0 },
+    penaltyDuesPaise: { type: Number, default: 0, min: 0 },
+    penaltyTransactionId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "WalletTransaction",
+      default: null,
+    },
+    penaltyRecommendedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+    penaltyRecommendedAt: { type: Date, default: null },
+    penaltyRecommendationNote: { type: String, default: null },
+    reversalRecommendedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+    reversalRecommendedAt: { type: Date, default: null },
+    reversalRecommendationNote: { type: String, default: null },
+    recommendedReversalPaise: { type: Number, default: 0, min: 0 },
+    reversedPenaltyPaise: { type: Number, default: 0, min: 0 },
+    reversalTransactionId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "WalletTransaction",
+      default: null,
+    },
+    reversalApprovedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+    reversalApprovedAt: { type: Date, default: null },
+    reversalNote: { type: String, default: null },
+    penaltyDecision: {
+      type: String,
+      enum: ["approve", "reject", "waive", null],
+      default: null,
+    },
+    penaltyDecidedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+    penaltyDecidedAt: { type: Date, default: null },
+    penaltyDecisionNote: { type: String, default: null },
+    penaltyApprovedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+    penaltyApprovedAt: { type: Date, default: null },
+    penaltyAppliedAt: { type: Date, default: null },
+
     // Technician Response & Evidence
     technicianResponse: { type: String, default: null },
     technicianImages: { type: [String], default: [] },
@@ -123,5 +207,7 @@ reportSchema.index({ status: 1, slaDeadline: 1 });
 reportSchema.index({ customerId: 1, createdAt: -1 });
 reportSchema.index({ bookingId: 1, status: 1 });
 reportSchema.index({ isRead: 1, status: 1 });
+reportSchema.index({ penaltyStatus: 1, createdAt: -1 });
+reportSchema.index({ bookingId: 1, penaltyPolicy: 1 });
 
 export default mongoose.models.Report || mongoose.model("Report", reportSchema);

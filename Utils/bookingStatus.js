@@ -65,6 +65,15 @@ export const bookingDeadlineFilter = (now = new Date()) => ({
 
 export const isBookingPastAutoCancel = (booking, now = new Date()) => {
   if (!booking?.autoCancelAt) return false;
+  // An assigned, in-progress or completed booking is never expired by unassigned deadline
+  if (
+    booking?.technicianId ||
+    ["accepted", "on_the_way", "reached", "in_progress", "completed"].includes(
+      normalizeBookingStatus(booking?.status)
+    )
+  ) {
+    return false;
+  }
   const deadline = new Date(booking.autoCancelAt).getTime();
   return Number.isFinite(deadline) && deadline <= now.getTime();
 };

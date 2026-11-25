@@ -90,6 +90,20 @@ const TEMPLATES = {
       body: `₹${amountRupees || 0} was deducted from your earnings for booking ${bookingCode || ""}.`.trim(),
     }),
   },
+  PENALTY_APPLIED: {
+    en: ({ amountRupees, deductedRupees, duesRupees } = {}) => ({
+      title: "Penalty Applied",
+      body: `A ₹${amountRupees || 0} penalty was applied. ₹${deductedRupees || 0} was deducted from your wallet${
+        Number(duesRupees) > 0 ? ` and ₹${duesRupees} was added to outstanding dues` : ""
+      }.`.trim(),
+    }),
+  },
+  PENALTY_CLEARED: {
+    en: ({ status, reason } = {}) => ({
+      title: "Penalty Update",
+      body: reason || `The post-completion cancellation penalty was ${status || "cleared"}.`.trim(),
+    }),
+  },
   HOLD_RELEASED: {
     en: ({ bookingCode } = {}) => ({
       title: "✅ Earnings Hold Released",

@@ -4,6 +4,8 @@ import ServiceBooking from "../Schemas/ServiceBooking.js";
 import ProductBooking from "../Schemas/ProductBooking.js";
 import Refund from "../Schemas/Refund.js";
 import ReserveHold from "../Schemas/ReserveHold.js";
+import Payment from "../Schemas/Payment.js";
+import { createRefund } from "../Utils/refundEngine.js";
 import { freezeForComplaint, releaseOnResolution } from "../Utils/complaintFreeze.js";
 import { getRefundPolicy, withinComplaintWindow } from "../Utils/refundPolicy.js";
 import { getReportCategories, isValidCategory } from "../Utils/reportCategories.js";
@@ -11,6 +13,11 @@ import { writeAuditLog } from "../Utils/audit.js";
 import { notify } from "./notificationService.js";
 import { broadcastAdminUnreadCounts } from "../Controllers/adminNotificationController.js";
 import { getIo } from "../Utils/ioAccess.js";
+import {
+  getPenaltyPolicy,
+  POST_COMPLETION_CANCELLATION_POLICY,
+} from "./penaltyPolicyService.js";
+import { paiseToRupees } from "../Utils/money.js";
 
 /**
  * Internal Complaint & Report Service
@@ -20,6 +27,19 @@ import { getIo } from "../Utils/ioAccess.js";
  */
 
 const TERMINAL_STATUSES = ["resolved_refunded", "resolved_no_refund", "withdrawn", "expired"];
+
+const closePendingPenalty = (report, { decision = "reject", note = null, adminUser = null } = {}) => {
+  if (report.penaltyPolicy !== POST_COMPLETION_CANCELLATION_POLICY) return false;
+  if (!["pending_investigation", "pending_owner_approval"].includes(report.penaltyStatus)) {
+    return false;
+  }
+  report.penaltyStatus = decision === "waive" ? "waived" : "rejected";
+  report.penaltyDecision = decision === "waive" ? "waive" : "reject";
+  report.penaltyDecidedBy = adminUser?.userId || null;
+  report.penaltyDecidedAt = new Date();
+  report.penaltyDecisionNote = note || null;
+  return true;
+};
 
 /**
  * Creates a complaint (report) with booking ownership check, complaint window check,
@@ -46,7 +66,7 @@ export const createComplaintInternal = async ({
     err.statusCode = 400;
     throw err;
   }
-  if (category && !isValidCategory(category)) {
+  if (category && !(await isValidCategory(category))) {
     const err = new Error("Invalid category");
     err.statusCode = 400;
     throw err;
@@ -86,6 +106,48 @@ export const createComplaintInternal = async ({
   const technicianId = explicitTechId || booking.technicianId || null;
   const serviceId = explicitServiceId || (bookingType === "service" ? booking.serviceId : undefined);
   const productId = explicitProductId || (bookingType === "product" ? booking.productId : undefined);
+  const resolvedCategory = category || "quality_dispute";
+
+  let penaltySnapshot = {};
+  if (resolvedCategory === POST_COMPLETION_CANCELLATION_POLICY) {
+    if (bookingType !== "service") {
+      const err = new Error("Post-completion cancellation applies only to service bookings");
+      err.statusCode = 400;
+      throw err;
+    }
+    if (booking.status !== "completed") {
+      const err = new Error("Post-completion cancellation penalty is only available after service completion");
+      err.statusCode = 409;
+      throw err;
+    }
+    if (!technicianId) {
+      const err = new Error("Post-completion cancellation penalty requires an assigned technician");
+      err.statusCode = 409;
+      throw err;
+    }
+
+    const existingPenalty = await Report.findOne({
+      bookingId,
+      penaltyPolicy: POST_COMPLETION_CANCELLATION_POLICY,
+      penaltyStatus: {
+        $in: ["pending_investigation", "pending_owner_approval", "applying", "applied"],
+      },
+    }).lean();
+    if (existingPenalty) {
+      const err = new Error("A post-completion cancellation penalty case already exists for this booking");
+      err.statusCode = 409;
+      throw err;
+    }
+
+    const policy = await getPenaltyPolicy();
+    penaltySnapshot = {
+      penaltyPolicy: POST_COMPLETION_CANCELLATION_POLICY,
+      penaltyStatus: "pending_investigation",
+      policyAmountPaise: policy.amountPaise,
+      penaltyAmount: paiseToRupees(policy.amountPaise),
+      faultParty: "technician",
+    };
+  }
 
   const report = await Report.create({
     bookingId,
@@ -96,9 +158,10 @@ export const createComplaintInternal = async ({
     customerId,
     complaint,
     image: image || null,
-    category: category || "quality_dispute",
+    category: resolvedCategory,
     status: "open",
     slaDeadline: new Date(Date.now() + 24 * 3600 * 1000),
+    ...penaltySnapshot,
   });
 
   try {
@@ -242,7 +305,9 @@ export const adminGetComplaintInternal = async (reportId) => {
   }
 
   let defaultPenaltyAmount = 0;
-  if (holds && holds.length > 0) {
+  if (report.penaltyPolicy === POST_COMPLETION_CANCELLATION_POLICY) {
+    defaultPenaltyAmount = paiseToRupees(report.policyAmountPaise);
+  } else if (holds && holds.length > 0) {
     const totalHoldPaise = holds.reduce((acc, h) => acc + (h.amountPaise || 0), 0);
     defaultPenaltyAmount = totalHoldPaise / 100;
   } else {
@@ -372,6 +437,13 @@ export const adminUpdateComplaintStatusInternal = async ({
   }
 
   // Terminal transition: release reserve hold & payout block
+  if (TERMINAL_STATUSES.includes(status)) {
+    closePendingPenalty(report, {
+      decision: "reject",
+      note: resolutionNote || "Complaint closed before penalty approval",
+      adminUser,
+    });
+  }
   report.reviewedBy = adminUser?.userId || null;
   report.reviewedAt = new Date();
   await report.save();
@@ -474,6 +546,11 @@ export const resolveLegacyReportInternal = async ({ reportId, inputStatus, resol
     report.reviewedBy = adminUser.userId;
     report.reviewedAt = new Date();
   }
+  closePendingPenalty(report, {
+    decision: "reject",
+    note: resolutionNote || "Complaint resolved through legacy endpoint",
+    adminUser,
+  });
 
   await report.save();
 
@@ -527,6 +604,7 @@ export const adminRejectComplaintInternal = async ({ reportId, reason, adminUser
   report.reviewedBy = adminUser.userId;
   report.reviewedAt = new Date();
   report.resolutionNote = reason;
+  closePendingPenalty(report, { decision: "reject", note: reason, adminUser });
   await report.save();
 
   try {
@@ -601,6 +679,10 @@ export const customerWithdrawComplaintInternal = async ({ customerId, reportId, 
   report.status = "withdrawn";
   report.withdrawnAt = new Date();
   report.withdrawalReason = reason || "Customer withdrew complaint";
+  closePendingPenalty(report, {
+    decision: "waive",
+    note: "Complaint withdrawn by customer",
+  });
   await report.save();
 
   // 🔒 Multi-complaint guarded release of financial hold

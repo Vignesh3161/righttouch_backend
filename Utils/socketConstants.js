@@ -30,6 +30,7 @@ export const SOCKET_EVENTS = {
     TECH_JOBS_CHANGED: "technician:jobs_changed",
     TECH_LOCATION_REQUIRED: "technician:location_required",
     TECH_OFFLINE: "technician:offline",
+    TECH_SKILLS_UPDATED: "technician:skills_updated",
     JOB_CANCELLED_BY_CUSTOMER: "job_cancelled_by_customer",
 
     // 📋 Job/Booking Events
@@ -83,6 +84,8 @@ export const SOCKET_EVENTS = {
     HOLD_RELEASED: "hold:released",
     COMPLAINT_RESOLVED_IN_FAVOUR: "complaint:resolved_in_favour",
     COMPLAINT_STATUS_UPDATED: "complaint:status_updated",
+    PENALTY_APPLIED: "penalty:applied",
+    PENALTY_CLEARED: "penalty:cleared",
     REFUND_MANUAL_REVIEW: "refund:manual_review",
     CREDIT_NOTE_DEADLINE_APPROACHING: "credit_note:deadline_approaching",
 };

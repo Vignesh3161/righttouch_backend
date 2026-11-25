@@ -34,7 +34,6 @@ export const createService = async (req, res) => {
       whatIncluded,
       whatNotIncluded,
       serviceHighlights,
-      cancellationPolicy,
       // New fields
       frequentlyAskedQuestions,
       supportedBrands,
@@ -44,6 +43,7 @@ export const createService = async (req, res) => {
       serviceChecklist,
       requiresSpareParts,
       duration,
+      durationMinutes,
       siteVisitRequired,
       serviceWarranty,
       isPopular,
@@ -110,6 +110,15 @@ export const createService = async (req, res) => {
       });
     }
 
+    let durationMins = 60;
+    if (durationMinutes !== undefined) {
+      const parsed = toNumber(durationMinutes);
+      if (!Number.isNaN(parsed) && parsed >= 15 && parsed <= 480) {
+        durationMins = parsed;
+      }
+    }
+    const displayDuration = duration?.trim() || `${durationMins} mins`;
+
     const serviceData = {
       categoryId,
       serviceName,
@@ -123,7 +132,6 @@ export const createService = async (req, res) => {
       whatIncluded,
       whatNotIncluded,
       serviceHighlights,
-      cancellationPolicy,
       // New fields mapping
       frequentlyAskedQuestions,
       supportedBrands,
@@ -132,7 +140,8 @@ export const createService = async (req, res) => {
       toolsEquipments,
       serviceChecklist,
       requiresSpareParts,
-      duration,
+      duration: displayDuration,
+      durationMinutes: durationMins,
       siteVisitRequired,
       serviceWarranty,
       isPopular: isPopular || false,
@@ -846,19 +855,29 @@ export const updateService = async (req, res) => {
       service.deletedBy = null;
     }
 
-    // Handle other fields (arrays, strings, bools)
+    // Handle other fields (arrays, strings, bools, numeric duration)
     const allowedUpdates = [
       "categoryId", "serviceName", "description", "serviceType", "pricingType",
-      "whatIncluded", "whatNotIncluded", "serviceHighlights", "cancellationPolicy",
+      "whatIncluded", "whatNotIncluded", "serviceHighlights",
       "frequentlyAskedQuestions", "supportedBrands", "rectifyMethod", "faultReasons",
-      "toolsEquipments", "serviceChecklist", "requiresSpareParts", "duration",
+      "toolsEquipments", "serviceChecklist", "requiresSpareParts", "duration", "durationMinutes",
       "siteVisitRequired", "serviceWarranty", "isPopular", "isRecommended", "isActive",
       "minimumVisitCharge"
     ];
 
     allowedUpdates.forEach((field) => {
       if (updateData[field] !== undefined) {
-        service[field] = updateData[field];
+        if (field === "durationMinutes") {
+          const parsed = toNumber(updateData[field]);
+          if (!Number.isNaN(parsed) && parsed >= 15 && parsed <= 480) {
+            service.durationMinutes = parsed;
+            if (updateData.duration === undefined && !service.duration) {
+              service.duration = `${parsed} mins`;
+            }
+          }
+        } else {
+          service[field] = updateData[field];
+        }
       }
     });
 

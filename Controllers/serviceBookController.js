@@ -11,7 +11,7 @@ import Service from "../Schemas/Service.js";
 import Address from "../Schemas/Address.js";
 import mongoose from "mongoose";
 import { broadcastJobToTechnicians } from "../Utils/sendNotification.js";
-import { notifyCustomerJobAccepted } from "../Utils/sendNotification.js";
+import { notifyCustomerJobAccepted, emitJobsChanged } from "../Utils/sendNotification.js";
 import { broadcastPendingJobsToTechnician, findEligibleTechniciansForService, loadCommittedQueues, evaluateJobFeasibility } from "../Utils/technicianMatching.js";
 import { findNearbyTechnicians } from "../Utils/findNearbyTechnicians.js";
 import { settleBookingEarningsIfEligible } from "../Utils/settlement.js";
@@ -49,6 +49,7 @@ import {
   getSlotForTime,
 } from "../Utils/slots.js";
 import { refreshSlotConfigIfStale } from "../Utils/slotConfig.js";
+import { getScheduledPoolConfig, buildScheduledPoolState } from "../Utils/scheduledPoolConfig.js";
 import { buildScheduledJobCalendar, resolveCalendarRange } from "../Utils/jobScheduleView.js";
 import {
   computeDispatchEligibleAt,
@@ -132,6 +133,19 @@ export const fireBookingCompletedSideEffects = async (booking, technicianProfile
     await settleBookingEarningsIfEligible(booking._id);
   } catch (settleErr) {
     console.error("settleBookingEarningsIfEligible error:", settleErr.message);
+  }
+
+  // Increment completed jobs count on technician profile
+  const targetTechId = technicianProfileId || booking.technicianId;
+  if (targetTechId) {
+    try {
+      await TechnicianProfile.updateOne(
+        { _id: targetTechId },
+        { $inc: { totalJobsCompleted: 1 } }
+      );
+    } catch (techErr) {
+      console.error("Increment totalJobsCompleted error:", techErr.message);
+    }
   }
 
   // Notify customer — service is complete (payment was captured before OTP).
@@ -309,13 +323,31 @@ export const createBooking = async (req, res) => {
 
     // Determine initial status (Production Atomic Flow)
     const now = new Date();
+    const poolConfig = bookingType === "scheduled"
+      ? await getScheduledPoolConfig()
+      : null;
+    const poolState = bookingType === "scheduled" && finalScheduledAt
+      ? buildScheduledPoolState({
+          enabled: poolConfig?.enabled === true,
+          scheduledAt: finalScheduledAt,
+          escalationLeadMinutes: poolConfig?.escalationLeadMinutes,
+          now,
+        })
+      : { enabled: false };
+    const pooled = poolState.enabled === true;
     let autoCancelAt = null;
 
     if (bookingType === "scheduled" && finalScheduledAt) {
-      // Scheduled: Expire 5 hours BEFORE the slot (not after creation)
-      autoCancelAt = new Date(finalScheduledAt.getTime() - 5 * 60 * 60 * 1000);
+      // Scheduled: Expire 5 hours BEFORE the slot (not after creation).
+      // Pooled bookings have no auto-cancel deadline and expire only at
+      // scheduledAt via the dedicated pool watchdog.
+      autoCancelAt = pooled
+        ? null
+        : new Date(finalScheduledAt.getTime() - 5 * 60 * 60 * 1000);
       // Safety: if the slot is less than 5h from now, expire immediately
-      if (autoCancelAt <= now) autoCancelAt = new Date(now.getTime() + 5 * 60 * 1000);
+      if (autoCancelAt && autoCancelAt <= now) {
+        autoCancelAt = new Date(now.getTime() + 5 * 60 * 1000);
+      }
     } else {
       // Instant: Expire 1 hour after creation
       autoCancelAt = new Date(now.getTime() + 1 * 60 * 60 * 1000);
@@ -345,12 +377,19 @@ export const createBooking = async (req, res) => {
       slotStartAt: schedule.slotStartAt || null,
       slotEndAt: schedule.slotEndAt || null,
       estimatedDurationMinutes: service.durationMinutes || 60,
-      dispatchEligibleAt: computeDispatchEligibleAt(
-        bookingType === "scheduled" ? "schedule" : "instant",
-        finalScheduledAt,
-        now
-      ),
-      customerStatusLabel: bookingType === "scheduled" ? "Awaiting technician" : null,
+      dispatchEligibleAt: pooled
+        ? null
+        : computeDispatchEligibleAt(
+            bookingType === "scheduled" ? "schedule" : "instant",
+            finalScheduledAt,
+            now
+          ),
+      scheduledPool: poolState,
+      customerStatusLabel: pooled
+        ? "Awaiting scheduled job pool claim"
+        : bookingType === "scheduled"
+          ? "Awaiting technician"
+          : null,
       timezone: schedule.timezone || null,
       scheduledDateLocal: schedule.scheduledDateLocal || null,
       scheduledTimeLocal: schedule.scheduledTimeLocal || null,
@@ -361,7 +400,7 @@ export const createBooking = async (req, res) => {
         type: "Point",
         coordinates: [resolvedLocation.longitude, resolvedLocation.latitude],
       },
-      broadcastStartedAt: now,
+      broadcastStartedAt: pooled ? null : now,
       autoCancelAt: autoCancelAt,
       retryCount: 0,
       technicianRejectCount: 0,
@@ -420,7 +459,7 @@ export const createBooking = async (req, res) => {
     const broadcastResult = await matchAndBroadcastBooking(booking._id, req.io);
 
     const schedMsg = bookingType === "scheduled"
-      ? `Booking placed for ${schedule.slotLabel || finalScheduledAt.toLocaleString("en-IN", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", hour12: true })}. Awaiting technician confirmation.`
+      ? `Booking placed for ${schedule.slotLabel || finalScheduledAt.toLocaleString("en-IN", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", hour12: true })}. ${pooled ? "Added to the scheduled job pool." : "Awaiting technician confirmation."}`
       : (broadcastResult.count > 0 ? "Booking created & broadcasted" : "Booking created (no technicians available yet)");
 
     return res.status(201).json({
@@ -507,6 +546,9 @@ export const storeBookingSchedule = async (req, res) => {
     }
 
     // ─── Build immutable financial snapshot + booking doc (server-side) ────
+    const poolConfig = schedule.bookingType === "schedule"
+      ? await getScheduledPoolConfig()
+      : null;
     const doc = await buildServiceBookingDoc({
       service,
       resolvedLocation,
@@ -516,6 +558,7 @@ export const storeBookingSchedule = async (req, res) => {
       faultProblem: faultProblem || null,
       cityZoneId: zoneCheck.zoneId,
       districtId: zoneCheck.districtId,
+      scheduledPoolConfig: poolConfig,
     });
 
     // 💸 Fail fast: online payments require a total of ₹0 (free) or at least ₹1.
@@ -577,7 +620,7 @@ export const storeBookingSchedule = async (req, res) => {
       return res.status(201).json({
         success: true,
         message: schedule.bookingType === "schedule"
-          ? `Booking placed for ${schedule.slotLabel || dispDate}. Awaiting technician confirmation.`
+          ? `Booking placed for ${schedule.slotLabel || dispDate}. ${doc.scheduledPool?.enabled ? "Added to the scheduled job pool." : "Awaiting technician confirmation."}`
           : "Booking created and broadcasted successfully",
         result: {
           bookingId: booking._id,
@@ -725,8 +768,20 @@ export const rescheduleBooking = async (req, res) => {
 
     const oldScheduledAt = booking.scheduledAt;
     const newScheduledAt = schedule.scheduledAt;
-    const autoCancelAt = computeAutoCancelAt("schedule", newScheduledAt, now);
-    const dispatchEligibleAt = computeDispatchEligibleAt("schedule", newScheduledAt, now);
+    const pooled = booking.scheduledPool?.enabled === true;
+    const poolConfig = pooled ? await getScheduledPoolConfig() : null;
+    const poolState = pooled
+      ? buildScheduledPoolState({
+          enabled: true,
+          scheduledAt: newScheduledAt,
+          escalationLeadMinutes: poolConfig?.escalationLeadMinutes,
+          now,
+        })
+      : null;
+    const autoCancelAt = pooled ? null : computeAutoCancelAt("schedule", newScheduledAt, now);
+    const dispatchEligibleAt = pooled
+      ? null
+      : computeDispatchEligibleAt("schedule", newScheduledAt, now);
     const rescheduleCount = (booking.rescheduleCount || 0) + 1;
     let transactionCommitted = false;
 
@@ -763,8 +818,9 @@ export const rescheduleBooking = async (req, res) => {
             rescheduleCount,
             autoCancelAt,
             dispatchEligibleAt,
+            ...(poolState ? { scheduledPool: poolState } : {}),
             broadcastedAt: null,
-            broadcastStartedAt: now,
+            broadcastStartedAt: pooled ? null : now,
             assignmentStatus: "unassigned",
             lastRebroadcastAt: null,
             enforcementAlertAt: null,
@@ -842,7 +898,7 @@ export const rescheduleBooking = async (req, res) => {
             slotStartAt: schedule.slotStartAt,
             slotEndAt: schedule.slotEndAt,
             capacityKeys: newCapacity.capacityKeys,
-            expiresAt: autoCancelAt,
+            expiresAt: pooled ? newScheduledAt : autoCancelAt,
           },
         },
         { session }
@@ -1972,7 +2028,7 @@ export const updateBookingStatus = async (req, res) => {
     // version — we match those via $exists:false so the update still works
     // (best-effort; fully safe only for versioned documents).
     const statusSet = { status };
-    if (status === "on_the_way" || status === "completed") {
+    if (status === "on_the_way" || status === "completed" || status === "reached" || status === "in_progress") {
       statusSet.autoCancelAt = null; // Disable auto-cancel once technician starts moving or completes
     }
     if (status === "on_the_way") statusSet.onTheWayAt = new Date();
@@ -2554,6 +2610,8 @@ export const cancelBooking = async (req, res) => {
           cancellationFeeStatus: fee > 0 ? "not_collected" : "waived",
           assignmentStatus: "released",
           autoCancelAt: null,
+          "scheduledPool.adminReviewStatus": "closed",
+          "scheduledPool.overdueAt": now,
           completionPinnedAt: null,
           completionOtpRequestedAt: null,
         },
@@ -2799,8 +2857,58 @@ export const technicianCancelBooking = async (req, res) => {
 
     // 7. Reset booking to pending for re-dispatch (instead of leaving it cancelled)
     const isSlotStillFuture = booking.bookingType === "schedule" && booking.scheduledAt && booking.scheduledAt > now;
+    const isPooled = booking.bookingType === "schedule" && booking.scheduledPool?.enabled === true;
 
-    if (isSlotStillFuture) {
+    if (isPooled && isSlotStillFuture) {
+      // Pooled scheduled booking: no autoCancelAt, no legacy rebroadcast
+      booking.status = "pending";
+      booking.assignmentStatus = "unassigned";
+      booking.technicianId = null;
+      booking.technicianSnapshot = null;
+      booking.assignedAt = null;
+      booking.completionPinnedAt = null;
+      booking.autoCancelAt = null;
+      booking.dispatchEligibleAt = null;
+      booking.lastRebroadcastAt = null;
+      booking.broadcastedAt = null;
+      booking.matchingLeaseUntil = null;
+      booking.matchingLeaseOwner = null;
+      booking.cancelReason = null;
+      booking.cancelledBy = null;
+      booking.cancelledAt = null;
+      booking.cancellationStatus = "active";
+      booking.reacceptEligible = false;
+      booking.customerStatusLabel = "Awaiting scheduled job pool claim";
+      booking.technicianPenalty = penaltyPaise / 100;
+      booking.technicianRejectCount = (booking.technicianRejectCount || 0) + 1;
+      if (booking.remindersSent) {
+        for (const key of Object.keys(booking.remindersSent.toObject?.() || booking.remindersSent)) {
+          booking.remindersSent[key] = false;
+        }
+      }
+
+      const remainingMs = new Date(booking.scheduledAt).getTime() - now.getTime();
+      const TWO_HOURS_MS = 2 * 60 * 60 * 1000;
+
+      if (remainingMs < TWO_HOURS_MS) {
+        // Less than 2 hours: move to Admin Review
+        booking.scheduledPool.adminReviewStatus = "open";
+        booking.scheduledPool.escalatedAt = now;
+        booking.scheduledPool.adminEscalationReason = "technician_cancelled_under_2h";
+        booking.scheduledPool.claimedAt = null;
+        booking.scheduledPool.claimedBy = null;
+        booking.scheduledPool.claimedVia = null;
+        booking.scheduledPool.assignedBy = null;
+      } else {
+        // 2 hours or more: reopen in Scheduled Job Pool
+        booking.scheduledPool.adminReviewStatus = "none";
+        booking.scheduledPool.claimedAt = null;
+        booking.scheduledPool.claimedBy = null;
+        booking.scheduledPool.claimedVia = null;
+        booking.scheduledPool.assignedBy = null;
+      }
+      await booking.save({ session });
+    } else if (isSlotStillFuture) {
       // Scheduled booking with future slot: reset to pending for re-broadcast
       booking.status = "pending";
       booking.assignmentStatus = "unassigned";
@@ -2868,7 +2976,24 @@ export const technicianCancelBooking = async (req, res) => {
 
     // 8. Notify customer + re-dispatch (outside transaction for socket/perf)
     if (req.io) {
-      if (isSlotStillFuture) {
+      if (isPooled && isSlotStillFuture) {
+        notifyCustomerOfRebroadcast(booking, req.io).catch(() => {});
+        if (booking.scheduledPool?.adminReviewStatus === "open") {
+          req.io.to("admin_dashboard").emit("scheduled_pool_escalated", {
+            bookingId: String(booking._id),
+            reason: "technician_cancelled_under_2h",
+            escalatedAt: now.toISOString(),
+          });
+        } else {
+          req.io.to("admin_dashboard").emit("scheduled_pool_reopened", {
+            bookingId: String(booking._id),
+          });
+          emitJobsChanged(req.io, null, {
+            action: "scheduled_pool_reopened",
+            bookingId: booking._id,
+          });
+        }
+      } else if (isSlotStillFuture) {
         // Re-broadcast to find a replacement
         notifyCustomerOfRebroadcast(booking, req.io).catch(() => {});
         matchAndBroadcastBooking(booking._id, req.io).catch((err) =>

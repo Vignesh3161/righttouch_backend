@@ -2,6 +2,7 @@ import mongoose from "mongoose";
 import SlotCapacity from "../Schemas/SlotCapacity.js";
 import SlotHold from "../Schemas/SlotHold.js";
 import TechnicianSlot from "../Schemas/TechnicianSlot.js";
+import ServiceBooking from "../Schemas/ServiceBooking.js";
 import {
   countEligibleTechniciansForSlot,
 } from "./slotAvailabilityService.js";
@@ -338,7 +339,7 @@ export const releaseTechnicianSlot = async ({
  * Capacity is released and the booking is marked expired by the caller.
  */
 export const expireStaleSlotHolds = async ({ now = new Date(), limit = 100 } = {}) => {
-  const holds = await SlotHold.find({
+  const dueHolds = await SlotHold.find({
     active: true,
     status: "held",
     expiresAt: { $ne: null, $lt: now },
@@ -346,6 +347,21 @@ export const expireStaleSlotHolds = async ({ now = new Date(), limit = 100 } = {
     .sort({ expiresAt: 1 })
     .limit(limit)
     .lean();
+
+  // Pooled bookings never auto-expire on hold expiry. Their watchdog owns the
+  // overdue transition and releases the temporary hold separately.
+  const pooledBookingIds = dueHolds.length
+    ? new Set(
+        (await ServiceBooking.find({
+          _id: { $in: dueHolds.map((hold) => hold.bookingId) },
+          "scheduledPool.enabled": true,
+        })
+          .select("_id")
+          .lean()
+          .then((rows) => rows.map((row) => String(row._id))))
+      )
+    : new Set();
+  const holds = dueHolds.filter((hold) => !pooledBookingIds.has(String(hold.bookingId)));
 
   const expiredBookingIds = [];
   for (const hold of holds) {
@@ -483,7 +499,9 @@ export const prepareScheduledBooking = async ({
       districtId: doc.districtId,
       cityZoneId: doc.cityZoneId,
       capacityKeys: acquired.capacityKeys,
-      expiresAt: doc.autoCancelAt || new Date(Date.now() + 60 * 60 * 1000),
+      expiresAt: doc.scheduledPool?.enabled && doc.scheduledAt
+        ? doc.scheduledAt
+        : (doc.autoCancelAt || new Date(Date.now() + 60 * 60 * 1000)),
       session,
       metadata: { eligibleCount: acquired.eligibleCount },
     });

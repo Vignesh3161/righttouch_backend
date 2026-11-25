@@ -19,6 +19,7 @@ import {
 } from "../Utils/bookingService.js";
 import { validateScheduledAtUtc } from "../Utils/slots.js";
 import { refreshSlotConfigIfStale } from "../Utils/slotConfig.js";
+import { getScheduledPoolConfig } from "../Utils/scheduledPoolConfig.js";
 import { prepareScheduledBooking } from "../Services/slotCapacityService.js";
 
 const toFiniteNumber = (val) => {
@@ -485,6 +486,9 @@ export const rebookService = async (req, res) => {
       cityZoneId: zoneCheck.zoneId,
       districtId: zoneCheck.districtId,
       baseAmountOverride: latestBaseAmount,
+      scheduledPoolConfig: schedule.bookingType === "schedule"
+        ? await getScheduledPoolConfig()
+        : null,
     });
     doc.radius = radiusInput;
 

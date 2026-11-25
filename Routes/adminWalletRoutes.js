@@ -68,7 +68,7 @@ router.post("/wallet/withdrawal/:id/revert-paid", Auth, authorizeRoles("Owner"),
 
 // 🔍 Admin technician wallet overview — inspect balances, blocks, KYC
 // summary and payout history before selecting a technician for payout.
-router.get("/wallet/technician/:technicianId", Auth, authorizeRoles("Owner"), getTechnicianWalletOverview);
+router.get("/wallet/technician/:technicianId", Auth, authorizeRoles("Admin", "Owner"), getTechnicianWalletOverview);
 
 // 🔒 Admin Freeze/Unfreeze technician payouts
 router.put("/wallet/technician/:technicianId/freeze", Auth, authorizeRoles("Owner"), toggleTechnicianPayoutFreeze);

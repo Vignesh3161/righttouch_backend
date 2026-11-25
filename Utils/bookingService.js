@@ -25,6 +25,7 @@ import { matchAndBroadcastBooking } from "./technicianMatching.js";
 import { isBookingPastAutoCancel, normalizeBookingStatus } from "./bookingStatus.js";
 import { normalizeScheduleRequest } from "./scheduleIntent.js";
 import { computeDispatchEligibleAt } from "./schedulingConfig.js";
+import { buildScheduledPoolState } from "./scheduledPoolConfig.js";
 import { assertServiceFitsSlot } from "../Services/slotAvailabilityService.js";
 
 /**
@@ -160,6 +161,8 @@ export const computeAutoCancelAt = (bookingType, scheduledAt, now = new Date()) 
  * @param {number} [args.baseAmountOverride=null] — chargeable base (e.g. live
  *   discounted price already resolved by the caller). Defaults to
  *   serviceCost × quantity so existing schedule/cart callers are unaffected.
+ * @param {{enabled:boolean, escalationLeadMinutes:number}|null} [args.scheduledPoolConfig=null]
+ *   — global pool policy snapshot applied to new scheduled bookings only.
  */
 export const buildServiceBookingDoc = async ({
   service,
@@ -173,6 +176,7 @@ export const buildServiceBookingDoc = async ({
   cityZoneId = null,
   districtId = null,
   baseAmountOverride = null,
+  scheduledPoolConfig = null,
 }) => {
   const now = new Date();
   const baseAmount =
@@ -191,7 +195,16 @@ export const buildServiceBookingDoc = async ({
   if (bookingType === "schedule") {
     assertServiceFitsSlot(service.durationMinutes || 60);
   }
-  const autoCancelAt = computeAutoCancelAt(bookingType, scheduledAt, now);
+  const scheduledPool = bookingType === "schedule" && scheduledPoolConfig?.enabled
+    ? buildScheduledPoolState({
+        enabled: true,
+        scheduledAt,
+        escalationLeadMinutes: scheduledPoolConfig.escalationLeadMinutes,
+        now,
+      })
+    : { enabled: false };
+  const pooled = scheduledPool.enabled === true;
+  const autoCancelAt = pooled ? null : computeAutoCancelAt(bookingType, scheduledAt, now);
 
   const doc = {
     customerId,
@@ -208,11 +221,16 @@ export const buildServiceBookingDoc = async ({
     slotStartAt: schedule.slotStartAt || null,
     slotEndAt: schedule.slotEndAt || null,
     estimatedDurationMinutes: service.durationMinutes || 60,
-    dispatchEligibleAt: computeDispatchEligibleAt(bookingType, scheduledAt, now),
+    dispatchEligibleAt: pooled ? null : computeDispatchEligibleAt(bookingType, scheduledAt, now),
+    scheduledPool,
     timezone: schedule.timezone,
     scheduledDateLocal: schedule.scheduledDateLocal,
     scheduledTimeLocal: schedule.scheduledTimeLocal,
-    customerStatusLabel: bookingType === "schedule" ? "Awaiting technician" : null,
+    customerStatusLabel: pooled
+      ? "Awaiting scheduled job pool claim"
+      : bookingType === "schedule"
+        ? "Awaiting technician"
+        : null,
     faultProblem: faultProblem || null,
     locationType: resolvedLocation.locationType,
     addressSnapshot: resolvedLocation.addressSnapshot,
@@ -228,7 +246,7 @@ export const buildServiceBookingDoc = async ({
     assignmentStatus: "unassigned",
     cancellationStatus: "active",
     cancellationFeeStatus: "not_collected",
-    broadcastStartedAt: now,
+    broadcastStartedAt: pooled ? null : now,
     autoCancelAt,
     cityZoneId,
     estimatedArrivalAt: bookingType === "instant" ? new Date(now.getTime() + 30 * 60 * 1000) : null,

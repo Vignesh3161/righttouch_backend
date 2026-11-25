@@ -567,6 +567,7 @@ export const broadcastPendingJobsToTechnician = async (technicianProfileId, io, 
       status: { $in: ["pending", "broadcasted"] },
       // Scheduled jobs stay dormant until their dispatch lead window opens.
       dispatchEligibleAt: { $not: { $gt: new Date() } },
+      "scheduledPool.enabled": { $ne: true },
       ...bookingDeadlineFilter(),
       location: {
         $nearSphere: {
@@ -1176,6 +1177,16 @@ export const matchAndBroadcastBooking = async (bookingId, io, traceId) => {
         outcome: "BOOKING_NOT_DISPATCHABLE",
         retryable: false,
         message: `Booking status is ${booking.status}`,
+      };
+    }
+
+    if (booking.bookingType === "schedule" && booking.scheduledPool?.enabled === true) {
+      return {
+        success: true,
+        count: 0,
+        outcome: "SCHEDULED_POOL",
+        retryable: false,
+        message: "Booking is in the scheduled job pool",
       };
     }
 
