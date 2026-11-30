@@ -48,6 +48,7 @@ const serviceSchema = new mongoose.Schema(
     serviceDiscountPercentage: {
       type: Number,
       default: 0,
+      min: 0,
       max: 100,
     },
 
@@ -61,8 +62,17 @@ const serviceSchema = new mongoose.Schema(
       default: 0,
     },
 
+    // Authoritative customer selling price in integer paise after catalog discount.
+    // Recomputed on every save / update hook so callers never rely on float/stale discountedPrice.
+    sellingPricePaise: {
+      type: Number,
+      min: 0,
+      default: null,
+    },
+
     // ================= TAX =================
-    // GST percentage charged ON TOP of the service price (default 0 = not applicable)
+    // @deprecated Legacy per-service field superseded by Owner global inclusive
+    // setting `pricing.gstPercentage` in Utils/gstConfig.js. Kept for schema compat.
     gstPercentage: {
       type: Number,
       default: 0,
@@ -245,23 +255,107 @@ const serviceSchema = new mongoose.Schema(
 
 serviceSchema.index({ coveragePolygon: "2dsphere" });
 
+const computeServiceDerivedPricing = ({
+  serviceCost = 0,
+  serviceDiscountPercentage = 0,
+  commissionPercentage = 0,
+}) => {
+  const costPaise = Math.max(0, Math.round((Number(serviceCost) || 0) * 100));
+  const rawDisc = Number(serviceDiscountPercentage);
+  const clampedDiscPct = Number.isFinite(rawDisc) ? Math.min(100, Math.max(0, rawDisc)) : 0;
+  const sellingPricePaise = Math.max(0, Math.round(costPaise * (1 - clampedDiscPct / 100)));
+  const discountAmountPaise = Math.max(0, costPaise - sellingPricePaise);
+
+  const rawComm = Number(commissionPercentage);
+  const clampedCommPct = Number.isFinite(rawComm) ? Math.min(100, Math.max(0, rawComm)) : 0;
+  const commissionAmountPaise = Math.round((sellingPricePaise * clampedCommPct) / 100);
+  const technicianAmountPaise = Math.max(0, sellingPricePaise - commissionAmountPaise);
+
+  return {
+    serviceDiscountPercentage: clampedDiscPct,
+    sellingPricePaise,
+    discountAmount: discountAmountPaise / 100,
+    discountedPrice: sellingPricePaise / 100,
+    commissionAmount: commissionAmountPaise / 100,
+    technicianAmount: technicianAmountPaise / 100,
+  };
+};
+
 // ================= AUTO CALCULATIONS =================
 serviceSchema.pre("save", function (next) {
-  // Discount
-  const discountAmount =
-    (this.serviceCost * this.serviceDiscountPercentage) / 100;
+  const derived = computeServiceDerivedPricing({
+    serviceCost: this.serviceCost,
+    serviceDiscountPercentage: this.serviceDiscountPercentage,
+    commissionPercentage: this.commissionPercentage,
+  });
 
-  this.discountAmount = discountAmount;
-  this.discountedPrice = this.serviceCost - discountAmount;
-
-  // Commission
-  this.commissionAmount =
-    (this.discountedPrice * this.commissionPercentage) / 100;
-
-  this.technicianAmount =
-    this.discountedPrice - this.commissionAmount;
+  this.serviceDiscountPercentage = derived.serviceDiscountPercentage;
+  this.sellingPricePaise = derived.sellingPricePaise;
+  this.discountAmount = derived.discountAmount;
+  this.discountedPrice = derived.discountedPrice;
+  this.commissionAmount = derived.commissionAmount;
+  this.technicianAmount = derived.technicianAmount;
 
   next();
 });
+
+async function recomputePricingOnQueryUpdate(next) {
+  const update = this.getUpdate() || {};
+  const setObj = update.$set || {};
+  const touchesPricing =
+    update.serviceCost !== undefined ||
+    update.serviceDiscountPercentage !== undefined ||
+    update.commissionPercentage !== undefined ||
+    setObj.serviceCost !== undefined ||
+    setObj.serviceDiscountPercentage !== undefined ||
+    setObj.commissionPercentage !== undefined;
+
+  if (!touchesPricing) return next();
+
+  const incomingCost = setObj.serviceCost !== undefined ? setObj.serviceCost : update.serviceCost;
+  const incomingDisc =
+    setObj.serviceDiscountPercentage !== undefined
+      ? setObj.serviceDiscountPercentage
+      : update.serviceDiscountPercentage;
+  const incomingComm =
+    setObj.commissionPercentage !== undefined
+      ? setObj.commissionPercentage
+      : update.commissionPercentage;
+
+  let existing = null;
+  if (incomingCost === undefined || incomingDisc === undefined || incomingComm === undefined) {
+    existing = await this.model
+      .findOne(this.getQuery())
+      .select("serviceCost serviceDiscountPercentage commissionPercentage")
+      .lean();
+  }
+
+  const derived = computeServiceDerivedPricing({
+    serviceCost: incomingCost !== undefined ? incomingCost : existing?.serviceCost,
+    serviceDiscountPercentage:
+      incomingDisc !== undefined ? incomingDisc : existing?.serviceDiscountPercentage,
+    commissionPercentage:
+      incomingComm !== undefined ? incomingComm : existing?.commissionPercentage,
+  });
+
+  if (!update.$set) update.$set = {};
+  for (const field of [
+    "serviceDiscountPercentage",
+    "sellingPricePaise",
+    "discountAmount",
+    "discountedPrice",
+    "commissionAmount",
+    "technicianAmount",
+  ]) {
+    if (update[field] !== undefined) delete update[field];
+    update.$set[field] = derived[field];
+  }
+
+  this.setUpdate(update);
+  next();
+}
+
+serviceSchema.pre("findOneAndUpdate", recomputePricingOnQueryUpdate);
+serviceSchema.pre("updateOne", recomputePricingOnQueryUpdate);
 
 export default mongoose.models.Service || mongoose.model("Service", serviceSchema);

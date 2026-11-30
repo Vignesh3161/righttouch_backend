@@ -18,6 +18,7 @@ const receiptSchema = new Schema(
     basePaise: Number,
     gstPaise: Number,
     tipPaise: Number,
+    catalogDiscountPaise: { type: Number, default: 0 },
     discountPaise: Number,
     totalPaise: Number,
     supplierName: String,

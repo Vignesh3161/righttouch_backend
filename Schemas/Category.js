@@ -5,7 +5,7 @@ const categorySchema = new mongoose.Schema({
     type: String,
     required: true,
     trim: true,
-    match: [/^[A-Za-z &]{2,50}$/, "Invalid category name"],
+    match: [/^[A-Za-z0-9 &/\-(),.']{2,100}$/, "Invalid category name"],
     set: function (value) {
       if (typeof value !== "string") return value;
       return value
@@ -60,7 +60,8 @@ categorySchema.pre("save", function (next) {
       this.category
         .toLowerCase()
         .replace(/&/g, "and")
-        .replace(/\s+/g, "-") + typeSuffix;
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, "") + typeSuffix;
   }
   next();
 });

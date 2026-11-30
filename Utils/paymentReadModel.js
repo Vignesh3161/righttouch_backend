@@ -75,10 +75,12 @@ export const buildPaymentDetailsSummary = (payment) => {
 
 /** PII-free, economics-free customer DTO (no commission / technician payout). */
 export const buildCustomerPaymentDTO = ({ booking, payment, liveAttempt, state, refunds = [] }) => {
-  const total = payment?.totalAmountPaise || snapshotTotalPaise(booking) || 0;
+  const total = payment?.totalAmountPaise ?? snapshotTotalPaise(booking) ?? 0;
   const paid = payment?.status === "success" ? total : 0;
   const refunded = payment?.amountRefundedPaise || 0;
   const due = Math.max(0, total - paid);
+  const catalogDiscountPaise = booking?.financialSnapshot?.discountAmountPaise || 0;
+  const rewardDiscountPaise = payment?.rewardDiscountPaise || 0;
 
   return {
     bookingId: booking._id?.toString(),
@@ -86,11 +88,13 @@ export const buildCustomerPaymentDTO = ({ booking, payment, liveAttempt, state, 
     itemType: booking.itemType,
     customerState: state,
     amount: {
-      basePaise: payment?.baseAmountPaise ?? null,
-      gstPaise: payment?.gstAmountPaise ?? null,
-      tipPaise: payment?.tipAmountPaise ?? null,
-      discountPaise: payment?.rewardDiscountPaise || 0,
-      grossTotalPaise: payment?.grossTotalAmountPaise || total + (payment?.rewardDiscountPaise || 0),
+      basePaise: payment?.baseAmountPaise ?? booking?.financialSnapshot?.baseAmountPaise ?? null,
+      gstPaise: payment?.gstAmountPaise ?? booking?.financialSnapshot?.gstAmountPaise ?? null,
+      tipPaise: payment?.tipAmountPaise ?? booking?.financialSnapshot?.tipAmountPaise ?? null,
+      catalogDiscountPaise,
+      rewardDiscountPaise,
+      discountPaise: rewardDiscountPaise,
+      grossTotalPaise: payment?.grossTotalAmountPaise || total + rewardDiscountPaise,
       totalPaise: total,
       paidPaise: paid,
       duePaise: due,

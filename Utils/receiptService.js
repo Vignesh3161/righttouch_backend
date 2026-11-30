@@ -44,6 +44,7 @@ export const ensureReceipt = async (paymentId) => {
     basePaise: payment.baseAmountPaise,
     gstPaise: payment.gstAmountPaise,
     tipPaise: payment.tipAmountPaise,
+    catalogDiscountPaise: booking?.financialSnapshot?.discountAmountPaise || 0,
     discountPaise: payment.rewardDiscountPaise || 0,
     totalPaise: payment.totalAmountPaise,
     supplierName: PLATFORM_LEGAL_NAME,
@@ -70,6 +71,7 @@ export const buildInvoiceHtml = (receipt) => {
     <tr><td>Taxable value</td><td>₹${ru(receipt.basePaise)}</td></tr>
     <tr><td>GST</td><td>₹${ru(receipt.gstPaise)}</td></tr>
     <tr><td>Tip</td><td>₹${ru(receipt.tipPaise)}</td></tr>
+    ${receipt.catalogDiscountPaise > 0 ? `<tr><td>Service discount (incl. in price)</td><td>-₹${ru(receipt.catalogDiscountPaise)}</td></tr>` : ""}
     ${receipt.discountPaise > 0 ? `<tr><td>Reward discount</td><td>-₹${ru(receipt.discountPaise)}</td></tr>` : ""}
     <tr><td><b>Total</b></td><td><b>₹${ru(receipt.totalPaise)}</b></td></tr>
   </table>

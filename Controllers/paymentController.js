@@ -253,6 +253,104 @@ const notifyPaymentSucceeded = async (req, payment) => {
    from the client, never recomputed after payout.
 ===================================================== */
 
+/**
+ * Build customer-safe breakdown objects keeping `priceBreakdown`, `split`, and
+ * order `amount` strictly aligned when reward coin discounts are applied.
+ * TODO(accounting): reward discount lowers totalAmountPaise as platform-funded
+ * tender without recomputing baseAmountPaise / gstAmountPaise; confirm rule with accountant.
+ */
+export const buildAlignedPaymentBreakdowns = ({
+  snapshot,
+  payment,
+  snapshotTotalPaise,
+  payablePaise,
+}) => {
+  const baseBreakdown = buildPriceBreakdownFromSnapshot(snapshot, { variant: "customer" });
+  const grossTotalAmountPaise = toPaise(payment?.grossTotalAmountPaise || snapshotTotalPaise);
+  const rewardDiscountPaise = toPaise(payment?.rewardDiscountPaise);
+  const netPayablePaise = toPaise(payablePaise);
+  const catalogDiscountPaise = toPaise(baseBreakdown.discountAmountPaise);
+
+  const priceBreakdown = {
+    ...baseBreakdown,
+    catalogDiscountPaise,
+    rewardDiscountPaise,
+    grossTotalAmountPaise,
+    totalAmountPaise: netPayablePaise,
+  };
+
+  const split = {
+    ...priceBreakdown,
+    serviceAmountPaise: toPaise(snapshot?.baseAmountPaise),
+    calculationVersion: snapshot?.calculationVersion ?? 1,
+  };
+
+  return { priceBreakdown, split };
+};
+
+const completeZeroAmountPayment = async ({
+  res,
+  booking,
+  bookingId,
+  itemType,
+  existingPayment,
+  snapshot,
+  snapshotTotalPaise,
+  reason = "Zero-amount booking — no payment required",
+}) => {
+  let payment = existingPayment;
+  if (!payment) {
+    payment = await createPaymentFromSnapshot({
+      bookingId,
+      itemType,
+      snapshot,
+      snapshotTotalPaise,
+    });
+  } else if (payment.status !== "success") {
+    payment.providerOrderId = null;
+    payment.providerPaymentId = null;
+    await payment.save();
+  }
+
+  await markPaymentSucceeded(payment._id, {
+    source: "free",
+    reason,
+  });
+
+  const refreshedPayment = await Payment.findById(payment._id).lean();
+  const finalPayment = refreshedPayment || payment;
+
+  booking.paymentProvider = "free";
+  booking.paymentId = payment._id;
+  booking.paymentStatus = "paid";
+  booking.paidAmount = 0;
+  booking.paidAmountPaise = 0;
+  booking.paymentOrderId = null;
+  await booking.save();
+
+  const { priceBreakdown, split } = buildAlignedPaymentBreakdowns({
+    snapshot,
+    payment: finalPayment,
+    snapshotTotalPaise,
+    payablePaise: 0,
+  });
+
+  return ok(res, 200, "Free booking — no payment required", {
+    free: true,
+    amount: 0,
+    amountInRupees: 0,
+    paymentId: payment._id,
+    status: "success",
+    reward: {
+      coinsRedeemed: finalPayment.rewardCoinsRedeemed || 0,
+      discountPaise: finalPayment.rewardDiscountPaise || 0,
+      redemptionId: finalPayment.rewardRedemptionId || null,
+    },
+    priceBreakdown,
+    split,
+  });
+};
+
 export const createPaymentOrder = async (req, res) => {
   try {
     const isPrivileged = isPrivilegedRole(req.user?.role);
@@ -355,17 +453,18 @@ export const createPaymentOrder = async (req, res) => {
 
       if (rupees != null && rupees >= 0) {
         const totalPaise = toPaise(rupees * 100);
-        const basePaise = toPaise(booking.baseAmount != null ? booking.baseAmount * 100 : totalPaise);
-        const gstPaise = totalPaise > basePaise ? totalPaise - basePaise : 0;
+        const tipPaise = Math.max(toPaise((booking.tipAmount || 0) * 100), 0);
+        const basePaise = toPaise(booking.baseAmount != null ? booking.baseAmount * 100 : Math.max(totalPaise - tipPaise, 0));
+        const gstPaise = Math.max(totalPaise - tipPaise - basePaise, 0);
 
         snapshot = {
           baseAmountPaise: basePaise,
-          tipAmountPaise: 0,
+          tipAmountPaise: tipPaise,
           gstPercentage: booking.gstPercentage ?? 5,
           gstAmountPaise: gstPaise,
           commissionPercentage: 0,
           commissionAmountPaise: 0,
-          technicianAmountPaise: basePaise,
+          technicianAmountPaise: basePaise + tipPaise,
           totalAmountPaise: totalPaise,
           calculationVersion: 1,
           computedAt: new Date(),
@@ -388,42 +487,16 @@ export const createPaymentOrder = async (req, res) => {
     const snapshotTotalPaise = toPaise(snapshot.totalAmountPaise);
 
     // ── FREE BOOKING — snapshot total is ₹0: no provider money movement. ──
-    // Skip Razorpay entirely: mirror the snapshot into a Payment record and
-    // transition it straight to success so the customer sees PAID instantly.
     if (snapshotTotalPaise === 0) {
-      let payment = existingPayment;
-      if (!payment) {
-        payment = await createPaymentFromSnapshot({
-          bookingId,
-          itemType,
-          snapshot,
-          snapshotTotalPaise,
-        });
-      } else if (payment.status !== "success") {
-        payment.providerOrderId = null;
-        payment.providerPaymentId = null;
-        await payment.save();
-      }
-
-      await markPaymentSucceeded(payment._id, {
-        source: "free",
+      return await completeZeroAmountPayment({
+        res,
+        booking,
+        bookingId,
+        itemType,
+        existingPayment,
+        snapshot,
+        snapshotTotalPaise,
         reason: "Zero-amount booking — no payment required",
-      });
-
-      booking.paymentProvider = "free";
-      booking.paymentId = payment._id;
-      booking.paymentStatus = "paid";
-      booking.paidAmount = 0;
-      booking.paidAmountPaise = 0;
-      booking.paymentOrderId = null;
-      await booking.save();
-
-      return ok(res, 200, "Free booking — no payment required", {
-        free: true,
-        amount: 0,
-        amountInRupees: 0,
-        paymentId: payment._id,
-        status: "success",
       });
     }
 
@@ -507,6 +580,13 @@ export const createPaymentOrder = async (req, res) => {
           reason: "Pre-capture payment resynced to current booking snapshot",
         });
 
+        if (payment.rewardRedemptionId || (payment.rewardDiscountPaise || 0) > 0) {
+          await releaseRedemptionForPayment({
+            paymentId: payment._id,
+            reason: "snapshot_resync",
+          });
+        }
+
         payment.baseAmountPaise = toPaise(snapshot.baseAmountPaise);
         payment.grossTotalAmountPaise = snapshotTotalPaise;
         payment.totalAmountPaise = snapshotTotalPaise;
@@ -560,6 +640,19 @@ export const createPaymentOrder = async (req, res) => {
     }
 
     const payablePaise = toPaise(payment.totalAmountPaise);
+    if (payablePaise === 0) {
+      return await completeZeroAmountPayment({
+        res,
+        booking,
+        bookingId,
+        itemType,
+        existingPayment: payment,
+        snapshot,
+        snapshotTotalPaise,
+        reason: "Zero-amount payable after reward redemption — no payment required",
+      });
+    }
+
     if (payablePaise > 0 && payablePaise < 100) {
       return fail(res, 400, "Payable amount must be zero or at least ₹1 after rewards", {
         payablePaise,
@@ -592,6 +685,13 @@ export const createPaymentOrder = async (req, res) => {
     await booking.save();
     console.log(`[Payment] Razorpay order created for booking ${bookingId}: orderId=${payment.providerOrderId}, amountPaise=${payablePaise}`);
 
+    const { priceBreakdown, split } = buildAlignedPaymentBreakdowns({
+      snapshot,
+      payment,
+      snapshotTotalPaise,
+      payablePaise,
+    });
+
     // Amount is returned in PAISE (as Razorpay Checkout SDK expects).
     return ok(res, 201, "Payment order created", {
       keyId: (process.env.RAZORPAY_KEY_ID || "").trim(),
@@ -609,18 +709,10 @@ export const createPaymentOrder = async (req, res) => {
         redemptionId: payment.rewardRedemptionId || null,
       },
       // Customer-safe breakdown — commission and technician amounts are
-      // deliberately omitted. `split` keeps every pre-existing customer-visible
-      // key (plus the legacy `serviceAmountPaise` alias) so website/Flutter
-      // clients that treat it as an opaque map keep working.
-      priceBreakdown: buildPriceBreakdownFromSnapshot(snapshot, { variant: "customer" }),
-      split: {
-        ...buildPriceBreakdownFromSnapshot(snapshot, { variant: "customer" }),
-        serviceAmountPaise: toPaise(snapshot.baseAmountPaise),
-        grossTotalAmountPaise: toPaise(payment.grossTotalAmountPaise || snapshotTotalPaise),
-        rewardDiscountPaise: toPaise(payment.rewardDiscountPaise),
-        totalAmountPaise: payablePaise,
-        calculationVersion: snapshot.calculationVersion ?? 1,
-      },
+      // deliberately omitted. `priceBreakdown`, `split`, and top-level `amount`
+      // all agree on net `totalAmountPaise` after reward discounts.
+      priceBreakdown,
+      split,
     });
   } catch (err) {
     if (res.headersSent) return;
@@ -1150,6 +1242,18 @@ export const getPaymentByBooking = async (req, res) => {
       return fail(res, 403, "Access denied");
     }
 
+    let catalogDiscountPaise = 0;
+    if (payment.itemType === "service") {
+      const svcBooking = await ServiceBooking.findById(payment.bookingId)
+        .select("financialSnapshot.discountAmountPaise")
+        .lean();
+      catalogDiscountPaise = toPaise(svcBooking?.financialSnapshot?.discountAmountPaise || 0);
+    }
+    const rewardDiscountPaise = toPaise(payment.rewardDiscountPaise || 0);
+    const grossTotalPaise = toPaise(
+      payment.grossTotalAmountPaise || (toPaise(payment.totalAmountPaise) + rewardDiscountPaise)
+    );
+
     const result = {
       paymentId: payment._id,
       status: payment.status,
@@ -1159,7 +1263,15 @@ export const getPaymentByBooking = async (req, res) => {
       gstPercentage: payment.gstPercentage || 0,
       gstAmount: payment.gstAmount || 0,
       tipAmount: payment.tipAmount || 0,
+      catalogDiscountPaise,
+      catalogDiscountAmount: catalogDiscountPaise / 100,
+      rewardDiscountPaise,
+      rewardDiscountAmount: rewardDiscountPaise / 100,
+      rewardCoinsRedeemed: payment.rewardCoinsRedeemed || 0,
+      grossTotalAmountPaise: grossTotalPaise,
+      grossTotalAmount: grossTotalPaise / 100,
       totalAmount: payment.totalAmount,
+      totalAmountPaise: toPaise(payment.totalAmountPaise),
       failureReason: payment.failureReason,
       paidAt: payment.verifiedAt,
     };

@@ -139,7 +139,7 @@ import {
   removeFromCartUnrestricted,
 } from "../Controllers/cartController.js";
 
-import { Auth } from "../Middleware/Auth.js";
+import { Auth, optionalAuthSoft } from "../Middleware/Auth.js";
 
 
 const router = express.Router();
@@ -306,8 +306,8 @@ router.put(
   upload.array("serviceImages", 5),
   replaceServiceImages
 );
-router.get("/getAllServices", getAllServices);
-router.get("/getServiceById/:id", getServiceById);
+router.get("/getAllServices", optionalAuthSoft, getAllServices);
+router.get("/getServiceById/:id", optionalAuthSoft, getServiceById);
 router.put("/updateService/:id", Auth, authorizeRoles("Owner"), updateService);
 router.put("/service/:id/zone-restriction", Auth, authorizeRoles("Owner"), toggleZoneRestriction);
 router.delete("/services/:id", Auth, authorizeRoles("Owner"), deleteService);

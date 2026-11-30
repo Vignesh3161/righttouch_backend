@@ -40,7 +40,30 @@ import {
     aggregatePriceBreakdowns,
     buildCartLinePriceBreakdown,
     buildPriceBreakdownFromSnapshot,
+    serializeServiceForRole,
 } from "../Utils/priceBreakdown.js";
+
+const formatCartItemWithBreakdown = ({ cartItem, service = null, gstPercentage = 0 }) => {
+    const raw = cartItem?.toObject ? cartItem.toObject() : { ...(cartItem || {}) };
+    const resolvedService =
+        service && typeof service === "object" && service._id
+            ? service
+            : raw.itemId && typeof raw.itemId === "object" && raw.itemId._id
+                ? raw.itemId
+                : null;
+    const safeItem = resolvedService ? serializeServiceForRole(resolvedService, "Customer") : null;
+    return {
+        ...raw,
+        itemId: resolvedService?._id || raw.itemId,
+        item: safeItem,
+        priceBreakdown: buildCartLinePriceBreakdown({
+            service: resolvedService || {},
+            quantity: raw.quantity || 1,
+            tipAmountPaise: sanitizeTipPaise(raw.tipAmountPaise),
+            gstPercentage,
+        }),
+    };
+};
 
 
 
@@ -205,17 +228,13 @@ export const addToCart = async (req, res) => {
             });
         }
 
-        // Return in the same shape as getMyCart for consistency
-        const obj = cartItem.toObject();
-        const isPopulated = obj.itemId && typeof obj.itemId === "object" && obj.itemId._id;
+        await refreshGstConfigIfStale();
+        const gstPercentage = getGstPercentage();
+
         res.status(200).json({
             success: true,
             message: `${itemType} added to cart`,
-            result: {
-                ...obj,
-                itemId: isPopulated ? obj.itemId._id : obj.itemId,
-                item: isPopulated ? obj.itemId : null,
-            },
+            result: formatCartItemWithBreakdown({ cartItem, gstPercentage }),
         });
     } catch (error) {
         if (res.headersSent) return;
@@ -237,11 +256,15 @@ export const getMyCart = async (req, res) => {
 
         // Product carts are disabled: the cart is service-only.
         const cartItems = await Cart.find({ customerId, itemType: "service" }).lean();
+        await refreshGstConfigIfStale();
+        const gstPercentage = getGstPercentage();
+
         if (!cartItems.length) {
             return res.status(200).json({
                 success: true,
                 message: "Cart is empty",
                 result: [],
+                meta: { summary: aggregatePriceBreakdowns([]) },
             });
         }
 
@@ -249,27 +272,20 @@ export const getMyCart = async (req, res) => {
         const services = await Service.find({ _id: { $in: serviceIds } }).lean();
         const itemMap = Object.fromEntries(services.map((service) => [service._id.toString(), service]));
 
-        await refreshGstConfigIfStale();
-        const gstPercentage = getGstPercentage();
-
-        const result = cartItems.map((cartItem) => {
-            const service = itemMap[cartItem.itemId.toString()] || null;
-            return {
-                ...cartItem,
-                item: service,
-                priceBreakdown: buildCartLinePriceBreakdown({
-                    service: service || {},
-                    quantity: cartItem.quantity || 1,
-                    tipAmountPaise: sanitizeTipPaise(cartItem.tipAmountPaise),
-                    gstPercentage,
-                }),
-            };
-        });
+        const result = cartItems.map((cartItem) =>
+            formatCartItemWithBreakdown({
+                cartItem,
+                service: itemMap[cartItem.itemId.toString()] || null,
+                gstPercentage,
+            })
+        );
+        const summary = aggregatePriceBreakdowns(result.map((item) => item.priceBreakdown));
 
         res.status(200).json({
             success: true,
             message: "Cart fetched successfully",
-            result: result,
+            result,
+            meta: { summary },
         });
     } catch (error) {
         if (res.headersSent) return;
@@ -329,14 +345,13 @@ export const updateCartItem = async (req, res) => {
             return res.status(404).json({ success: false, message: "Cart item not found" });
         }
 
+        await refreshGstConfigIfStale();
+        const gstPercentage = getGstPercentage();
+
         res.status(200).json({
             success: true,
             message: "Cart item updated",
-            result: {
-                ...cartItem,
-                item: cartItem.itemId,
-                itemId: cartItem.itemId?._id || cartItem.itemId
-            },
+            result: formatCartItemWithBreakdown({ cartItem, gstPercentage }),
         });
     } catch (error) {
         if (res.headersSent) return;
@@ -374,18 +389,13 @@ export const getCartById = async (req, res) => {
         // Populate the item (uses populate; keeps response shape the same)
         await cartItem.populate({ path: "itemId", model: "Service" });
 
-        const obj = cartItem.toObject();
-        const isPopulated = obj.itemId && typeof obj.itemId === "object" && obj.itemId._id;
-        const item = isPopulated ? obj.itemId : null;
+        await refreshGstConfigIfStale();
+        const gstPercentage = getGstPercentage();
 
         res.status(200).json({
             success: true,
             message: "Cart item fetched",
-            result: {
-                ...obj,
-                itemId: isPopulated ? obj.itemId._id : obj.itemId,
-                item,
-            },
+            result: formatCartItemWithBreakdown({ cartItem, gstPercentage }),
         });
     } catch (error) {
         if (res.headersSent) return;
@@ -535,15 +545,13 @@ export const updateCartById = async (req, res) => {
             return res.status(404).json({ success: false, message: "Cart item not found" });
         }
 
-        const obj = cartItem.toObject();
+        await refreshGstConfigIfStale();
+        const gstPercentage = getGstPercentage();
+
         res.status(200).json({
             success: true,
             message: "Cart item updated",
-            result: {
-                ...obj,
-                item: obj.itemId,
-                itemId: obj.itemId?._id || obj.itemId
-            },
+            result: formatCartItemWithBreakdown({ cartItem, gstPercentage }),
         });
     } catch (error) {
         if (res.headersSent) return;
@@ -750,14 +758,13 @@ export const setCartItemSchedule = async (req, res) => {
             });
         }
 
+        await refreshGstConfigIfStale();
+        const gstPercentage = getGstPercentage();
+
         res.status(200).json({
             success: true,
             message: "Schedule updated",
-            result: {
-                ...cartItem,
-                item: cartItem.itemId,
-                itemId: cartItem.itemId?._id || cartItem.itemId
-            },
+            result: formatCartItemWithBreakdown({ cartItem, gstPercentage }),
         });
     } catch (error) {
         if (res.headersSent) return;
@@ -1209,6 +1216,49 @@ export const checkout = async (req, res) => {
             totalAmount: 0,
             totalAmountPaise: 0,
         };
+
+        // Recompute live service breakdowns before creating bookings and reject stale client totals.
+        const liveServiceIds = validServiceItems.map((i) => i.itemId);
+        const liveServiceDocs = await Service.find({ _id: { $in: liveServiceIds } }).session(session);
+        const liveServiceMap = new Map(liveServiceDocs.map((s) => [String(s._id), s]));
+        const recomputedBreakdowns = [];
+        for (const cartItem of validServiceItems) {
+            const svc = liveServiceMap.get(String(cartItem.itemId));
+            if (!svc || !svc.isActive) {
+                await session.abortTransaction();
+                return res.status(400).json({
+                    success: false,
+                    message: "Service is not active",
+                    result: {},
+                });
+            }
+            recomputedBreakdowns.push(
+                buildCartLinePriceBreakdown({
+                    service: svc,
+                    quantity: cartItem.quantity || 1,
+                    tipAmountPaise: sanitizeTipPaise(cartItem?.tipAmountPaise),
+                    gstPercentage,
+                })
+            );
+        }
+        const recomputedSummary = aggregatePriceBreakdowns(recomputedBreakdowns);
+        const expectedTotalInput = req.body?.expectedTotalPaise ?? req.body?.expectedSummaryTotalPaise;
+        if (expectedTotalInput !== undefined && expectedTotalInput !== null && expectedTotalInput !== "") {
+            const expectedTotalPaise = Number(expectedTotalInput);
+            if (!Number.isFinite(expectedTotalPaise) || Math.round(expectedTotalPaise) !== recomputedSummary.totalAmountPaise) {
+                await session.abortTransaction();
+                return res.status(409).json({
+                    success: false,
+                    code: "PRICE_CHANGED",
+                    message: "Service prices changed since adding to cart. Review updated cart.",
+                    result: {
+                        expectedTotalPaise: Number.isFinite(expectedTotalPaise) ? Math.round(expectedTotalPaise) : null,
+                        currentTotalPaise: recomputedSummary.totalAmountPaise,
+                        summary: recomputedSummary,
+                    },
+                });
+            }
+        }
 
         const serviceBroadcastTasks = [];
         preparedBookings = [];

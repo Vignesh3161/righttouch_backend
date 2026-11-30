@@ -335,10 +335,8 @@ export const rebookService = async (req, res) => {
     }
 
     // Calculate Latest Price & Commission Structure
-    const latestBaseAmount =
-      service.discountedPrice && service.discountedPrice > 0
-        ? service.discountedPrice
-        : service.serviceCost;
+    const { resolveServiceSellingPriceRupees } = await import("../Utils/priceBreakdown.js");
+    const latestBaseAmount = resolveServiceSellingPriceRupees(service);
 
     if (typeof latestBaseAmount !== "number" || Number.isNaN(latestBaseAmount) || latestBaseAmount < 0) {
       return res.status(400).json({

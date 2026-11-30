@@ -62,9 +62,24 @@ export const serviceCategory = async (req, res) => {
       result: categoryData,
     });
   } catch (error) {
+    if (error.name === "ValidationError") {
+      const messages = Object.values(error.errors || {}).map((e) => e.message);
+      return res.status(400).json({
+        success: false,
+        message: messages.join(", ") || "Validation error",
+        result: { error: error.message },
+      });
+    }
+    if (error.code === 11000) {
+      return res.status(409).json({
+        success: false,
+        message: "Category with this name or slug already exists",
+        result: { error: error.message },
+      });
+    }
     return res.status(500).json({
       success: false,
-      message: "Server error",
+      message: error.message || "Server error",
       result: { error: error.message },
     });
   }
@@ -118,9 +133,24 @@ export const uploadCategoryImage = async (req, res) => {
       result: category,
     });
   } catch (error) {
+    if (error.name === "ValidationError") {
+      const messages = Object.values(error.errors || {}).map((e) => e.message);
+      return res.status(400).json({
+        success: false,
+        message: messages.join(", ") || "Validation error",
+        result: { error: error.message },
+      });
+    }
+    if (error.code === 11000) {
+      return res.status(409).json({
+        success: false,
+        message: "Category with this name or slug already exists",
+        result: { error: error.message },
+      });
+    }
     return res.status(500).json({
       success: false,
-      message: "Server error",
+      message: error.message || "Server error",
       result: { error: error.message },
     });
   }
@@ -166,9 +196,24 @@ export const removeCategoryImage = async (req, res) => {
       result: category,
     });
   } catch (error) {
+    if (error.name === "ValidationError") {
+      const messages = Object.values(error.errors || {}).map((e) => e.message);
+      return res.status(400).json({
+        success: false,
+        message: messages.join(", ") || "Validation error",
+        result: { error: error.message },
+      });
+    }
+    if (error.code === 11000) {
+      return res.status(409).json({
+        success: false,
+        message: "Category with this name or slug already exists",
+        result: { error: error.message },
+      });
+    }
     return res.status(500).json({
       success: false,
-      message: "Server error",
+      message: error.message || "Server error",
       result: { error: error.message },
     });
   }
@@ -195,9 +240,24 @@ export const getAllCategory = async (req, res) => {
       result: categories,
     });
   } catch (error) {
+    if (error.name === "ValidationError") {
+      const messages = Object.values(error.errors || {}).map((e) => e.message);
+      return res.status(400).json({
+        success: false,
+        message: messages.join(", ") || "Validation error",
+        result: { error: error.message },
+      });
+    }
+    if (error.code === 11000) {
+      return res.status(409).json({
+        success: false,
+        message: "Category with this name or slug already exists",
+        result: { error: error.message },
+      });
+    }
     return res.status(500).json({
       success: false,
-      message: "Server error",
+      message: error.message || "Server error",
       result: { error: error.message },
     });
   }
@@ -233,9 +293,24 @@ export const getByIdCategory = async (req, res) => {
       result: category,
     });
   } catch (error) {
+    if (error.name === "ValidationError") {
+      const messages = Object.values(error.errors || {}).map((e) => e.message);
+      return res.status(400).json({
+        success: false,
+        message: messages.join(", ") || "Validation error",
+        result: { error: error.message },
+      });
+    }
+    if (error.code === 11000) {
+      return res.status(409).json({
+        success: false,
+        message: "Category with this name or slug already exists",
+        result: { error: error.message },
+      });
+    }
     return res.status(500).json({
       success: false,
-      message: "Server error",
+      message: error.message || "Server error",
       result: { error: error.message },
     });
   }
@@ -332,9 +407,24 @@ export const updateCategory = async (req, res) => {
       result: updatedCategory,
     });
   } catch (error) {
+    if (error.name === "ValidationError") {
+      const messages = Object.values(error.errors || {}).map((e) => e.message);
+      return res.status(400).json({
+        success: false,
+        message: messages.join(", ") || "Validation error",
+        result: { error: error.message },
+      });
+    }
+    if (error.code === 11000) {
+      return res.status(409).json({
+        success: false,
+        message: "Category with this name or slug already exists",
+        result: { error: error.message },
+      });
+    }
     return res.status(500).json({
       success: false,
-      message: "Server error",
+      message: error.message || "Server error",
       result: { error: error.message },
     });
   }
@@ -370,9 +460,24 @@ export const deleteCategory = async (req, res) => {
       result: {},
     });
   } catch (error) {
+    if (error.name === "ValidationError") {
+      const messages = Object.values(error.errors || {}).map((e) => e.message);
+      return res.status(400).json({
+        success: false,
+        message: messages.join(", ") || "Validation error",
+        result: { error: error.message },
+      });
+    }
+    if (error.code === 11000) {
+      return res.status(409).json({
+        success: false,
+        message: "Category with this name or slug already exists",
+        result: { error: error.message },
+      });
+    }
     return res.status(500).json({
       success: false,
-      message: "Server error",
+      message: error.message || "Server error",
       result: { error: error.message },
     });
   }

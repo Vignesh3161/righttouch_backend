@@ -366,7 +366,7 @@ export const createBooking = async (req, res) => {
       customerId,
       serviceId,
       bookingType: bookingType === "scheduled" ? "schedule" : "instant", // Align with schema enum
-      baseAmount: baseAmountNum,
+      baseAmount: paiseToRupees(snapshot.baseAmountPaise),
       financialSnapshot: snapshot,
       locationType: resolvedLocation.locationType,
       addressSnapshot: resolvedLocation.addressSnapshot,
@@ -473,7 +473,7 @@ export const createBooking = async (req, res) => {
       success: true,
       message: schedMsg,
       result: {
-        booking,
+        booking: stripSensitiveFinancials(booking),
         broadcastCount: broadcastResult.count ?? 0,
         status: initialStatus,
       },

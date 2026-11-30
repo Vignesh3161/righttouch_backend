@@ -327,6 +327,11 @@ export const declareCashPayment = async (req, res) => {
     if (payment && (await hasLiveAttempt(payment._id)))
       return fail(res, 409, "PAYMENT_IN_FLIGHT", { code: "PAYMENT_IN_FLIGHT" });
 
+    const { applyPaymentRewardDiscount } = await import("../Services/rewardService.js");
+    if (payment && (payment.rewardRedemptionId || (payment.rewardDiscountPaise || 0) > 0)) {
+      await applyPaymentRewardDiscount({ paymentId: payment._id, requestedCoins: 0 });
+    }
+
     const idem = req.body?.idempotencyKey || `cash_${booking._id}_${Date.now()}`;
     const attempt = await createAttempt({
       paymentId: payment?._id || undefined,

@@ -21,6 +21,162 @@ const finiteNumber = (value, fallback = 0) => {
   return Number.isFinite(number) ? number : fallback;
 };
 
+const clampPercentage = (value) => {
+  const pct = Number(value);
+  if (!Number.isFinite(pct)) return 0;
+  return Math.min(100, Math.max(0, pct));
+};
+
+const pickAllowedFields = (source, keys) => {
+  const out = {};
+  for (const key of keys) {
+    if (source[key] !== undefined) out[key] = source[key];
+  }
+  return out;
+};
+
+/**
+ * Resolve the authoritative selling price in integer paise for a Service.
+ * Priority:
+ *   1. Persisted `sellingPricePaise` (schema source of truth)
+ *   2. Recomputed from `serviceCost` and clamped `serviceDiscountPercentage`
+ *   3. Legacy fixture fallback `discountedPrice` only when discount % is absent
+ * Never falls back to MRP when discounted price is legitimately ₹0 (100% off).
+ */
+export const resolveServiceSellingPricePaise = (service = {}) => {
+  if (
+    service?.sellingPricePaise !== undefined &&
+    service?.sellingPricePaise !== null &&
+    Number.isFinite(Number(service.sellingPricePaise)) &&
+    Number(service.sellingPricePaise) >= 0
+  ) {
+    return Math.round(Number(service.sellingPricePaise));
+  }
+
+  const serviceCost = Math.max(finiteNumber(service?.serviceCost, 0), 0);
+  if (
+    service?.serviceDiscountPercentage !== undefined &&
+    service?.serviceDiscountPercentage !== null &&
+    Number.isFinite(Number(service.serviceDiscountPercentage))
+  ) {
+    const pct = clampPercentage(service.serviceDiscountPercentage);
+    return Math.max(0, Math.round(serviceCost * 100 * (1 - pct / 100)));
+  }
+
+  if (
+    service?.discountedPrice !== undefined &&
+    service?.discountedPrice !== null &&
+    Number.isFinite(Number(service.discountedPrice)) &&
+    Number(service.discountedPrice) >= 0
+  ) {
+    return Math.round(Number(service.discountedPrice) * 100);
+  }
+
+  return Math.round(serviceCost * 100);
+};
+
+export const resolveServiceSellingPriceRupees = (service = {}) =>
+  resolveServiceSellingPricePaise(service) / 100;
+
+const SHARED_PUBLIC_SERVICE_FIELDS = [
+  "_id",
+  "categoryId",
+  "serviceName",
+  "description",
+  "serviceType",
+  "pricingType",
+  "whatIncluded",
+  "whatNotIncluded",
+  "serviceImages",
+  "serviceHighlights",
+  "serviceWarranty",
+  "frequentlyAskedQuestions",
+  "supportedBrands",
+  "rectifyMethod",
+  "faultReasons",
+  "toolsEquipments",
+  "serviceChecklist",
+  "requiresSpareParts",
+  "duration",
+  "durationMinutes",
+  "siteVisitRequired",
+  "ratingSummary",
+  "isPopular",
+  "isRecommended",
+  "isActive",
+  "zoneRestricted",
+  "availabilityMetadata",
+  "createdAt",
+  "updatedAt",
+];
+
+const CUSTOMER_SERVICE_FIELDS = [
+  ...SHARED_PUBLIC_SERVICE_FIELDS,
+  "serviceCost",
+  "minimumVisitCharge",
+  "serviceDiscountPercentage",
+];
+
+const ADMIN_SERVICE_FIELDS = [
+  ...CUSTOMER_SERVICE_FIELDS,
+  "gstPercentage",
+  "commissionPercentage",
+  "commissionAmount",
+  "technicianAmount",
+  "deletedAt",
+  "deletedBy",
+  "coveragePolygon",
+  "__v",
+];
+
+/**
+ * Serialize a Service document using a strict per-role ALLOWLIST.
+ * - Admin / Owner (exact case): full admin fields + canonical display price
+ * - Technician (exact case): operational details + technicianAmount only
+ * - Customer / anonymous / unknown / mismatched-case roles: customer-safe fields
+ *   showing full admin price without GST deduction or margin leaks.
+ */
+export const serializeServiceForRole = (service, role = null) => {
+  if (!service || typeof service !== "object") return service;
+  const raw = service.toObject ? service.toObject() : service;
+
+  if (role === "Technician") {
+    return {
+      ...pickAllowedFields(raw, SHARED_PUBLIC_SERVICE_FIELDS),
+      technicianAmount: raw.technicianAmount || 0,
+    };
+  }
+
+  const mrpPricePaise = Math.max(0, Math.round(finiteNumber(raw.serviceCost, 0) * 100));
+  const sellingPricePaise = resolveServiceSellingPricePaise(raw);
+  const displayPrice = sellingPricePaise / 100;
+  const discountAmount = Math.max(0, mrpPricePaise - sellingPricePaise) / 100;
+
+  if (role === "Admin" || role === "Owner") {
+    return {
+      ...pickAllowedFields(raw, ADMIN_SERVICE_FIELDS),
+      discountAmount,
+      discountedPrice: displayPrice,
+      sellingPricePaise,
+      displayPrice,
+      displayPricePaise: sellingPricePaise,
+      mrpPricePaise,
+      gstIncluded: true,
+    };
+  }
+
+  return {
+    ...pickAllowedFields(raw, CUSTOMER_SERVICE_FIELDS),
+    discountAmount,
+    discountedPrice: displayPrice,
+    sellingPricePaise,
+    displayPrice,
+    displayPricePaise: sellingPricePaise,
+    mrpPricePaise,
+    gstIncluded: true,
+  };
+};
+
 export const buildPriceBreakdownFromSnapshot = (snapshot = {}, { variant = "customer" } = {}) => {
   const baseAmountPaise = toPaise(snapshot.baseAmountPaise);
   const gstAmountPaise = toPaise(snapshot.gstAmountPaise);
@@ -62,11 +218,11 @@ export const buildCartLinePriceBreakdown = ({
   gstPercentage = 0,
 } = {}) => {
   const qty = Math.max(Math.floor(Number(quantity) || 1), 1);
-  const serviceCost = Math.max(Number(service.serviceCost) || 0, 0);
-  const unitPrice =
-    Number(service.discountedPrice) > 0 ? Number(service.discountedPrice) : serviceCost;
-  const inclusivePricePaise = Math.round(unitPrice * qty * 100);
-  const discountAmountPaise = Math.round(Math.max(serviceCost - unitPrice, 0) * qty * 100);
+  const serviceCost = Math.max(finiteNumber(service?.serviceCost, 0), 0);
+  const unitPricePaise = resolveServiceSellingPricePaise(service);
+  const mrpAmountPaise = Math.round(serviceCost * qty * 100);
+  const inclusivePricePaise = unitPricePaise * qty;
+  const discountAmountPaise = Math.max(mrpAmountPaise - inclusivePricePaise, 0);
 
   const {
     baseAmountPaise,
@@ -76,6 +232,8 @@ export const buildCartLinePriceBreakdown = ({
   const tipPaise = Math.max(toPaise(tipAmountPaise), 0);
 
   return {
+    mrpAmountPaise,
+    serviceSellingPricePaise: inclusivePricePaise,
     baseAmountPaise,
     discountAmountPaise,
     taxableAmountPaise: baseAmountPaise,
@@ -90,6 +248,8 @@ export const buildCartLinePriceBreakdown = ({
 /** Sum line-level customer breakdowns into a cart/checkout summary. */
 export const aggregatePriceBreakdowns = (breakdowns = []) => {
   const totals = {
+    mrpAmountPaise: 0,
+    serviceSellingPricePaise: 0,
     baseAmountPaise: 0,
     discountAmountPaise: 0,
     taxableAmountPaise: 0,
@@ -102,10 +262,22 @@ export const aggregatePriceBreakdowns = (breakdowns = []) => {
   let uniformRate = true;
 
   for (const item of breakdowns) {
-    totals.baseAmountPaise += toPaise(item?.baseAmountPaise);
-    totals.discountAmountPaise += toPaise(item?.discountAmountPaise);
+    const base = toPaise(item?.baseAmountPaise);
+    const gst = toPaise(item?.gstAmountPaise);
+    const disc = toPaise(item?.discountAmountPaise);
+    const selling =
+      item?.serviceSellingPricePaise !== undefined
+        ? toPaise(item.serviceSellingPricePaise)
+        : base + gst;
+    const mrp =
+      item?.mrpAmountPaise !== undefined ? toPaise(item.mrpAmountPaise) : selling + disc;
+
+    totals.mrpAmountPaise += mrp;
+    totals.serviceSellingPricePaise += selling;
+    totals.baseAmountPaise += base;
+    totals.discountAmountPaise += disc;
     totals.taxableAmountPaise += toPaise(item?.taxableAmountPaise);
-    totals.gstAmountPaise += toPaise(item?.gstAmountPaise);
+    totals.gstAmountPaise += gst;
     totals.tipAmountPaise += toPaise(item?.tipAmountPaise);
     totals.totalAmountPaise += toPaise(item?.totalAmountPaise);
 

@@ -186,25 +186,25 @@ export const buildServiceBookingDoc = async ({
   const now = new Date();
 
   // The owner-entered price is the customer-facing TOTAL. Use the live
-  // discounted price when present; the discount off MRP is recorded for the
-  // breakdown but is already reflected in the charged price.
-  const unitPrice =
-    Number(service.discountedPrice) > 0
-      ? Number(service.discountedPrice)
-      : Number(service.serviceCost) || 0;
-  const inclusivePriceRupees =
+  // resolved selling price (handles ₹0 / 100% discounts safely); the
+  // discount off MRP is recorded for the breakdown and reflected in total.
+  const { resolveServiceSellingPricePaise } = await import("./priceBreakdown.js");
+  const unitPricePaise = resolveServiceSellingPricePaise(service);
+  const unitPrice = unitPricePaise / 100;
+  const inclusivePricePaise =
     baseAmountOverride !== null && baseAmountOverride !== undefined
-      ? Number(baseAmountOverride)
-      : unitPrice * quantity;
-  const discountRupees =
+      ? Math.round(Number(baseAmountOverride) * 100)
+      : unitPricePaise * quantity;
+  const mrpPaise = Math.max(0, Math.round((Number(service.serviceCost) || 0) * 100)) * quantity;
+  const discountPaise =
     baseAmountOverride !== null && baseAmountOverride !== undefined
       ? 0
-      : Math.max((Number(service.serviceCost) || 0) - unitPrice, 0) * quantity;
+      : Math.max(mrpPaise - inclusivePricePaise, 0);
 
   const snapshot = await resolveCommissionSnapshot({
     booking: {
-      servicePricePaise: Math.round(inclusivePriceRupees * 100),
-      discountAmountPaise: Math.round(discountRupees * 100),
+      servicePricePaise: inclusivePricePaise,
+      discountAmountPaise: discountPaise,
       itemType: "service",
     },
     service,
