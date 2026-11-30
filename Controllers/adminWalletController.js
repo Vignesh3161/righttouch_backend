@@ -971,7 +971,10 @@ export const approveWithdrawal = async (req, res) => {
         penaltyRecoveryMode,
         penaltyReason: withdrawal.penaltyReason,
         commissionDeduction: paiseToRupees(cPaise),
+        commissionDeductionPaise: cPaise,
+        otherDeductionsPaise: oPaise,
         netPayoutAmount: paiseToRupees(netPaise),
+        netPayoutAmountPaise: netPaise,
       },
     });
   } catch (error) {
@@ -2821,7 +2824,9 @@ export const getWithdrawalDetails = async (req, res) => {
           commissionDeductionPaise: withdrawal.commissionDeductionPaise || 0,
           penaltyDeduction: paiseToRupees(withdrawal.penaltyDeductionPaise || 0),
           penaltyDeductionPaise: withdrawal.penaltyDeductionPaise || 0,
+          penaltyCaseId: withdrawal.penaltyCaseId || null,
           penaltyReason: withdrawal.penaltyReason || null,
+          penaltyRecoveryMode: withdrawal.penaltyRecoveryMode || "wallet_debit",
           otherDeductions: paiseToRupees(withdrawal.otherDeductionsPaise || 0),
           otherDeductionsPaise: withdrawal.otherDeductionsPaise || 0,
           netPayoutAmount: paiseToRupees(netPayoutPaise),
