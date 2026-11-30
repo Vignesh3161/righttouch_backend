@@ -106,7 +106,37 @@ export const isPayableTotalPaise = (totalPaise) => {
   return t === 0 || t >= MIN_PAYABLE_PAISE;
 };
 
-export const CALCULATION_VERSION = 2;
+/**
+ * 🧾 splitInclusiveGst — extract GST out of an INCLUSIVE customer price.
+ *
+ *   baseAmountPaise = round(servicePricePaise × 100 / (100 + gstPercentage))
+ *   gstAmountPaise  = servicePricePaise − baseAmountPaise
+ *
+ * The subtraction guarantees the invariant
+ *   baseAmountPaise + gstAmountPaise === servicePricePaise
+ * with zero rounding drift. At rate 0 the base equals the price and GST is 0,
+ * so customer totals are byte-identical to the pre-inclusive behaviour.
+ *
+ * @param {number} servicePricePaise inclusive price in integer paise
+ * @param {number} gstPercentage     rate in percent (0–100)
+ * @returns {{baseAmountPaise: number, gstAmountPaise: number, gstPercentage: number}}
+ */
+export const splitInclusiveGst = (servicePricePaise, gstPercentage) => {
+  const price = Math.max(toPaise(servicePricePaise), 0);
+  let pct = Number(gstPercentage);
+  if (!Number.isFinite(pct) || pct <= 0) {
+    return { baseAmountPaise: price, gstAmountPaise: 0, gstPercentage: 0 };
+  }
+  if (pct > 100) pct = 100;
+  const baseAmountPaise = Math.round((price * 100) / (100 + pct));
+  const gstAmountPaise = price - baseAmountPaise;
+  return { baseAmountPaise, gstAmountPaise, gstPercentage: pct };
+};
+
+/** True for snapshots created under the inclusive-GST pricing model. */
+export const isInclusiveGstVersion = (version) => toPaise(version) >= 3;
+
+export const CALCULATION_VERSION = 3;
 
 export const zeroSnapshot = () => ({
   baseAmountPaise: 0,
@@ -120,4 +150,8 @@ export const zeroSnapshot = () => ({
   calculationVersion: CALCULATION_VERSION,
   commissionOverridden: false,
   financialSnapshotAt: null,
+  gstPercentage: 0,
+  gstAmountPaise: 0,
+  gstIncluded: true,
+  tipAmountPaise: 0,
 });

@@ -1,3 +1,5 @@
+import { toPaise } from "./money.js";
+
 const finiteNumber = (value) => {
   if (value === null || value === undefined || value === "") return null;
   const number = Number(value);
@@ -19,6 +21,31 @@ export const resolveBookingJobLocation = (booking = {}) => {
     customerMobile: snapshot.phone || "",
     latitude,
     longitude,
+  };
+};
+
+/**
+ * Technician-safe money fields: the optional customer tip and the
+ * tip-inclusive technician payout, both in paise. Commission and the
+ * customer total are deliberately NOT exposed to technicians.
+ */
+export const buildTechnicianMoneyFields = (booking = {}) => {
+  const snapshot = booking?.financialSnapshot || {};
+  const tipAmountPaise = toPaise(
+    snapshot.tipAmountPaise != null
+      ? snapshot.tipAmountPaise
+      : (Number(booking?.tipAmount) || 0) * 100
+  );
+  const technicianAmountPaise = toPaise(
+    snapshot.technicianAmountPaise != null
+      ? snapshot.technicianAmountPaise
+      : (Number(booking?.technicianAmount) || 0) * 100
+  );
+  return {
+    tipAmountPaise: Math.max(tipAmountPaise, 0),
+    tipAmount: Math.max(tipAmountPaise, 0) / 100,
+    technicianAmountPaise: Math.max(technicianAmountPaise, 0),
+    technicianAmount: Math.max(technicianAmountPaise, 0) / 100,
   };
 };
 
@@ -58,4 +85,9 @@ export const buildJobDispatchPayload = (base, geo = {}) => {
   };
 };
 
-export default { buildJobDispatchPayload, buildJobScheduleFields, resolveBookingJobLocation };
+export default {
+  buildJobDispatchPayload,
+  buildJobScheduleFields,
+  buildTechnicianMoneyFields,
+  resolveBookingJobLocation,
+};

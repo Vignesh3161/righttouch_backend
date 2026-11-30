@@ -1933,7 +1933,7 @@ export const updateTechnician = async (req, res) => {
 /* ================= UPDATE TECHNICIAN STATUS (ADMIN) ================= */
 export const updateTechnicianStatus = async (req, res) => {
   try {
-    const { technicianId, trainingCompleted, workStatus } = req.body;
+    const { technicianId, workStatus } = req.body;
 
     if (!isValidObjectId(technicianId)) {
       return res.status(400).json({
@@ -1961,14 +1961,6 @@ export const updateTechnicianStatus = async (req, res) => {
 
     let coverage = null;
 
-    if (trainingCompleted !== undefined) {
-      technician.trainingCompleted = Boolean(trainingCompleted);
-      if (trainingCompleted === false) {
-        technician.availability = technician.availability || {};
-        technician.availability.isOnline = false;
-      }
-    }
-
     if (workStatus !== undefined) {
       if (!TECHNICIAN_STATUSES.includes(workStatus)) {
         return res.status(400).json({
@@ -1980,7 +1972,7 @@ export const updateTechnicianStatus = async (req, res) => {
 
       if (workStatus === "approved") {
         try {
-          await assertTechnicianActivationPrerequisites(technician._id, { trainingCompleted });
+          await assertTechnicianActivationPrerequisites(technician._id);
           coverage = await ensureApprovedDistrictZones({
             technicianId: technician._id,
             adminUserId: req.user?.userId,
@@ -2004,21 +1996,18 @@ export const updateTechnicianStatus = async (req, res) => {
           technician.availability.isOnline = false;
         }
       }
-    } else if (trainingCompleted === true && technician.workStatus === "pending") {
-      technician.workStatus = "trained";
     }
 
     await technician.save();
 
     if (
       workStatus === "suspended" ||
-      workStatus === "deleted" ||
-      trainingCompleted === false
+      workStatus === "deleted"
     ) {
       const { releaseFutureScheduledSlotsForTechnician } = await import("../Services/technicianSlotService.js");
       await releaseFutureScheduledSlotsForTechnician({
         technicianId,
-        reason: `work_status:${workStatus || "training_revoked"}`,
+        reason: `work_status:${workStatus}`,
         actor: req.user?.userId,
         io: req.io,
       }).catch((releaseErr) =>
@@ -2099,7 +2088,7 @@ export const deleteTechnician = async (req, res) => {
     // 🛡️ FINANCIAL INTEGRITY GUARD:
     // Prevent deletion of technician profiles with active wallet balance, pending payouts, or outstanding dues.
     const availablePaise = Number(technician.availableBalancePaise) || (Number(technician.walletBalance) || 0) * 100 || 0;
-    const reservedPaise = Number(technician.reservedBalancePaise) || 0;
+    const reservedPaise = Number(technician.inTransitPaise) || 0;
     const reservePaise = Number(technician.reserveBalancePaise) || 0;
     const totalActiveBalancePaise = availablePaise + reservedPaise + reservePaise;
 
@@ -2264,13 +2253,6 @@ export const updateTechnicianTraining = async (req, res) => {
 
     // Update training status
     technician.trainingCompleted = trainingCompleted;
-
-    if (trainingCompleted && technician.workStatus === "pending") {
-      technician.workStatus = "trained";
-    }
-    if (!trainingCompleted && technician.workStatus === "trained") {
-      technician.workStatus = "pending";
-    }
 
     // If training is being set to false, force offline
     if (!trainingCompleted && technician.availability?.isOnline) {

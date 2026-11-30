@@ -210,13 +210,19 @@ const technicianProfileSchema = new mongoose.Schema(
        availableBalancePaise (maintained by new code + migration).
     ────────────────────────────────────────────────────────────── */
     availableBalancePaise: { type: Number, default: 0, min: 0 },
-    reservedBalancePaise: { type: Number, default: 0, min: 0 },
+    // Funds currently reserved/in-transit for active withdrawal requests
+    inTransitPaise: { type: Number, default: 0, min: 0 },
     // Retention reserve (held back from instant payout per the payout arch).
     reserveBalancePaise: { type: Number, default: 0, min: 0 },
+    // Exposure lien held against open/active complaints (Withdrawable = available - lien).
+    lienPaise: { type: Number, default: 0, min: 0 },
     // Outstanding dues recovered from future settlements (penalty / clawback).
     outstandingDuesPaise: { type: Number, default: 0, min: 0 },
     lifetimeEarnedPaise: { type: Number, default: 0, min: 0 },
     lifetimeWithdrawnPaise: { type: Number, default: 0, min: 0 },
+    // Rolling-window strike tracking
+    strikeCount: { type: Number, default: 0, min: 0 },
+    suspensionRecommended: { type: Boolean, default: false },
     // Optimistic-concurrency guard for all wallet debits.
     walletVersion: { type: Number, default: 0, min: 0 },
 
@@ -427,11 +433,14 @@ technicianProfileSchema.pre("validate", function (next) {
     this.walletBalance = Math.max(0, Number(this.walletBalance) || 0);
     this.availableBalancePaise = Math.round(this.walletBalance * 100);
   }
-  if (this.reservedBalancePaise !== undefined && this.reservedBalancePaise !== null) {
-    this.reservedBalancePaise = Math.max(0, Math.round(Number(this.reservedBalancePaise) || 0));
+  if (this.inTransitPaise !== undefined && this.inTransitPaise !== null) {
+    this.inTransitPaise = Math.max(0, Math.round(Number(this.inTransitPaise) || 0));
   }
   if (this.reserveBalancePaise !== undefined && this.reserveBalancePaise !== null) {
     this.reserveBalancePaise = Math.max(0, Math.round(Number(this.reserveBalancePaise) || 0));
+  }
+  if (this.lienPaise !== undefined && this.lienPaise !== null) {
+    this.lienPaise = Math.max(0, Math.round(Number(this.lienPaise) || 0));
   }
   if (this.outstandingDuesPaise !== undefined && this.outstandingDuesPaise !== null) {
     this.outstandingDuesPaise = Math.max(0, Math.round(Number(this.outstandingDuesPaise) || 0));

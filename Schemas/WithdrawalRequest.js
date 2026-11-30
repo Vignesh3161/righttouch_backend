@@ -38,15 +38,30 @@ const withdrawalRequestSchema = new mongoose.Schema(
       default: 0,
       min: 0,
     },
+    penaltyCaseId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Report",
+      default: null,
+    },
     penaltyReason: {
       type: String,
       default: null,
       trim: true,
     },
+    penaltyRecoveryMode: {
+      type: String,
+      enum: ["wallet_debit", "dues_recovery"],
+      default: "wallet_debit",
+    },
     otherDeductionsPaise: {
       type: Number,
       default: 0,
       min: 0,
+    },
+    otherDeductionsReason: {
+      type: String,
+      default: null,
+      trim: true,
     },
     netPayoutAmountPaise: {
       type: Number,
@@ -238,6 +253,25 @@ const withdrawalRequestSchema = new mongoose.Schema(
       default: null,
     },
     revertedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+    replacesWithdrawalId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "WithdrawalRequest",
+      default: null,
+    },
+    releasedAt: {
+      type: Date,
+      default: null,
+    },
+    releasedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+    releaseApprovedBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
       default: null,

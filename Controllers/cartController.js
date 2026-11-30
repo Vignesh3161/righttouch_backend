@@ -26,7 +26,7 @@ import {
   validateSlot,
   scheduleBookingWindow,
   BUSINESS_TIMEZONE,
-  formatInBusinessTimezone,
+  formatBusinessTime24h,
   localDateInBusinessTimezone,
   generateScheduleDays,
   generateTimeSlots,
@@ -34,6 +34,13 @@ import {
 } from "../Utils/slots.js";
 import { refreshSlotConfigIfStale } from "../Utils/slotConfig.js";
 import { getScheduledPoolConfig } from "../Utils/scheduledPoolConfig.js";
+import { coerceTipAmountPaise, sanitizeTipPaise } from "../Utils/tip.js";
+import { getGstPercentage, refreshGstConfigIfStale } from "../Utils/gstConfig.js";
+import {
+    aggregatePriceBreakdowns,
+    buildCartLinePriceBreakdown,
+    buildPriceBreakdownFromSnapshot,
+} from "../Utils/priceBreakdown.js";
 
 
 
@@ -64,6 +71,9 @@ const buildCheckoutReplay = async (res, bookings) => {
         quantity: 1,
         baseAmount: b.baseAmount,
         status: b.status,
+        priceBreakdown: buildPriceBreakdownFromSnapshot(b.financialSnapshot || {}, {
+            variant: "customer",
+        }),
     }));
     const totalAmountPaise = bookings.reduce(
         (sum, b) => sum + toPaise(b.financialSnapshot?.totalAmountPaise),
@@ -75,6 +85,9 @@ const buildCheckoutReplay = async (res, bookings) => {
         message: "Service booking confirmed successfully",
         result: {
             serviceBookings,
+            priceBreakdown: aggregatePriceBreakdowns(
+                serviceBookings.map((booking) => booking.priceBreakdown)
+            ),
             totalAmountPaise,
             totalAmount: totalAmountPaise / 100,
             _id: firstId,
@@ -153,10 +166,26 @@ export const addToCart = async (req, res) => {
             });
         }
 
+        // 💝 Optional per-line tip (paise). Only applied when provided so an
+        // existing line keeps its tip when the customer increments quantity.
+        const tipResult = coerceTipAmountPaise(req.body || {});
+        if (!tipResult.ok) {
+            return res.status(400).json({
+                success: false,
+                message: tipResult.error,
+                result: {},
+            });
+        }
+
+        const cartUpdate = { $inc: { quantity } };
+        if (tipResult.provided) {
+            cartUpdate.$set = { tipAmountPaise: tipResult.tipAmountPaise };
+        }
+
         // 🚀 OPTIMIZED: One-step add/update with detailed population
         const cartItem = await Cart.findOneAndUpdate(
             { customerId, itemType, itemId: targetItemId },
-            { $inc: { quantity } },
+            cartUpdate,
             {
                 new: true,
                 runValidators: true,
@@ -220,10 +249,22 @@ export const getMyCart = async (req, res) => {
         const services = await Service.find({ _id: { $in: serviceIds } }).lean();
         const itemMap = Object.fromEntries(services.map((service) => [service._id.toString(), service]));
 
-        const result = cartItems.map((cartItem) => ({
-            ...cartItem,
-            item: itemMap[cartItem.itemId.toString()] || null,
-        }));
+        await refreshGstConfigIfStale();
+        const gstPercentage = getGstPercentage();
+
+        const result = cartItems.map((cartItem) => {
+            const service = itemMap[cartItem.itemId.toString()] || null;
+            return {
+                ...cartItem,
+                item: service,
+                priceBreakdown: buildCartLinePriceBreakdown({
+                    service: service || {},
+                    quantity: cartItem.quantity || 1,
+                    tipAmountPaise: sanitizeTipPaise(cartItem.tipAmountPaise),
+                    gstPercentage,
+                }),
+            };
+        });
 
         res.status(200).json({
             success: true,
@@ -252,6 +293,11 @@ export const updateCartItem = async (req, res) => {
             return res.status(400).json({ success: false, message: "Missing required fields" });
         }
 
+        const tipResult = coerceTipAmountPaise(req.body || {});
+        if (!tipResult.ok) {
+            return res.status(400).json({ success: false, message: tipResult.error, result: {} });
+        }
+
         if (itemType === "product" && quantity > 0) {
             return res.status(400).json({
                 success: false,
@@ -266,10 +312,13 @@ export const updateCartItem = async (req, res) => {
             return res.status(200).json({ success: true, message: "Item removed", result: { deleted: true, itemId } });
         }
 
+        const updateFields = { quantity };
+        if (tipResult.provided) updateFields.tipAmountPaise = tipResult.tipAmountPaise;
+
         // 🚀 ATOMIC & POPULATED: Return full details for instant UI update
         const cartItem = await Cart.findOneAndUpdate(
             { customerId, itemType, itemId },
-            { quantity },
+            updateFields,
             { new: true, runValidators: true }
         ).populate({
             path: "itemId",
@@ -437,6 +486,11 @@ export const updateCartById = async (req, res) => {
             });
         }
 
+        const tipResult = coerceTipAmountPaise(req.body || {});
+        if (!tipResult.ok) {
+            return res.status(400).json({ success: false, message: tipResult.error, result: {} });
+        }
+
         if (quantity <= 0) {
             // Remove the item
             const deletedItem = await Cart.findOneAndDelete({ _id: id, customerId });
@@ -467,10 +521,13 @@ export const updateCartById = async (req, res) => {
             });
         }
 
+        const updateFields = { quantity };
+        if (tipResult.provided) updateFields.tipAmountPaise = tipResult.tipAmountPaise;
+
         // 🚀 SCALABILITY: Populate and return lean object for speed
         const cartItem = await Cart.findOneAndUpdate(
             { _id: id, customerId },
-            { quantity },
+            updateFields,
             { new: true, runValidators: true }
         ).populate({ path: "itemId", model: "Service" });
 
@@ -583,6 +640,11 @@ export const setCartItemSchedule = async (req, res) => {
         const itemType = req.body.itemType || "service"; // Default to service
         const customerId = req.user.userId;
 
+        const tipResult = coerceTipAmountPaise(req.body || {});
+        if (!tipResult.ok) {
+            return res.status(400).json({ success: false, message: tipResult.error, result: {} });
+        }
+
         if (!itemId) {
             return res.status(400).json({
                 success: false,
@@ -624,7 +686,7 @@ export const setCartItemSchedule = async (req, res) => {
             }
             finalScheduledAt = validation.scheduledAt;
             timezone = BUSINESS_TIMEZONE;
-            const local = formatInBusinessTimezone(finalScheduledAt);
+            const local = formatBusinessTime24h(finalScheduledAt);
             scheduledDateLocal = localDateInBusinessTimezone(finalScheduledAt);
             scheduledTimeLocal = `${local.hours}:${local.minutes}`;
         } else if (scheduledAt) {
@@ -645,23 +707,40 @@ export const setCartItemSchedule = async (req, res) => {
             updateData.timezone = timezone;
         }
         if (faultProblem !== undefined) updateData.faultProblem = faultProblem;
+        if (tipResult.provided) updateData.tipAmountPaise = tipResult.tipAmountPaise;
 
         if (Object.keys(updateData).length === 0) {
             return res.status(400).json({
                 success: false,
-                message: "No schedule or fault data provided",
+                message: "No schedule, tip or fault data provided",
                 result: {},
             });
         }
 
-        const cartItem = await Cart.findOneAndUpdate(
+        const populateItem = {
+            path: "itemId",
+            model: "Service",
+        };
+
+        // Primary contract: `itemId` is the Service _id (the value stored in
+        // Cart.itemId). Always scoped to the authenticated customer.
+        let cartItem = await Cart.findOneAndUpdate(
             { customerId, itemType, itemId },
             updateData,
             { new: true, runValidators: true }
-        ).populate({
-            path: "itemId",
-            model: "Service",
-        }).lean();
+        ).populate(populateItem).lean();
+
+        // Compatibility fallback: some clients send the Cart document _id.
+        // Accept it too so scheduling never silently fails and checkout
+        // doesn't fall back to instant. Ownership is still enforced via
+        // customerId + itemType.
+        if (!cartItem && mongoose.Types.ObjectId.isValid(itemId)) {
+            cartItem = await Cart.findOneAndUpdate(
+                { _id: itemId, customerId, itemType },
+                updateData,
+                { new: true, runValidators: true }
+            ).populate(populateItem).lean();
+        }
 
         if (!cartItem) {
             return res.status(404).json({
@@ -776,6 +855,10 @@ export const checkout = async (req, res) => {
     try {
         ensureCustomer(req);
         await refreshSlotConfigIfStale();
+        // Read the global inclusive GST rate ONCE for the whole checkout and
+        // snapshot it onto every booking created in this transaction.
+        await refreshGstConfigIfStale();
+        const gstPercentage = getGstPercentage();
         const customerId = req.user.userId;
 
         // Optional safety: ensure user still exists
@@ -1086,7 +1169,7 @@ export const checkout = async (req, res) => {
                         scheduledTime:
                             cartItem.scheduledTime || effectiveSchedule.scheduledTimeLocal || null,
                         quantity: cartItem.quantity || 1,
-                        tipAmount: Math.max(toFiniteNumber(cartItem?.tipAmount) || 0, 0),
+                        tipAmountPaise: sanitizeTipPaise(cartItem?.tipAmountPaise),
                         addressId: resolvedLocation.addressId
                             ? String(resolvedLocation.addressId)
                             : null,
@@ -1181,7 +1264,8 @@ export const checkout = async (req, res) => {
                 service,
                 resolvedLocation,
                 schedule,
-                tipAmountRupees: Math.max(toFiniteNumber(cartItem?.tipAmount) || 0, 0),
+                tipAmountPaise: sanitizeTipPaise(cartItem?.tipAmountPaise),
+                gstPercentage,
                 customerId,
                 quantity: cartItem.quantity || 1,
                 cityZoneId: resolvedZoneId,
@@ -1211,6 +1295,10 @@ export const checkout = async (req, res) => {
                     quantity: cartItem.quantity,
                     baseAmount: existingBooking.baseAmount,
                     status: existingBooking.status,
+                    priceBreakdown: buildPriceBreakdownFromSnapshot(
+                        existingBooking.financialSnapshot || {},
+                        { variant: "customer" }
+                    ),
                 });
                 bookingResults.totalAmountPaise += toPaise(existingBooking.financialSnapshot?.totalAmountPaise);
                 continue;
@@ -1245,6 +1333,9 @@ export const checkout = async (req, res) => {
                 quantity: cartItem.quantity,
                 baseAmount: doc.baseAmount,
                 status: "pending",
+                priceBreakdown: buildPriceBreakdownFromSnapshot(doc.financialSnapshot, {
+                    variant: "customer",
+                }),
             });
 
             // Accumulate the GST-inclusive, paise-based total from the canonical
@@ -1281,6 +1372,9 @@ export const checkout = async (req, res) => {
             message: responseMessage,
             result: {
                 ...bookingResults,
+                priceBreakdown: aggregatePriceBreakdowns(
+                    bookingResults.serviceBookings.map((booking) => booking.priceBreakdown)
+                ),
                 _id: firstId,
                 bookingId: firstId,
             },

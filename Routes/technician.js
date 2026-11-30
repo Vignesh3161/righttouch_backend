@@ -53,7 +53,13 @@ import {
 import { updateBookingStatus, getTechnicianJobHistory, getTechnicianCurrentJobs, uploadWorkImages, getAdminJobHistory, technicianCancelBooking, getAllAcceptedJobs, getAcceptedScheduledJobs, getTechnicianScheduledCalendar, acceptCancelledJob, requestCompletionOtp, resendCompletionOtp, verifyCompletionOtp, getCompletionStatus, reportCustomerNoShow } from "../Controllers/serviceBookController.js";
 import { createWalletTransaction, getWalletTransactions, requestWithdrawal, getMyWithdrawalRequests, cancelMyWithdrawal } from "../Controllers/technicianWalletController.js";
 import { getMyZone, getServicesInMyZone } from "../Controllers/zoneAvailabilityController.js";
-import { technicianListMyComplaints, technicianGetComplaintDetail, technicianRespondToComplaint } from "../Controllers/complaintController.js";
+import {
+  technicianListMyComplaints,
+  technicianGetComplaintDetail,
+  technicianRespondToComplaint,
+  technicianCreateComplaint,
+  participantSubmitAppeal,
+} from "../Controllers/complaintController.js";
 
 
 
@@ -317,6 +323,7 @@ router.get("/zone/services", Auth, isTechnician, getServicesInMyZone);
 /* ================= TECHNICIAN COMPLAINTS & DISPUTES ================= */
 
 router.get("/complaints", Auth, isTechnician, technicianListMyComplaints);
+router.post("/complaints", Auth, isTechnician, technicianCreateComplaint);
 router.get("/complaints/:id", Auth, isTechnician, technicianGetComplaintDetail);
 router.post(
   "/complaints/:id/respond",
@@ -325,5 +332,6 @@ router.post(
   upload.array("images", 5),
   technicianRespondToComplaint
 );
+router.post("/complaints/:id/appeal", Auth, isTechnician, participantSubmitAppeal);
 
 export default router;

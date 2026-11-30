@@ -6,6 +6,7 @@ import Refund from "../Schemas/Refund.js";
 import Report from "../Schemas/Report.js";
 import CreditNote from "../Schemas/CreditNote.js";
 import RefundOutbox from "../Schemas/RefundOutbox.js";
+import CustomerRefundPayout from "../Schemas/CustomerRefundPayout.js";
 import ServiceBooking from "../Schemas/ServiceBooking.js";
 import WalletTransaction from "../Schemas/WalletTransaction.js";
 import TechnicianProfile from "../Schemas/TechnicianProfile.js";
@@ -26,6 +27,15 @@ import { getIo } from "./ioAccess.js";
 import { sendPushNotification } from "./sendNotification.js";
 import { SOCKET_ROOMS, SOCKET_EVENTS } from "./socketConstants.js";
 import { toPaise, paiseToRupees } from "./money.js";
+import { transition, REFUND_TRANSITIONS } from "./stateMachine.js";
+import { assertDistinctActors } from "../Middleware/separationOfDuties.js";
+import {
+  requestApproval,
+  verifyApproval,
+  approveApproval,
+  rejectApproval,
+  markApprovalExecuted,
+} from "../Services/approvalService.js";
 
 const RefundError = (code, statusCode, message) => {
   const e = new Error(message || code);
@@ -214,13 +224,12 @@ export const createRefund = async ({
   speed = "normal",
   reportId = null,
   initiatedBy = null,
-  approvedBy = null,
+  actorRole = "Admin",
   note = null,
   idempotencyKey = null,
 }) => {
-  // H9: request-level dedupe — retried admin calls carrying the same
-  // Idempotency-Key return the original refund instead of creating a
-  // duplicate logical refund (atomic reserve ceiling is the backstop).
+  // H9: request-level dedupe — retried calls carrying the same
+  // Idempotency-Key return the original refund instead of creating a duplicate.
   if (idempotencyKey) {
     const existing = await Refund.findOne({ idempotencyKey }).lean();
     if (existing) return existing;
@@ -246,31 +255,17 @@ export const createRefund = async ({
     const captured = toPaise(payment.capturedAmountPaise ?? payment.totalAmountPaise);
     const already = toPaise(payment.amountRefundedPaise || 0);
     const refundable = captured - already;
-    if (alloc.netRefundPaise > refundable) throw RefundError("REFUND_EXCEEDS_CAPTURED", 422);
-    if (alloc.netRefundPaise <= 0) throw RefundError("REFUND_EXCEEDS_CAPTURED", 422);
-    const needsApproval = alloc.netRefundPaise > policy.REFUND_DUAL_APPROVAL_ABOVE_PAISE && !approvedBy;
-    if (needsApproval) {
-      throw RefundError("DUAL_APPROVAL_REQUIRED", 428);
+    if (alloc.netRefundPaise > refundable || alloc.netRefundPaise <= 0) {
+      throw RefundError("REFUND_EXCEEDS_CAPTURED", 422);
     }
 
-    // Atomically reserve the refund amount against the payment so two
-    // concurrent createRefund calls cannot both pass the check above and
-    // over-refund the customer. The $expr guard ensures the new total never
-    // exceeds the captured amount.
-    const reserved = await Payment.findOneAndUpdate(
-      {
-        _id: paymentId,
-        status: "success",
-        $expr: { $lte: [ { $add: ["$amountRefundedPaise", alloc.netRefundPaise] }, captured ] },
-      },
-      { $inc: { amountRefundedPaise: alloc.netRefundPaise } },
-      { new: true, ...opts }
-    );
-    if (!reserved) throw RefundError("REFUND_EXCEEDS_CAPTURED", 422);
-
+    const requiresDualApproval = alloc.netRefundPaise > policy.REFUND_DUAL_APPROVAL_ABOVE_PAISE;
     const parties = await getBookingParties(payment.bookingId, payment.itemType);
     const idem = idempotencyKey || `refund:${paymentId}:${randomUUID()}`;
 
+    // Draft-only creation: ZERO financial side effects occur here.
+    // Clawback, ceiling reservation, ledger entries, credit note, and complaint
+    // resolution are applied ONLY when an authorized approver approves the refund.
     const [ref] = await Refund.create(
       [
         {
@@ -285,7 +280,7 @@ export const createRefund = async ({
           sharePct,
           reportId,
           initiatedBy,
-          approvedBy,
+          approvedBy: null,
           grossPaise: alloc.netRefundPaise,
           breakdown: alloc.breakdown,
           materialCostPaise: toPaise(materialCostPaise || 0),
@@ -298,121 +293,57 @@ export const createRefund = async ({
           rail: "razorpay_reverse",
           speed,
           idempotencyKey: idem,
-          status: "pending_execution",
-          awaitingApproval: needsApproval,
+          status: "draft",
+          awaitingApproval: false,
+          sideEffectsApplied: false,
           createdAt: new Date(),
         },
       ],
       opts
     );
 
-    if (alloc.clawbackRequiredPaise > 0 && parties.technicianId) {
-      const r = await applyClawback({
-        technicianId: parties.technicianId,
-        refundId: ref._id,
-        amountPaise: alloc.clawbackRequiredPaise,
-        session,
-      });
-      ref.clawbackAppliedPaise = r.appliedReserve + r.appliedAvailable;
-      ref.clawbackFromReservePaise = r.appliedReserve;
-      ref.clawbackToDuesPaise = r.toDues;
-      await ref.save(opts);
-    }
-
-    await postLedgerEntry({
-      type: "customer_refund",
-      direction: "debit",
+    const approval = await requestApproval({
+      type: "refund",
+      entityType: "Refund",
+      entityId: ref._id,
       amountPaise: alloc.netRefundPaise,
-      idempotencyKey: `refund:${ref._id}:ledger:customer`,
-      refs: { bookingId: payment.bookingId, paymentId, technicianId: parties.technicianId },
-      description: `Customer refund (${reason})`,
+      requestedBy: initiatedBy,
+      actorRole: initiatedBy ? actorRole : "System",
+      requiresDualApproval,
+      note,
+      metadata: { paymentId: String(paymentId), reportId: reportId ? String(reportId) : null },
       session,
     });
-    if (alloc.commissionReversedPaise > 0) {
-      await postLedgerEntry({
-        type: "commission_reversal",
-        direction: "debit",
-        amountPaise: alloc.commissionReversedPaise,
-        idempotencyKey: `refund:${ref._id}:ledger:commission`,
-        refs: { bookingId: payment.bookingId, paymentId },
-        description: "Platform commission reversed on refund",
-        session,
-      });
-    }
-    await postLedgerEntry({
-      type: "mdr_loss",
-      direction: "debit",
-      amountPaise: alloc.mdrLossPaise,
-      idempotencyKey: `refund:${ref._id}:ledger:mdr`,
-      refs: { bookingId: payment.bookingId, paymentId },
-      description: "Non-recoverable gateway MDR on refunded payment",
-      session,
-    });
-    if (alloc.processingFeePaise > 0) {
-      await postLedgerEntry({
-        type: "refund_processing_fee",
-        direction: "debit",
-        amountPaise: alloc.processingFeePaise,
-        idempotencyKey: `refund:${ref._id}:ledger:processing`,
-        refs: { bookingId: payment.bookingId, paymentId },
-        description: "Instant refund processing fee",
-        session,
-      });
-    }
-
-    const deadline = computeGstDeadline(payment.createdAt);
-    const [cn] = await CreditNote.create(
-      [
-        {
-          refundId: ref._id,
-          creditNoteNumber: `CN-${new Date().getFullYear()}-${randomUUID().slice(0, 8).toUpperCase()}`,
-          taxableValuePaise: alloc.breakdown.basePaise,
-          cgstPaise: Math.round(alloc.breakdown.gstPaise / 2),
-          sgstPaise: Math.round(alloc.breakdown.gstPaise / 2),
-          totalPaise: alloc.netRefundPaise,
-          issuedAt: new Date(),
-          gstReturnPeriod: null,
-          declared: false,
-          deadline,
-        },
-      ],
-      opts
-    );
-    ref.creditNoteId = cn._id;
+    ref.approvalRequestId = approval._id;
     await ref.save(opts);
 
-    if (!needsApproval) {
-      await RefundOutbox.create([{ refundId: ref._id, status: "new" }], opts);
-    }
-
-    if (reportId && !needsApproval) {
-      // H14: never overwrite a terminal complaint resolution — only an
-      // open/under-review report may transition to resolved_refunded here.
-      // Terminal updates belong to the canonical complaintService flow.
+    if (reportId) {
       await Report.updateOne(
         { _id: reportId, status: { $in: ["open", "under_review"] } },
-        { $set: { status: "resolved_refunded", reviewedAt: new Date(), refundId: ref._id } },
+        {
+          $set: {
+            subStatus: "pending_approval",
+            refundId: ref._id,
+            refundAmountPaise: alloc.netRefundPaise,
+            refundAmount: paiseToRupees(alloc.netRefundPaise),
+          },
+        },
         opts
       );
     }
 
-    if (!needsApproval) {
-      // amountRefundedPaise was already atomically reserved above; just
-      // reflect the fully-refunded status on the in-memory doc.
-      if (reserved.amountRefundedPaise >= captured) payment.status = "refunded";
-      await payment.save(opts);
-    }
-
     await writeAuditLog({
-      action: "REFUND_AUTHORISED",
+      action: "REFUND_DRAFT_CREATED",
       targetType: "Refund",
       targetId: ref._id,
       actor: initiatedBy,
-      actorRole: approvedBy ? "Admin" : "System",
+      actorRole: initiatedBy ? actorRole : "System",
       after: {
+        status: "draft",
         netRefundPaise: alloc.netRefundPaise,
         clawbackRequiredPaise: alloc.clawbackRequiredPaise,
         faultParty: alloc.faultParty,
+        requiresDualApproval,
         reason,
       },
       reason: note,
@@ -422,48 +353,353 @@ export const createRefund = async ({
     return ref;
   }, { op: "createRefund", details: { paymentId: String(paymentId) } });
 
-  if (!refund.awaitingApproval) {
-    emit(SOCKET_ROOMS.CUSTOMER(refund.customerId), SOCKET_EVENTS.REFUND_INITIATED, {
-      refundId: String(refund._id),
-      amountPaise: refund.netRefundPaise,
-      amount: paiseToRupees(refund.netRefundPaise),
-      reason,
+  return refund;
+};
+
+export const verifyRefund = async (refundId, verifiedBy, { note = null, actorRole = "Admin" } = {}) => {
+  if (!verifiedBy) throw RefundError("VERIFIER_REQUIRED", 401);
+
+  return runTxn(async (session) => {
+    const opts = session ? { session } : {};
+    const refund = await Refund.findById(refundId).session(session);
+    if (!refund) throw RefundError("REFUND_NOT_FOUND", 404);
+
+    assertDistinctActors(
+      [["Verifier", verifiedBy, "Maker", refund.initiatedBy]],
+      "Refund verifier cannot be the same user who created the draft"
+    );
+
+    const prev = refund.status;
+    transition(refund, "status", REFUND_TRANSITIONS, "verified");
+    refund.verifiedBy = verifiedBy;
+    refund.verifiedAt = new Date();
+    await refund.save(opts);
+
+    if (refund.approvalRequestId) {
+      await verifyApproval({
+        approvalId: refund.approvalRequestId,
+        verifiedBy,
+        actorRole,
+        note,
+        session,
+      });
+    }
+
+    await writeAuditLog({
+      action: "REFUND_VERIFIED",
+      targetType: "Refund",
+      targetId: refund._id,
+      actor: verifiedBy,
+      actorRole,
+      before: { status: prev },
+      after: { status: "verified" },
+      reason: note,
+      session,
     });
-    await push(refund.customerId, "Refund initiated", `₹${paiseToRupees(refund.netRefundPaise).toFixed(2)} refund initiated`, {
-      type: "REFUND_INITIATED",
-      refundId: String(refund._id),
-    }, { recipientType: "customer" });
-  }
+
+    return refund;
+  }, { op: "verifyRefund", details: { refundId: String(refundId) } });
+};
+
+export const approveRefund = async (refundId, approvedBy, { note = null, actorRole = "Owner" } = {}) => {
+  if (!approvedBy) throw RefundError("APPROVER_REQUIRED", 401);
+
+  const policy = await getRefundPolicy();
+
+  const refund = await runTxn(async (session) => {
+    const opts = session ? { session } : {};
+    const doc = await Refund.findById(refundId).session(session);
+    if (!doc) throw RefundError("REFUND_NOT_FOUND", 404);
+
+    assertDistinctActors(
+      [
+        ["Approver", approvedBy, "Maker", doc.initiatedBy],
+        ["Approver", approvedBy, "Verifier", doc.verifiedBy],
+      ],
+      "Refund approver must be distinct from the draft creator and verifier"
+    );
+
+    const needsHigherApprover = doc.netRefundPaise > policy.REFUND_DUAL_APPROVAL_ABOVE_PAISE;
+    if (needsHigherApprover && !["owner", "finance_approver"].includes(String(actorRole || "").toLowerCase())) {
+      throw RefundError("DUAL_APPROVAL_REQUIRED", 403, "Refunds above threshold require Owner or Finance Approver sign-off");
+    }
+
+    const prev = doc.status;
+    transition(doc, "status", REFUND_TRANSITIONS, "approved");
+
+    const payment = await Payment.findById(doc.paymentId).session(session);
+    if (!payment) throw RefundError("PAYMENT_NOT_FOUND", 404);
+    if (payment.status !== "success") throw RefundError("PAYMENT_NOT_CAPTURED", 422);
+
+    const captured = toPaise(payment.capturedAmountPaise ?? payment.totalAmountPaise);
+    const reserved = await Payment.findOneAndUpdate(
+      {
+        _id: doc.paymentId,
+        status: "success",
+        $expr: { $lte: [{ $add: ["$amountRefundedPaise", doc.netRefundPaise] }, captured] },
+      },
+      { $inc: { amountRefundedPaise: doc.netRefundPaise } },
+      { new: true, ...opts }
+    );
+    if (!reserved) throw RefundError("REFUND_EXCEEDS_CAPTURED", 422);
+
+    if (doc.clawbackRequiredPaise > 0 && doc.technicianId) {
+      const r = await applyClawback({
+        technicianId: doc.technicianId,
+        refundId: doc._id,
+        amountPaise: doc.clawbackRequiredPaise,
+        session,
+      });
+      doc.clawbackAppliedPaise = r.appliedReserve + r.appliedAvailable;
+      doc.clawbackFromReservePaise = r.appliedReserve;
+      doc.clawbackToDuesPaise = r.toDues;
+    }
+
+    await postLedgerEntry({
+      type: "customer_refund",
+      direction: "debit",
+      amountPaise: doc.netRefundPaise,
+      idempotencyKey: `refund:${doc._id}:ledger:customer`,
+      refs: { bookingId: payment.bookingId, paymentId: doc.paymentId, technicianId: doc.technicianId },
+      description: `Customer refund (${doc.reason})`,
+      session,
+    });
+    if (doc.commissionReversedPaise > 0) {
+      await postLedgerEntry({
+        type: "commission_reversal",
+        direction: "debit",
+        amountPaise: doc.commissionReversedPaise,
+        idempotencyKey: `refund:${doc._id}:ledger:commission`,
+        refs: { bookingId: payment.bookingId, paymentId: doc.paymentId },
+        description: "Platform commission reversed on refund",
+        session,
+      });
+    }
+    await postLedgerEntry({
+      type: "mdr_loss",
+      direction: "debit",
+      amountPaise: doc.mdrLossPaise,
+      idempotencyKey: `refund:${doc._id}:ledger:mdr`,
+      refs: { bookingId: payment.bookingId, paymentId: doc.paymentId },
+      description: "Non-recoverable gateway MDR on refunded payment",
+      session,
+    });
+    if (doc.processingFeePaise > 0) {
+      await postLedgerEntry({
+        type: "refund_processing_fee",
+        direction: "debit",
+        amountPaise: doc.processingFeePaise,
+        idempotencyKey: `refund:${doc._id}:ledger:processing`,
+        refs: { bookingId: payment.bookingId, paymentId: doc.paymentId },
+        description: "Instant refund processing fee",
+        session,
+      });
+    }
+
+    const deadline = computeGstDeadline(payment.createdAt);
+    const [cn] = await CreditNote.create(
+      [
+        {
+          refundId: doc._id,
+          creditNoteNumber: `CN-${new Date().getFullYear()}-${randomUUID().slice(0, 8).toUpperCase()}`,
+          taxableValuePaise: doc.breakdown?.basePaise || 0,
+          cgstPaise: Math.round((doc.breakdown?.gstPaise || 0) / 2),
+          sgstPaise: Math.round((doc.breakdown?.gstPaise || 0) / 2),
+          totalPaise: doc.netRefundPaise,
+          issuedAt: new Date(),
+          gstReturnPeriod: null,
+          declared: false,
+          deadline,
+        },
+      ],
+      opts
+    );
+    doc.creditNoteId = cn._id;
+    doc.approvedBy = approvedBy;
+    doc.approvedAt = new Date();
+    doc.awaitingApproval = false;
+    doc.sideEffectsApplied = true;
+    await doc.save(opts);
+
+    if (reserved.amountRefundedPaise >= captured) {
+      payment.status = "refunded";
+      await payment.save(opts);
+    }
+
+    if (doc.approvalRequestId) {
+      await approveApproval({
+        approvalId: doc.approvalRequestId,
+        approvedBy,
+        actorRole,
+        note,
+        session,
+      });
+    }
+
+    if (doc.reportId) {
+      await Report.updateOne(
+        { _id: doc.reportId, status: { $in: ["open", "under_review"] } },
+        {
+          $set: {
+            status: "resolved_refunded",
+            subStatus: "none",
+            resolutionType: "refunded",
+            reviewedBy: approvedBy,
+            reviewedAt: new Date(),
+            refundId: doc._id,
+            refundAmountPaise: doc.netRefundPaise,
+            refundAmount: paiseToRupees(doc.netRefundPaise),
+          },
+        },
+        opts
+      );
+      await releaseOnResolution({ bookingId: doc.bookingId, reportId: doc.reportId, session });
+    }
+
+    await writeAuditLog({
+      action: "REFUND_APPROVED",
+      targetType: "Refund",
+      targetId: doc._id,
+      actor: approvedBy,
+      actorRole,
+      before: { status: prev },
+      after: {
+        status: "approved",
+        netRefundPaise: doc.netRefundPaise,
+        clawbackAppliedPaise: doc.clawbackAppliedPaise,
+        sideEffectsApplied: true,
+      },
+      reason: note,
+      session,
+    });
+
+    return doc;
+  }, { op: "approveRefund", details: { refundId: String(refundId) } });
 
   return refund;
 };
 
-export const approveRefund = async (refundId, approvedBy) => {
-  const refund = await Refund.findById(refundId);
-  if (!refund) throw RefundError("REFUND_NOT_FOUND", 404);
-  if (!refund.awaitingApproval) throw RefundError("REFUND_NOT_PENDING_APPROVAL", 409);
+export const rejectRefund = async (refundId, rejectedBy, { reason = null, actorRole = "Admin" } = {}) => {
+  if (!rejectedBy) throw RefundError("REJECTOR_REQUIRED", 401);
+  if (!reason || !String(reason).trim()) throw RefundError("REJECTION_REASON_REQUIRED", 400, "Rejection reason is required");
 
-  refund.awaitingApproval = false;
-  refund.approvedBy = approvedBy || refund.approvedBy;
-  await refund.save();
+  return runTxn(async (session) => {
+    const opts = session ? { session } : {};
+    const doc = await Refund.findById(refundId).session(session);
+    if (!doc) throw RefundError("REFUND_NOT_FOUND", 404);
 
-  await RefundOutbox.create([{ refundId: refund._id, status: "new" }]);
+    if (!["draft", "verified"].includes(doc.status)) {
+      throw RefundError("INVALID_STATE_TRANSITION", 409, `Only draft or verified refunds can be rejected (current: ${doc.status})`);
+    }
 
-  if (refund.reportId) {
-    // H14: same terminal-state guard as createRefund.
-    await Report.updateOne(
-      { _id: refund.reportId, status: { $in: ["open", "under_review"] } },
-      { $set: { status: "resolved_refunded", reviewedAt: new Date(), refundId: refund._id } }
+    const prev = doc.status;
+    transition(doc, "status", REFUND_TRANSITIONS, "rejected");
+    doc.rejectedBy = rejectedBy;
+    doc.rejectedAt = new Date();
+    doc.rejectionReason = String(reason).trim();
+
+    if (doc.sideEffectsApplied) {
+      await releaseRefundReservation(doc.paymentId, doc.netRefundPaise);
+      if (doc.clawbackRequiredPaise > 0 && doc.technicianId) {
+        await reverseClawback({ technicianId: doc.technicianId, refundId: doc._id, session });
+      }
+      doc.sideEffectsApplied = false;
+    }
+
+    await doc.save(opts);
+
+    if (doc.approvalRequestId) {
+      await rejectApproval({
+        approvalId: doc.approvalRequestId,
+        rejectedBy,
+        actorRole,
+        reason: doc.rejectionReason,
+        session,
+      });
+    }
+
+    if (doc.reportId) {
+      await Report.updateOne(
+        { _id: doc.reportId, refundId: doc._id, status: { $in: ["open", "under_review"] } },
+        { $set: { subStatus: "none", refundId: null } },
+        opts
+      );
+    }
+
+    await writeAuditLog({
+      action: "REFUND_REJECTED",
+      targetType: "Refund",
+      targetId: doc._id,
+      actor: rejectedBy,
+      actorRole,
+      before: { status: prev },
+      after: { status: "rejected", reason: doc.rejectionReason },
+      reason: doc.rejectionReason,
+      session,
+    });
+
+    return doc;
+  }, { op: "rejectRefund", details: { refundId: String(refundId) } });
+};
+
+/**
+ * Explicit human Execute click: transitions approved -> executing and enqueues RefundOutbox.
+ * Enforces Maker != Approver != Executor.
+ */
+export const queueRefundExecution = async (refundId, executedBy, { note = null, actorRole = "Owner" } = {}) => {
+  if (!executedBy) throw RefundError("EXECUTOR_REQUIRED", 401);
+
+  const refund = await runTxn(async (session) => {
+    const opts = session ? { session } : {};
+    const doc = await Refund.findById(refundId).session(session);
+    if (!doc) throw RefundError("REFUND_NOT_FOUND", 404);
+    if (doc.rail !== "razorpay_reverse") {
+      throw RefundError("MANUAL_BANK_RAIL_REQUIRED", 409, "Manual-bank refunds must be executed via CustomerRefundPayout UTR entry");
+    }
+
+    assertDistinctActors(
+      [
+        ["Executor", executedBy, "Maker", doc.initiatedBy],
+        ["Executor", executedBy, "Approver", doc.approvedBy],
+      ],
+      "Refund executor must be distinct from the maker and approver"
     );
-  }
-  const payment = await Payment.findById(refund.paymentId);
-  if (payment) {
-    // The refund amount was already reserved on Payment.amountRefundedPaise at
-    // createRefund time, so we only flip the status here (no second increment).
-    const captured = toPaise(payment.capturedAmountPaise ?? payment.totalAmountPaise);
-    if (toPaise(payment.amountRefundedPaise || 0) >= captured) payment.status = "refunded";
-    await payment.save();
-  }
+
+    const prev = doc.status;
+    transition(doc, "status", REFUND_TRANSITIONS, "executing");
+    doc.executedBy = executedBy;
+    await doc.save(opts);
+
+    await RefundOutbox.updateOne(
+      { refundId: doc._id },
+      { $set: { status: "new", nextAttemptAt: new Date() } },
+      { upsert: true, ...opts }
+    );
+
+    if (doc.approvalRequestId) {
+      await markApprovalExecuted({
+        approvalId: doc.approvalRequestId,
+        executedBy,
+        actorRole,
+        note,
+        session,
+      });
+    }
+
+    await writeAuditLog({
+      action: "REFUND_EXECUTION_QUEUED",
+      targetType: "Refund",
+      targetId: doc._id,
+      actor: executedBy,
+      actorRole,
+      before: { status: prev },
+      after: { status: "executing" },
+      reason: note,
+      session,
+    });
+
+    return doc;
+  }, { op: "queueRefundExecution", details: { refundId: String(refundId) } });
 
   emit(SOCKET_ROOMS.CUSTOMER(refund.customerId), SOCKET_EVENTS.REFUND_INITIATED, {
     refundId: String(refund._id),
@@ -471,12 +707,97 @@ export const approveRefund = async (refundId, approvedBy) => {
     amount: paiseToRupees(refund.netRefundPaise),
     reason: refund.reason,
   });
+  await push(refund.customerId, "Refund initiated", `₹${paiseToRupees(refund.netRefundPaise).toFixed(2)} refund initiated`, {
+    type: "REFUND_INITIATED",
+    refundId: String(refund._id),
+  }, { recipientType: "customer" });
 
   return refund;
 };
 
+/**
+ * Human execution for manual_bank CustomerRefundPayout with UTR and proof.
+ */
+export const executeManualCustomerPayout = async ({
+  payoutId,
+  utr,
+  payoutMode = "NEFT",
+  proofUrl = null,
+  executedBy,
+  actorRole = "Owner",
+  note = null,
+}) => {
+  if (!executedBy) throw RefundError("EXECUTOR_REQUIRED", 401);
+  const cleanUtr = String(utr || "").trim().toUpperCase();
+  if (!cleanUtr || cleanUtr.length < 6) {
+    throw RefundError("VALID_UTR_REQUIRED", 400, "Valid UTR reference is required");
+  }
+  if (!proofUrl || !String(proofUrl).trim()) {
+    throw RefundError("PROOF_REQUIRED", 400, "Transfer proofUrl is required for manual bank refunds");
+  }
+
+  return runTxn(async (session) => {
+    const opts = session ? { session } : {};
+    const payout = await CustomerRefundPayout.findById(payoutId).session(session);
+    if (!payout) throw RefundError("CUSTOMER_PAYOUT_NOT_FOUND", 404);
+    if (payout.status === "paid") return payout;
+    if (payout.status !== "approved") {
+      throw RefundError("PAYOUT_NOT_APPROVED", 409, `Customer payout must be approved before execution (current: ${payout.status})`);
+    }
+
+    assertDistinctActors(
+      [["Executor", executedBy, "Approver", payout.approvedBy]],
+      "Manual refund executor cannot be the same user who approved it"
+    );
+
+    payout.status = "paid";
+    payout.utr = cleanUtr;
+    payout.payoutMode = payoutMode;
+    payout.proofUrl = String(proofUrl).trim();
+    payout.executedBy = executedBy;
+    payout.executedAt = new Date();
+    await payout.save(opts);
+
+    await Refund.updateOne(
+      { _id: payout.refundId },
+      {
+        $set: {
+          status: "processed",
+          rail: "manual_bank",
+          executedBy,
+          executedAt: new Date(),
+          processedAt: new Date(),
+          providerRefundId: cleanUtr,
+          providerStatus: "manual_bank_paid",
+        },
+      },
+      opts
+    );
+    await CreditNote.updateOne({ refundId: payout.refundId }, { $set: { declared: true } }, opts);
+
+    await writeAuditLog({
+      action: "CUSTOMER_REFUND_MANUAL_EXECUTED",
+      targetType: "CustomerRefundPayout",
+      targetId: payout._id,
+      actor: executedBy,
+      actorRole,
+      after: { utr: cleanUtr, payoutMode, proofUrl: payout.proofUrl, amountPaise: payout.amountPaise },
+      reason: note,
+      session,
+    });
+
+    return payout;
+  }, { op: "executeManualCustomerPayout", details: { payoutId: String(payoutId) } });
+};
+
 export const executeRefund = async (refundId, deps = {}) => {
   const createProvider = deps.createProvider || createRazorpayRefund;
+  const preStatus = await Refund.findById(refundId).select("status").lean();
+  if (!preStatus) throw RefundError("REFUND_NOT_FOUND", 404);
+  if (!["executing", "retrying"].includes(preStatus.status)) {
+    return Refund.findById(refundId).lean();
+  }
+
   // H9: two-level atomic ownership for one execution attempt.
   //  (1) Outbox mutex (SAME row/state machine as the Phase-1 worker claim —
   //      no conflicting mechanism): the caller must hold `processing`. The
@@ -504,7 +825,7 @@ export const executeRefund = async (refundId, deps = {}) => {
     }
   }
   const refund = await Refund.findOneAndUpdate(
-    { _id: refundId, status: { $in: ["pending_execution", "retrying"] } },
+    { _id: refundId, status: { $in: ["executing", "retrying"] } },
     { $inc: { attempts: 1 } },
     { new: true }
   );
@@ -631,8 +952,8 @@ export const executeRefund = async (refundId, deps = {}) => {
  * Provider calls carry Refund.idempotencyKey, and every ledger write uses a
  * per-refund idempotency key — repeats are safe by construction.
  */
-const ACTIONABLE_REFUND_STATUSES = ["pending_execution", "retrying"];
-const TERMINAL_REFUND_STATUSES = ["processed", "failed", "unrefundable_source"];
+const ACTIONABLE_REFUND_STATUSES = ["executing", "retrying"];
+const TERMINAL_REFUND_STATUSES = ["processed", "failed", "unrefundable_source", "rejected"];
 const RECONCILE_STALE_MS = 10 * 60 * 1000;
 const OUTBOX_CLAIM_STALE_MS = 5 * 60 * 1000;
 
@@ -995,12 +1316,90 @@ export const classARefundScanner = async () => {
 
 export const complaintSlaEscalation = async () => {
   const now = new Date();
-  const overdue = await Report.find({ status: "open", slaDeadline: { $lte: now } }).lean();
+  const overdue = await Report.find({
+    status: { $in: ["open", "under_review"] },
+    slaDeadline: { $lte: now },
+  }).lean();
+
+  let breached = 0;
+  let escalatedToOwner = 0;
   for (const r of overdue) {
-    emit(SOCKET_ROOMS.ADMIN_DASHBOARD, "complaint:sla_breach", {
-      reportId: String(r._id),
-      slaDeadline: r.slaDeadline,
-    });
+    // 1x SLA: idempotently stamp slaBreachedAt & notify admin
+    if (!r.slaBreachedAt) {
+      const marked = await Report.updateOne(
+        { _id: r._id, status: { $in: ["open", "under_review"] }, slaBreachedAt: null },
+        { $set: { slaBreached: true, slaBreachedAt: now } }
+      );
+      if (marked.modifiedCount > 0) {
+        breached += 1;
+        emit(SOCKET_ROOMS.ADMIN_DASHBOARD, SOCKET_EVENTS.COMPLAINT_SLA_BREACH, {
+          reportId: String(r._id),
+          slaDeadline: r.slaDeadline,
+          slaBreachedAt: now,
+        });
+        emit(SOCKET_ROOMS.ROLE("admin"), SOCKET_EVENTS.COMPLAINT_SLA_BREACH, {
+          reportId: String(r._id),
+          slaDeadline: r.slaDeadline,
+          slaBreachedAt: now,
+        });
+      }
+    }
+
+    // 2x SLA: alert Owner for manual decision while keeping holds & liens intact (Q1)
+    if (r.createdAt && r.slaDeadline && !r.slaEscalatedAt) {
+      const windowMs = Math.max(60 * 1000, new Date(r.slaDeadline).getTime() - new Date(r.createdAt).getTime());
+      const twoXAt = new Date(new Date(r.createdAt).getTime() + windowMs * 2);
+      if (now >= twoXAt) {
+        const escalated = await Report.updateOne(
+          { _id: r._id, status: { $in: ["open", "under_review"] }, slaEscalatedAt: null },
+          { $set: { slaEscalatedAt: now } }
+        );
+        if (escalated.modifiedCount > 0) {
+          escalatedToOwner += 1;
+          emit(SOCKET_ROOMS.ROLE("owner"), "complaint:sla_escalated", {
+            reportId: String(r._id),
+            slaDeadline: r.slaDeadline,
+            slaEscalatedAt: now,
+          });
+          emit(SOCKET_ROOMS.ADMIN_DASHBOARD, "complaint:sla_escalated", {
+            reportId: String(r._id),
+            slaDeadline: r.slaDeadline,
+            slaEscalatedAt: now,
+          });
+        }
+      }
+    }
   }
-  return { escalated: overdue.length };
+  return { escalated: overdue.length, breached, escalatedToOwner };
+};
+
+export const technicianResponseReminderJob = async () => {
+  const now = new Date();
+  const due = await Report.find({
+    status: { $in: ["open", "under_review"] },
+    technicianId: { $ne: null },
+    technicianRespondedAt: null,
+    responseReminderSentAt: null,
+    technicianResponseDueAt: { $lte: now },
+  })
+    .select("_id bookingId technicianId technicianResponseDueAt")
+    .limit(100)
+    .lean();
+
+  let reminded = 0;
+  for (const r of due) {
+    const claimed = await Report.updateOne(
+      { _id: r._id, responseReminderSentAt: null },
+      { $set: { responseReminderSentAt: now } }
+    );
+    if (claimed.modifiedCount > 0) {
+      reminded += 1;
+      emit(SOCKET_ROOMS.TECHNICIAN(r.technicianId), "complaint:respond_due", {
+        reportId: String(r._id),
+        bookingId: String(r.bookingId),
+        dueAt: r.technicianResponseDueAt,
+      });
+    }
+  }
+  return { reminded };
 };

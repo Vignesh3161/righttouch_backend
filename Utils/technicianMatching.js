@@ -26,7 +26,12 @@ import {
 } from "./dispatchQueue.js";
 import { offerPurgeAt } from "./broadcastRetention.js";
 import { mergeTechnicianCandidateIds } from "./technicianCandidatePool.js";
-import { buildJobDispatchPayload, buildJobScheduleFields, resolveBookingJobLocation } from "./jobPayload.js";
+import {
+  buildJobDispatchPayload,
+  buildJobScheduleFields,
+  buildTechnicianMoneyFields,
+  resolveBookingJobLocation,
+} from "./jobPayload.js";
 import {
   SCHEDULED_CANDIDATE_CAP,
   REOFFER_DECLINED_AFTER_MINUTES,
@@ -809,6 +814,7 @@ export const broadcastPendingJobsToTechnician = async (technicianProfileId, io, 
               city: jobLocation.city,
               state: jobLocation.state,
               pincode: jobLocation.pincode,
+              ...buildTechnicianMoneyFields(booking),
             }, {
               latitude: jobLocation.latitude,
               longitude: jobLocation.longitude,
@@ -1673,6 +1679,7 @@ export const matchAndBroadcastBooking = async (bookingId, io, traceId) => {
       state: jobLocation.state,
       pincode: jobLocation.pincode,
       customerStatusLabel: booking.customerStatusLabel || null,
+      ...buildTechnicianMoneyFields(booking),
     }, { latitude, longitude });
     const session = await mongoose.startSession();
     let broadcastMap = new Map();

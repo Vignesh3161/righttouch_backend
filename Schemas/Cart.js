@@ -47,6 +47,18 @@ const cartSchema = new mongoose.Schema(
       trim: true,
       default: null,
     },
+    // 💝 Optional per-line tip in integer paise. 100% goes to the technician
+    // and is excluded from the commission base. Default 0.
+    tipAmountPaise: {
+      type: Number,
+      default: 0,
+      min: 0,
+      max: 10_000_000, // ₹1,00,000 per line
+      validate: {
+        validator: (value) => Number.isInteger(value),
+        message: "tipAmountPaise must be an integer number of paise",
+      },
+    },
   },
   { timestamps: true }
 );

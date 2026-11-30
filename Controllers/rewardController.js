@@ -97,8 +97,11 @@ export const getMyRedemptions = async (req, res) => {
 export const getRewardPolicy = async (req, res) => {
   try {
     const [active, history] = await Promise.all([
-      RewardPolicy.findOne({ isActive: true }).lean(),
-      RewardPolicy.find({}).select("version isActive earningEnabled redemptionEnabled rewardRateBps maxRedemptionPct minRedeemCoins redemptionReservationMinutes refundRestoresRedeemedCoins expiryMonths createdAt").sort({ version: -1 }).limit(20).lean(),
+      RewardPolicy.findOne({ isActive: true })
+        .populate("applicableServiceIds", "serviceName price categoryId")
+        .populate("excludedServiceIds", "serviceName price categoryId")
+        .lean(),
+      RewardPolicy.find({}).select("version isActive earningEnabled redemptionEnabled rewardRateBps maxRedemptionPct minRedeemCoins redemptionReservationMinutes refundRestoresRedeemedCoins expiryMonths serviceEligibilityMode createdAt").sort({ version: -1 }).limit(20).lean(),
     ]);
     return res.json({ success: true, result: { active, history } });
   } catch (err) {
@@ -162,6 +165,15 @@ export const createRewardPolicy = async (req, res) => {
             maxCoinsPerBooking: req.body?.maxCoinsPerBooking != null ? Math.max(1, toInt(req.body.maxCoinsPerBooking)) : null,
             expiryMonths,
             notes: req.body?.notes || null,
+            serviceEligibilityMode: ["ALL", "SELECTED", "EXCLUDED"].includes(req.body?.serviceEligibilityMode)
+              ? req.body.serviceEligibilityMode
+              : "ALL",
+            applicableServiceIds: Array.isArray(req.body?.applicableServiceIds)
+              ? req.body.applicableServiceIds.filter((id) => mongoose.Types.ObjectId.isValid(id))
+              : [],
+            excludedServiceIds: Array.isArray(req.body?.excludedServiceIds)
+              ? req.body.excludedServiceIds.filter((id) => mongoose.Types.ObjectId.isValid(id))
+              : [],
             technicianRewards: req.body?.technicianRewards
               ? {
                   enabled: req.body.technicianRewards.enabled !== false,
@@ -225,13 +237,20 @@ export const getRewardMetrics = async (req, res) => {
       RewardPolicy.findOne({ isActive: true }).select("version earningEnabled redemptionEnabled coinsPerRupee").lean(),
     ]);
     const liability = await getRewardLiabilitySummary();
+    const available = wallets[0]?.available || 0;
+    const reserved = wallets[0]?.reserved || 0;
+    const outstandingCoins = available + reserved;
     return res.json({
       success: true,
       result: {
         byType: Object.fromEntries(byType.map((r) => [r._id, { coins: r.coins, count: r.count }])),
         wallets: wallets[0] || { wallets: 0, available: 0, reserved: 0, earned: 0 },
-        outstandingRupees: ((wallets[0]?.available || 0) + (wallets[0]?.reserved || 0)) / 100,
+        outstandingCoins,
+        outstandingRupees: outstandingCoins / 100,
+        liabilityPaise: outstandingCoins,
+        expiredCoins: liability?.wallets?.expired || 0,
         liability,
+        reconciliation: liability?.reconciliation || null,
         capabilities: {
           earningEnabled: activePolicy?.earningEnabled ?? false,
           redemptionEnabled: activePolicy?.redemptionEnabled ?? false,
@@ -270,6 +289,7 @@ export const adminListRewardWallets = async (req, res) => {
       limit: req.query.limit,
       sort: req.query.sort,
       minAvailableCoins: req.query.minAvailableCoins,
+      search: req.query.search,
     });
     return res.json({ success: true, result });
   } catch (err) {

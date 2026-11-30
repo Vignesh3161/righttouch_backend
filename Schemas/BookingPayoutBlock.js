@@ -6,6 +6,7 @@ const bookingPayoutBlockSchema = new mongoose.Schema(
     technicianId: { type: mongoose.Schema.Types.ObjectId, ref: "TechnicianProfile", default: null },
     reason: { type: String, default: "complaint_open" },
     reportId: { type: mongoose.Schema.Types.ObjectId, ref: "Report", default: null },
+    lienPaise: { type: Number, default: 0, min: 0 },
     releasedAt: { type: Date, default: null },
   },
   { timestamps: true }

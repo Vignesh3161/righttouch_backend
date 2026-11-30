@@ -106,6 +106,30 @@ export const formatInBusinessTimezone = (date, tz = BUSINESS_TIMEZONE) => {
 };
 
 /**
+ * 24-hour time parts in the business timezone.
+ *
+ * formatInBusinessTimezone() renders with hour12:true, so its `hours` is a
+ * 12-hour value ("03" for 3 PM). Slot math and stored local times must use
+ * 24-hour values, otherwise afternoon/evening slots resolve to the wrong
+ * minute-of-day (15:00 → 180) and get rejected as "outside the bookable
+ * window". Always use this helper for slot math and HH:MM storage.
+ *
+ * @returns {{ hours: string, minutes: string }} e.g. { hours: "15", minutes: "00" }
+ */
+export const formatBusinessTime24h = (date, tz = BUSINESS_TIMEZONE) => {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(date);
+
+  const get = (type) => parts.find((p) => p.type === type)?.value ?? "";
+
+  return { hours: get("hour"), minutes: get("minute") };
+};
+
+/**
  * Local calendar date (YYYY-MM-DD) of `date` in the business timezone.
  */
 export const localDateInBusinessTimezone = (date, tz = BUSINESS_TIMEZONE) => {
@@ -227,9 +251,9 @@ export const scheduleBookingWindow = (now = new Date(), tz = BUSINESS_TIMEZONE) 
 export const getSlotForTime = (scheduledAt, tz = BUSINESS_TIMEZONE) => {
   const date = new Date(scheduledAt);
   if (!Number.isFinite(date.getTime())) return null;
-  const parts = formatInBusinessTimezone(date, tz);
-  const localDate = `${parts.year}-${parts.month}-${parts.day}`;
-  const minutes = Number(parts.hours) * 60 + Number(parts.minutes);
+  const localDate = localDateInBusinessTimezone(date, tz);
+  const time24 = formatBusinessTime24h(date, tz);
+  const minutes = Number(time24.hours) * 60 + Number(time24.minutes);
   const definition = getSlotDefinitions().find(
     (slot) => minutes >= slot.startMinutes && minutes < slot.endMinutes
   );
@@ -350,7 +374,7 @@ export const validateScheduledAtUtc = (
       error: "Scheduled time is outside the bookable window",
     };
   }
-  const local = formatInBusinessTimezone(date, timezone);
+  const time24 = formatBusinessTime24h(date, timezone);
   return {
     valid: true,
     scheduledAt: date,
@@ -358,7 +382,7 @@ export const validateScheduledAtUtc = (
     slot,
     timezone,
     scheduledDateLocal: localDateInBusinessTimezone(date, timezone),
-    scheduledTimeLocal: `${local.hours}:${local.minutes}`,
+    scheduledTimeLocal: `${time24.hours}:${time24.minutes}`,
   };
 };
 

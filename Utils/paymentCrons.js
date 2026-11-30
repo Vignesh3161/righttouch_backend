@@ -17,6 +17,16 @@ import { writeAuditLog } from "./audit.js";
 import { toPaise, rupeesToPaise, paiseToRupees } from "./money.js";
 import { postPayoutLedgerEntry, postLedgerEntry } from "./ledger.js";
 import { raiseReconciliationException } from "./paymentTransitions.js";
+import { withCronLock } from "./cronLock.js";
+import {
+  refundWorker,
+  reconcileRefunds,
+  classARefundScanner,
+  complaintSlaEscalation,
+  technicianResponseReminderJob,
+} from "./refundEngine.js";
+import { releaseExpiredHolds } from "./complaintFreeze.js";
+import { getRefundPolicy } from "./refundPolicy.js";
 
 /**
  * ⏰ PAYMENT RECONCILIATION CRONS
@@ -252,7 +262,7 @@ export const completePayout = async (outbox, payout) => {
         if (holdPaise > 0) {
           await TechnicianProfile.updateOne(
             { _id: withdrawal.technicianId, availableBalancePaise: { $gte: holdPaise } },
-            { $inc: { availableBalancePaise: -holdPaise, reservedBalancePaise: holdPaise, walletVersion: 1 } },
+            { $inc: { availableBalancePaise: -holdPaise, inTransitPaise: holdPaise, walletVersion: 1 } },
             { session }
           );
         }
@@ -282,16 +292,16 @@ export const completePayout = async (outbox, payout) => {
       // H11: guarded + clamped — concurrent/retried reconciler cannot drive
       // reserved negative; shortfall is surfaced, not hidden.
       const heldDoc = await TechnicianProfile.findById(withdrawal.technicianId)
-        .select("reservedBalancePaise")
+        .select("inTransitPaise")
         .session(session)
         .lean();
-      const releaseHoldPaise = Math.min(toPaise(heldDoc?.reservedBalancePaise) || 0, amountPaiseNum);
+      const releaseHoldPaise = Math.min(toPaise(heldDoc?.inTransitPaise) || 0, amountPaiseNum);
       if (releaseHoldPaise > 0) {
         await TechnicianProfile.updateOne(
-          { _id: withdrawal.technicianId, reservedBalancePaise: { $gte: releaseHoldPaise } },
+          { _id: withdrawal.technicianId, inTransitPaise: { $gte: releaseHoldPaise } },
           {
             $inc: {
-              reservedBalancePaise: -releaseHoldPaise,
+              inTransitPaise: -releaseHoldPaise,
               lifetimeWithdrawnPaise: netPayoutAmountPaise,
               walletVersion: 1,
             },
@@ -366,10 +376,10 @@ export const releaseFailedWithdrawalReserve = async ({
       // Clamped to what is actually held: pre-reserve legacy records hold 0
       // and must not go negative. Shortfalls are noted for human review.
       const heldReserve = await TechnicianProfile.findById(technicianId)
-        .select("reservedBalancePaise")
+        .select("inTransitPaise")
         .session(s)
         .lean();
-      const releasePaise = Math.min(toPaise(heldReserve?.reservedBalancePaise) || 0, amt);
+      const releasePaise = Math.min(toPaise(heldReserve?.inTransitPaise) || 0, amt);
       if (releasePaise < amt) {
         w.decisionNote += ` Reserve shortfall: released ${releasePaise} of ${amt} paise held reserve. Requires human review.`;
       }
@@ -384,7 +394,7 @@ export const releaseFailedWithdrawalReserve = async ({
       if (releasePaise > 0) {
         await TechnicianProfile.updateOne(
           { _id: technicianId },
-          { $inc: { availableBalancePaise: releasePaise, reservedBalancePaise: -releasePaise } },
+          { $inc: { availableBalancePaise: releasePaise, inTransitPaise: -releasePaise } },
           { session: s }
         );
 
@@ -582,11 +592,11 @@ export const reconcileDailyLedger = async () => {
   summary.checked += txnSums.length;
   for (const t of txnSums) {
     if (!t._id) continue;
-    const profile = await TechnicianProfile.findById(t._id).select("availableBalancePaise reservedBalancePaise").lean();
+    const profile = await TechnicianProfile.findById(t._id).select("availableBalancePaise inTransitPaise").lean();
     if (!profile) continue;
     const totalPaise = toPaise(t.totalPaise);
     // available = sum(credits − debits) − reserved (reserved is held, not spendable)
-    const availableFromTxns = toPaise(totalPaise - toPaise(profile.reservedBalancePaise ?? 0));
+    const availableFromTxns = toPaise(totalPaise - toPaise(profile.inTransitPaise ?? 0));
     if (availableFromTxns !== toPaise(profile.availableBalancePaise)) {
       await raiseReconciliationException({
         code: "WALLET_BALANCE_MISMATCH",
@@ -595,7 +605,7 @@ export const reconcileDailyLedger = async () => {
           technicianId: t._id,
           txnSumPaise: totalPaise,
           availablePaise: toPaise(profile.availableBalancePaise),
-          reservedPaise: toPaise(profile.reservedBalancePaise),
+          reservedPaise: toPaise(profile.inTransitPaise),
         },
       });
       summary.exceptions++;
@@ -753,7 +763,7 @@ export const reconcileManualPayoutLedger = async () => {
   }
 
   // ── 12. Reserved balance vs active-withdrawal gross (per technician) ──
-  // reservedBalancePaise must equal SUM(gross) of non-terminal withdrawals.
+  // inTransitPaise must equal SUM(gross) of non-terminal withdrawals.
   // Retention reserveBalancePaise is a separate field and is excluded.
   const activeSums = await WithdrawalRequest.aggregate([
     { $match: { status: { $in: ["pending", "requested", "approved", "processing", "manual_review"] } } },
@@ -779,16 +789,16 @@ export const reconcileManualPayoutLedger = async () => {
   for (const a of activeSums) {
     if (!a._id) continue;
     const profile = await TechnicianProfile.findById(a._id)
-      .select("reservedBalancePaise")
+      .select("inTransitPaise")
       .lean();
     if (!profile) continue;
-    if (toPaise(profile.reservedBalancePaise) !== toPaise(a.grossPaise)) {
+    if (toPaise(profile.inTransitPaise) !== toPaise(a.grossPaise)) {
       await raiseReconciliationException({
         code: "RESERVE_MISMATCH",
         severity: "critical",
         details: {
           technicianId: a._id,
-          reservedPaise: toPaise(profile.reservedBalancePaise),
+          reservedPaise: toPaise(profile.inTransitPaise),
           activeGrossPaise: toPaise(a.grossPaise),
           activeCount: a.count,
         },
@@ -803,51 +813,105 @@ export const reconcileManualPayoutLedger = async () => {
 
 /* ================= INIT ================= */
 
-export const initPaymentCrons = () => {
-  console.log("⏰ Initializing payment reconciliation crons...");
+export const initPaymentCrons = async () => {
+  console.log("⏰ Initializing distributed-locked payment, refund & complaint crons...");
 
   cron.schedule("*/15 * * * *", async () => {
     if (!dbReady()) return;
-    try {
-      await reconcilePendingPayments();
-    } catch (err) {
-      console.error("[PaymentCron] reconcilePendingPayments error:", err.message);
-    }
-    // 🚨 Backstop: any booking that is paid + completed but NOT settled gets
-    // settled here. This is the guarantee that a technician wallet can never
-    // silently stay at ₹0 when the customer paid and the job was completed.
-    try {
-      const backstop = await settleEligibleBookingsBackstop(100);
-      if (backstop.settled > 0) {
-        console.log(
-          `[PaymentCron] Settlement backstop settled ${backstop.settled}/${backstop.processed} eligible bookings`
-        );
+    await withCronLock("reconcile-pending-payments", 10 * 60 * 1000, async () => {
+      try {
+        await reconcilePendingPayments();
+      } catch (err) {
+        console.error("[PaymentCron] reconcilePendingPayments error:", err.message);
       }
-    } catch (err) {
-      console.error("[PaymentCron] settlement backstop error:", err.message);
-    }
+      try {
+        const backstop = await settleEligibleBookingsBackstop(100);
+        if (backstop.settled > 0) {
+          console.log(
+            `[PaymentCron] Settlement backstop settled ${backstop.settled}/${backstop.processed} eligible bookings`
+          );
+        }
+      } catch (err) {
+        console.error("[PaymentCron] settlement backstop error:", err.message);
+      }
+    });
   });
 
-  // 💸 Automatic payouts were removed with the RazorpayX integration.
-  // Technician payouts are manual-NEFT-only (admin bank transfer + UTR
-  // mark-paid). No auto-payout schedule runs here.
+  // Refund worker (runs every minute with single-lease lock)
+  cron.schedule("* * * * *", async () => {
+    if (!dbReady()) return;
+    await withCronLock("refund-worker", 55 * 1000, async () => {
+      try {
+        await refundWorker(25);
+      } catch (err) {
+        console.error("[RefundWorker]", err.message);
+      }
+    });
+  });
+
+  // Refund reconciliation & Class A draft scanner (every 5 minutes with lock)
+  cron.schedule("*/5 * * * *", async () => {
+    if (!dbReady()) return;
+    await withCronLock("refund-reconcile-and-scan", 4 * 60 * 1000, async () => {
+      try {
+        await reconcileRefunds();
+      } catch (err) {
+        console.error("[RefundReconcile]", err.message);
+      }
+      try {
+        await classARefundScanner();
+      } catch (err) {
+        console.error("[ClassAScanner]", err.message);
+      }
+    });
+  });
+
+  // Hold release sweeper (every 15 minutes with lock)
+  cron.schedule("*/15 * * * *", async () => {
+    if (!dbReady()) return;
+    await withCronLock("reserve-freeze-expiry", 10 * 60 * 1000, async () => {
+      try {
+        const refundPolicy = await getRefundPolicy();
+        await releaseExpiredHolds(refundPolicy.COMPLAINT_HOLD_MAX_HOURS);
+      } catch (err) {
+        console.error("[ReserveFreezeExpiry]", err.message);
+      }
+    });
+  });
+
+  // Complaint SLA escalation (1x -> Admin, 2x -> Owner) & response reminder (every 15 minutes with lock)
+  cron.schedule("*/15 * * * *", async () => {
+    if (!dbReady()) return;
+    await withCronLock("complaint-sla-escalation", 10 * 60 * 1000, async () => {
+      try {
+        await complaintSlaEscalation();
+      } catch (err) {
+        console.error("[ComplaintSLA]", err.message);
+      }
+      try {
+        await technicianResponseReminderJob();
+      } catch (err) {
+        console.error("[ComplaintRespReminder]", err.message);
+      }
+    });
+  });
 
   // 🌙 Daily ledger & wallet reconciliation (01:30 IST)
   cron.schedule("30 1 * * *", async () => {
     if (!dbReady()) return;
-    try {
-      await reconcileDailyLedger();
-    } catch (err) {
-      console.error("[PaymentCron] reconcileDailyLedger error:", err.message);
-    }
-    // Stage 1 manual-flow checks (paid-without-ledger, duplicate UTR,
-    // reserve-vs-active). Read-only; no provider calls.
-    try {
-      await reconcileManualPayoutLedger();
-    } catch (err) {
-      console.error("[PaymentCron] reconcileManualPayoutLedger error:", err.message);
-    }
+    await withCronLock("daily-ledger-reconcile", 30 * 60 * 1000, async () => {
+      try {
+        await reconcileDailyLedger();
+      } catch (err) {
+        console.error("[PaymentCron] reconcileDailyLedger error:", err.message);
+      }
+      try {
+        await reconcileManualPayoutLedger();
+      } catch (err) {
+        console.error("[PaymentCron] reconcileManualPayoutLedger error:", err.message);
+      }
+    });
   });
 
-  console.log("✅ Payment reconciliation crons are active.");
+  console.log("✅ Payment, refund & complaint crons are active (Redis-locked).");
 };

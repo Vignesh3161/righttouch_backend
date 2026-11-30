@@ -11,6 +11,8 @@ import {
   rejectWithdrawal,
   markWithdrawalPaid,
   revertPaidWithdrawal,
+  rePayFailedWithdrawal,
+  releaseFailedWithdrawalToAvailable,
   toggleTechnicianPayoutFreeze,
   getAutoPayoutSummary,
   getAutoPayoutSettings,
@@ -31,7 +33,10 @@ import {
 } from "../Controllers/adminCommissionController.js";
 
 import {
+  getGstSetting,
   getReacceptPenaltySetting,
+  resetGstSetting,
+  setGstSetting,
   setReacceptPenaltySetting,
 } from "../Controllers/adminSettingsController.js";
 
@@ -58,13 +63,15 @@ router.get("/settings/auto-payout", Auth, authorizeRoles("Owner"), getAutoPayout
 router.put("/settings/auto-payout", Auth, authorizeRoles("Owner"), updateAutoPayoutSettings);
 
 // Decide withdrawal
-router.put("/wallet/withdrawal/:id/approve", Auth, authorizeRoles("Owner"), approveWithdrawal);
-router.put("/wallet/withdrawal/:id/reject", Auth, authorizeRoles("Owner"), rejectWithdrawal);
+router.put("/wallet/withdrawal/:id/approve", Auth, authorizeRoles("Owner", "Finance_Approver"), approveWithdrawal);
+router.put("/wallet/withdrawal/:id/reject", Auth, authorizeRoles("Owner", "Finance_Approver"), rejectWithdrawal);
 
-// 💰 Manual bank-transfer flow: record an offline transfer (approved->paid)
-// and revert a wrongly-recorded payment (paid->failed). No provider calls.
-router.post("/wallet/withdrawal/:id/mark-paid", Auth, authorizeRoles("Owner"), markWithdrawalPaid);
+// 💰 Manual bank-transfer flow: record an offline transfer (approved->paid),
+// revert a wrongly-recorded payment (paid->failed), re-pay or release-to-available (2nd approval).
+router.post("/wallet/withdrawal/:id/mark-paid", Auth, authorizeRoles("Owner", "Finance_Approver"), markWithdrawalPaid);
 router.post("/wallet/withdrawal/:id/revert-paid", Auth, authorizeRoles("Owner"), revertPaidWithdrawal);
+router.post("/wallet/withdrawal/:id/re-pay", Auth, authorizeRoles("Owner", "Finance_Approver"), rePayFailedWithdrawal);
+router.post("/wallet/withdrawal/:id/release-to-available", Auth, authorizeRoles("Owner", "Finance_Approver"), releaseFailedWithdrawalToAvailable);
 
 // 🔍 Admin technician wallet overview — inspect balances, blocks, KYC
 // summary and payout history before selecting a technician for payout.
@@ -79,7 +86,7 @@ router.put("/wallet/technician/:technicianId/freeze", Auth, authorizeRoles("Owne
 router.post("/wallet/technician/:technicianId/send-money", Auth, authorizeRoles("Owner"), adminManualPayoutToTechnician);
 
 // ✅ Second-admin approval for a high-value (dual-approval) admin_direct payout.
-router.put("/wallet/withdrawal/:id/approve-manual-payout", Auth, authorizeRoles("Owner"), approveAdminManualPayout);
+router.put("/wallet/withdrawal/:id/approve-manual-payout", Auth, authorizeRoles("Owner", "Finance_Approver"), approveAdminManualPayout);
 
 // 🛠️ Admin resolves an ambiguous (manual_review) payout: complete | revert.
 router.put("/wallet/withdrawal/:id/resolve-manual-review", Auth, authorizeRoles("Owner"), resolveManualReviewPayout);
@@ -141,6 +148,13 @@ router.put(
   authorizeRoles("Owner"),
   setReacceptPenaltySetting
 );
+
+// Global INCLUSIVE GST rate (single source of truth; no per-service rate).
+// The owner-entered service price is the customer-facing total; GST is
+// extracted out of it and never added on top.
+router.get("/settings/gst", Auth, authorizeRoles("Owner"), getGstSetting);
+router.put("/settings/gst", Auth, authorizeRoles("Owner"), setGstSetting);
+router.post("/settings/gst/reset", Auth, authorizeRoles("Owner"), resetGstSetting);
 
 export default router;
 

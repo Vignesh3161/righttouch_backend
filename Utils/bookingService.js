@@ -153,14 +153,17 @@ export const computeAutoCancelAt = (bookingType, scheduledAt, now = new Date()) 
  * @param {Object} args.service        — active Service document
  * @param {Object} args.resolvedLocation — from resolveUserLocation
  * @param {Object} args.schedule       — from resolveScheduleInput
- * @param {number} args.tipAmountRupees
+ * @param {number} [args.tipAmountRupees] legacy tip in rupees
+ * @param {number} [args.tipAmountPaise]  per-line tip in paise (preferred)
+ * @param {number} [args.gstPercentage=0] global INCLUSIVE GST rate, read once
+ *   per checkout and snapshotted onto the booking
  * @param {string} args.customerId
  * @param {string} [args.addressId]
  * @param {string} [args.faultProblem]
  * @param {number} [args.quantity=1]   — cart quantity multiplier
- * @param {number} [args.baseAmountOverride=null] — chargeable base (e.g. live
- *   discounted price already resolved by the caller). Defaults to
- *   serviceCost × quantity so existing schedule/cart callers are unaffected.
+ * @param {number} [args.baseAmountOverride=null] — customer-facing INCLUSIVE
+ *   price already resolved by the caller (e.g. book-again). Defaults to the
+ *   live discounted price × quantity.
  * @param {{enabled:boolean, escalationLeadMinutes:number}|null} [args.scheduledPoolConfig=null]
  *   — global pool policy snapshot applied to new scheduled bookings only.
  */
@@ -169,6 +172,8 @@ export const buildServiceBookingDoc = async ({
   resolvedLocation,
   schedule,
   tipAmountRupees = 0,
+  tipAmountPaise = null,
+  gstPercentage = 0,
   customerId,
   addressId = null,
   faultProblem = null,
@@ -179,15 +184,33 @@ export const buildServiceBookingDoc = async ({
   scheduledPoolConfig = null,
 }) => {
   const now = new Date();
-  const baseAmount =
+
+  // The owner-entered price is the customer-facing TOTAL. Use the live
+  // discounted price when present; the discount off MRP is recorded for the
+  // breakdown but is already reflected in the charged price.
+  const unitPrice =
+    Number(service.discountedPrice) > 0
+      ? Number(service.discountedPrice)
+      : Number(service.serviceCost) || 0;
+  const inclusivePriceRupees =
     baseAmountOverride !== null && baseAmountOverride !== undefined
-      ? baseAmountOverride
-      : (service.serviceCost || 0) * quantity;
+      ? Number(baseAmountOverride)
+      : unitPrice * quantity;
+  const discountRupees =
+    baseAmountOverride !== null && baseAmountOverride !== undefined
+      ? 0
+      : Math.max((Number(service.serviceCost) || 0) - unitPrice, 0) * quantity;
 
   const snapshot = await resolveCommissionSnapshot({
-    booking: { baseAmount, itemType: "service" },
+    booking: {
+      servicePricePaise: Math.round(inclusivePriceRupees * 100),
+      discountAmountPaise: Math.round(discountRupees * 100),
+      itemType: "service",
+    },
     service,
     tipAmountRupees,
+    tipAmountPaise,
+    gstPercentage,
   });
 
   const bookingType = schedule.bookingType;
@@ -212,7 +235,7 @@ export const buildServiceBookingDoc = async ({
     districtId: districtId || null,
     cityZoneId: cityZoneId || null,
     bookingType,
-    baseAmount,
+    baseAmount: paiseToRupees(snapshot.baseAmountPaise),
     financialSnapshot: snapshot,
     scheduledAt,
     slotKey: schedule.slotKey || null,

@@ -272,6 +272,31 @@ export const submitTechnicianBankDetails = async (req, res) => {
     kyc.set(updateData);
     await kyc.save();
 
+    // Synchronize plaintext bank details directly to TechnicianProfile for immediate access
+    await TechnicianProfile.updateOne(
+      { _id: technicianProfileId },
+      {
+        $set: {
+          "bankDetails.accountNumber": processedBankDetails.accountNumber
+            ? String(processedBankDetails.accountNumber).trim()
+            : null,
+          "bankDetails.ifscCode": processedBankDetails.ifscCode
+            ? String(processedBankDetails.ifscCode).trim()
+            : null,
+          "bankDetails.accountName": processedBankDetails.accountHolderName
+            ? String(processedBankDetails.accountHolderName).trim()
+            : null,
+          "bankDetails.bankName": processedBankDetails.bankName
+            ? String(processedBankDetails.bankName).trim()
+            : null,
+          "bankDetails.branchName": processedBankDetails.branchName
+            ? String(processedBankDetails.branchName).trim()
+            : null,
+          "bankDetails.upiId": processedBankDetails.upiId || null,
+        },
+      }
+    ).catch((err) => console.error("TechnicianProfile bankDetails sync error:", err));
+
     // NOTE: bank verification resets to pending on change; the manual
     // mark-paid flow re-verifies (verified flag + fingerprint) at payout time.
 
@@ -567,8 +592,22 @@ export const getTechnicianKyc = async (req, res) => {
       }
     }
 
+    const plain = await toPlaintextKycCopy(kycDoc);
+    const masked = await maskKycPii(kycDoc);
+    const baseKyc = isPrivileged && plain.bankDetails
+      ? {
+          ...masked,
+          bankDetails: {
+            ...plain.bankDetails,
+          },
+        }
+      : masked;
+    if (baseKyc.bankDetails) {
+      delete baseKyc.bankDetails.accountNumberHash;
+    }
+
     const result = {
-      ...(await maskKycPii(kycDoc)),
+      ...baseKyc,
       documents: signKycDocuments(kycDoc.documents),
       technicianId: technician ? {
         ...technician,
@@ -985,15 +1024,6 @@ export const verifyBankDetails = async (req, res) => {
       }
     }
 
-    const technician = await TechnicianProfile.findById(technicianId).select("trainingCompleted");
-    if (!technician || !technician.trainingCompleted) {
-      return res.status(403).json({
-        success: false,
-        message: "Technician must complete training before bank verification",
-        result: { trainingCompleted: false },
-      });
-    }
-
     const previousBankStatus = kyc.bankVerificationStatus;
     kyc.bankVerified = verified;
     kyc.bankVerificationStatus = verified ? "approved" : "rejected";
@@ -1365,6 +1395,21 @@ export const adminUpdateTechnicianBankDetails = async (req, res) => {
     });
     await kyc.save();
 
+    // Synchronize plaintext bank details directly to TechnicianProfile for immediate access
+    await TechnicianProfile.updateOne(
+      { _id: technicianId },
+      {
+        $set: {
+          "bankDetails.accountNumber": trimmedAccountNumber || null,
+          "bankDetails.ifscCode": processedBankDetails.ifscCode || null,
+          "bankDetails.accountName": processedBankDetails.accountHolderName || null,
+          "bankDetails.bankName": processedBankDetails.bankName || null,
+          "bankDetails.branchName": processedBankDetails.branchName || null,
+          "bankDetails.upiId": processedBankDetails.upiId || null,
+        },
+      }
+    ).catch((err) => console.error("TechnicianProfile bankDetails sync error:", err));
+
     // NOTE: bank verification resets to pending on change; the manual
     // mark-paid flow re-verifies (verified flag + fingerprint) at payout time.
 
@@ -1378,7 +1423,12 @@ export const adminUpdateTechnicianBankDetails = async (req, res) => {
       metadata: { technicianId },
     });
 
+    const plain = await toPlaintextKycCopy(kyc.toObject());
     const kycObj = await maskKycPii(kyc.toObject());
+    if (plain.bankDetails) {
+      kycObj.bankDetails = { ...plain.bankDetails };
+      delete kycObj.bankDetails.accountNumberHash;
+    }
     kycObj.documents = signKycDocuments(kycObj.documents);
 
     return res.status(200).json({

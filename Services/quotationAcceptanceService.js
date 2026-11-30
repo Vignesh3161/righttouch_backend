@@ -16,6 +16,7 @@ import ProductQuoteRequest from "../Schemas/ProductQuoteRequest.js";
 import ProductBooking from "../Schemas/ProductBooking.js";
 import { convertQuotationSnapshot } from "./quotationPricingService.js";
 import { enqueueDeliveries } from "./quotationDeliveryService.js";
+import { assertCustomerCanBook } from "./strikeService.js";
 import { writeAuditLog } from "../Utils/audit.js";
 import {
   emitProductBookingChanged,
@@ -50,6 +51,7 @@ export const acceptQuotation = async ({ quotationId, customerId, acceptedItemIds
     throw err;
   }
   const ownerId = String(customerId);
+  await assertCustomerCanBook(customerId);
 
   const forbidden = () => {
     const err = new Error("You do not own this quotation");

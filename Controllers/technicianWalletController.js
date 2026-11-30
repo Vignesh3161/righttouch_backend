@@ -13,7 +13,7 @@ import {
   resolveTechPayoutSettings,
   computeAutoPayoutForTech,
 } from "../Utils/autoPayout.js";
-import { hasActivePayoutBlock } from "../Utils/complaintFreeze.js";
+import { hasActivePayoutBlock, getTechnicianWithdrawableSummary } from "../Utils/complaintFreeze.js";
 import { getDekForKycDoc, decryptBankDetails } from "../Utils/kycFieldCrypto.js";
 import { fingerprintBankDetails, maskAccount } from "../Utils/kycPrivacy.js";
 import { SOCKET_ROOMS } from "../Utils/socketConstants.js";
@@ -344,7 +344,8 @@ export const getTechnicianWallet = async (req, res) => {
 
     const currentAvailablePaise = tech?.availableBalancePaise ?? toPaise(tech?.walletBalance ?? 0);
     const maintenanceFloorPaise = payoutSettings.minimumMaintenancePaise;
-    const availableToWithdrawPaise = Math.max(0, currentAvailablePaise - maintenanceFloorPaise);
+    const lienPaise = Math.max(0, toPaise(tech?.lienPaise ?? 0) || 0);
+    const { withdrawablePaise: availableToWithdrawPaise } = getTechnicianWithdrawableSummary(tech, maintenanceFloorPaise);
     const config = buildWithdrawalConfig(autoConfig);
 
     // Show the SAME bank/UPI account that payout validation reads (KYC store),
@@ -371,7 +372,9 @@ export const getTechnicianWallet = async (req, res) => {
     const wallet = {
       // Four explicit balances (paise) + legacy rupee mirrors
       availableBalancePaise: currentAvailablePaise,
-      reservedBalancePaise: tech?.reservedBalancePaise ?? 0,
+      inTransitPaise: tech?.inTransitPaise ?? 0,
+      lienPaise,
+      outstandingDuesPaise: tech?.outstandingDuesPaise ?? 0,
       lifetimeEarnedPaise: tech?.lifetimeEarnedPaise ?? 0,
       lifetimeWithdrawnPaise: tech?.lifetimeWithdrawnPaise ?? 0,
       maintenanceFloorPaise,
@@ -698,16 +701,16 @@ export const requestWithdrawal = async (req, res) => {
       0,
       toPaise(payoutSettings.minimumMaintenancePaise ?? 0)
     );
-    const availableBalancePaise = tech.availableBalancePaise ?? toPaise(tech.walletBalance ?? 0);
-    const maxPayoutPaise = Math.max(0, availableBalancePaise - maintenanceFloorPaise);
+    const { availablePaise: availableBalancePaise, lienPaise, withdrawablePaise: maxPayoutPaise } = getTechnicianWithdrawableSummary(tech, maintenanceFloorPaise);
 
     if (amountPaiseNum > maxPayoutPaise) {
+      const lienNote = lienPaise > 0 ? ` ₹${paiseToRupees(lienPaise).toFixed(2)} is held as dispute lien.` : "";
       return res.status(400).json({
         success: false,
         message:
           maintenanceFloorPaise > 0
-            ? `Requested amount ₹${amountRupees.toFixed(2)} exceeds maximum withdrawable balance of ₹${paiseToRupees(maxPayoutPaise).toFixed(2)}. Maintenance floor of ₹${paiseToRupees(maintenanceFloorPaise).toFixed(2)} must remain in wallet.`
-            : `Requested amount ₹${amountRupees.toFixed(2)} exceeds the available balance of ₹${paiseToRupees(maxPayoutPaise).toFixed(2)}.`,
+            ? `Requested amount ₹${amountRupees.toFixed(2)} exceeds maximum withdrawable balance of ₹${paiseToRupees(maxPayoutPaise).toFixed(2)}.${lienNote} Maintenance floor of ₹${paiseToRupees(maintenanceFloorPaise).toFixed(2)} must remain in wallet.`
+            : `Requested amount ₹${amountRupees.toFixed(2)} exceeds the withdrawable balance of ₹${paiseToRupees(maxPayoutPaise).toFixed(2)}.${lienNote}`,
       });
     }
 
@@ -773,10 +776,13 @@ export const requestWithdrawal = async (req, res) => {
           err.statusCode = 404;
           throw err;
         }
-        const freshAvailable = fresh.availableBalancePaise ?? toPaise(fresh.walletBalance ?? 0);
-        const freshMaxPayout = Math.max(0, freshAvailable - maintenanceFloorPaise);
+        const { withdrawablePaise: freshMaxPayout, lienPaise: freshLien } = getTechnicianWithdrawableSummary(fresh, maintenanceFloorPaise);
         if (amountPaiseNum > freshMaxPayout) {
-          const err = new Error("Insufficient withdrawable balance (maintenance floor required)");
+          const err = new Error(
+            freshLien > 0
+              ? "Insufficient withdrawable balance after dispute lien and maintenance floor"
+              : "Insufficient withdrawable balance (maintenance floor required)"
+          );
           err.statusCode = 400;
           throw err;
         }
@@ -792,7 +798,7 @@ export const requestWithdrawal = async (req, res) => {
             {
               $set: {
                 availableBalancePaise: { $subtract: ["$availableBalancePaise", amountPaiseNum] },
-                reservedBalancePaise: { $add: ["$reservedBalancePaise", amountPaiseNum] },
+                inTransitPaise: { $add: ["$inTransitPaise", amountPaiseNum] },
                 walletVersion: { $add: [{ $ifNull: ["$walletVersion", 0] }, 1] },
               },
             },
@@ -999,12 +1005,12 @@ export const cancelMyWithdrawal = async (req, res) => {
         // H11: honor the guard — on a miss (insufficient reserved) no funds
         // moved, so no credit row is written and the shortfall is reported.
         const moved = await TechnicianProfile.findOneAndUpdate(
-          { _id: updated.technicianId, reservedBalancePaise: { $gte: amountPaiseNum } },
+          { _id: updated.technicianId, inTransitPaise: { $gte: amountPaiseNum } },
           [
             {
               $set: {
                 availableBalancePaise: { $add: ["$availableBalancePaise", amountPaiseNum] },
-                reservedBalancePaise: { $subtract: ["$reservedBalancePaise", amountPaiseNum] },
+                inTransitPaise: { $subtract: ["$inTransitPaise", amountPaiseNum] },
                 walletVersion: { $add: [{ $ifNull: ["$walletVersion", 0] }, 1] },
               },
             },

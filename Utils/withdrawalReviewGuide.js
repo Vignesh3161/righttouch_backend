@@ -65,7 +65,7 @@ export const WITHDRAWAL_REVIEW_GUIDE = {
     evidenceRequired: [
       "failureReason/decisionNote on the record",
       "exactly one withdrawal-refund transaction for the withdrawal",
-      "reservedBalancePaise movement consistent with the release",
+      "inTransitPaise movement consistent with the release",
     ],
     allowedActions: [
       "re-verify via the audit (failed records stay failed; re-request is a new withdrawal)",

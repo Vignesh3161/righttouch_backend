@@ -19,8 +19,10 @@ import {
 } from "../Utils/bookingService.js";
 import { validateScheduledAtUtc } from "../Utils/slots.js";
 import { refreshSlotConfigIfStale } from "../Utils/slotConfig.js";
+import { getGstPercentage, refreshGstConfigIfStale } from "../Utils/gstConfig.js";
 import { getScheduledPoolConfig } from "../Utils/scheduledPoolConfig.js";
 import { prepareScheduledBooking } from "../Services/slotCapacityService.js";
+import { assertCustomerCanBook } from "../Services/strikeService.js";
 
 const toFiniteNumber = (val) => {
   if (val === null || val === undefined || val === "") return null;
@@ -270,6 +272,7 @@ export const rebookService = async (req, res) => {
     }
 
     const customerId = req.user.userId;
+    await assertCustomerCanBook(customerId);
     // Accept the canonical field plus the ids the history endpoints actually
     // return (grouped → lastBookingId, list → bookingId). Endpoint and success
     // response are unchanged; this only tolerates the client's field name.
@@ -347,10 +350,13 @@ export const rebookService = async (req, res) => {
 
         // 💰 SERVER-SIDE SPLIT — commission on service amount only; GST separate;
     // tip (optional) passes through 100% to the technician.
+    await refreshGstConfigIfStale();
+    const gstPercentage = getGstPercentage();
     const snapshot = await resolveCommissionSnapshot({
       booking: { baseAmount: latestBaseAmount, itemType: "service" },
       service,
       tipAmountRupees: toFiniteNumber(req.body?.tipAmount) || 0,
+      gstPercentage,
     });
     const commissionPct = snapshot.commissionPercentage;
     const commissionAmt = paiseToRupees(snapshot.commissionAmountPaise);
@@ -481,6 +487,7 @@ export const rebookService = async (req, res) => {
       resolvedLocation,
       schedule,
       tipAmountRupees: toFiniteNumber(req.body?.tipAmount) || 0,
+      gstPercentage,
       customerId,
       faultProblem: faultProblemInput,
       cityZoneId: zoneCheck.zoneId,

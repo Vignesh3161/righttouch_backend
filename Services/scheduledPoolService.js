@@ -8,6 +8,7 @@ import User from "../Schemas/User.js";
 import { writeAuditLog } from "../Utils/audit.js";
 import { emitJobsChanged, notifyCustomerJobAccepted } from "../Utils/sendNotification.js";
 import { getSlotForTime, startOfBusinessDayUtc } from "../Utils/slots.js";
+import { buildTechnicianMoneyFields } from "../Utils/jobPayload.js";
 import {
   isScheduledPoolClaimable,
   isScheduledPoolBooking,
@@ -69,7 +70,7 @@ const publicPoolJob = (booking, eligibility, now) => {
     serviceArea: booking.addressSnapshot?.locality || booking.addressSnapshot?.city || null,
     distanceMeters: distanceMeters != null ? Math.round(distanceMeters) : null,
     distanceKm: distanceMeters != null ? Number((distanceMeters / 1000).toFixed(1)) : null,
-    technicianAmount: Number(service.technicianAmount ?? booking.technicianAmount ?? 0),
+    ...buildTechnicianMoneyFields(booking),
     escalationAt: booking.scheduledPool?.escalationAt || null,
     isEscalated: booking.scheduledPool?.adminReviewStatus === "open",
     claimable: isScheduledPoolClaimable(booking, now),
@@ -546,8 +547,10 @@ export const claimScheduledPoolBooking = async ({
 };
 
 export const listAdminScheduledPool = async ({
-  status = "unassigned",
+  status = "all",
   reviewStatus = null,
+  search = null,
+  districtId = null,
   page = 1,
   limit = 20,
   from = null,
@@ -555,55 +558,188 @@ export const listAdminScheduledPool = async ({
 } = {}) => {
   const safePage = Math.max(1, Number(page) || 1);
   const safeLimit = Math.max(1, Math.min(100, Number(limit) || 20));
-  const query = { "scheduledPool.enabled": true };
-  if (status === "unassigned") {
-    query.status = { $in: ["pending", "broadcasted"] };
+  const now = new Date();
+
+  // Base query: match any scheduled booking
+  const baseScheduled = {
+    $or: [
+      { "scheduledPool.enabled": true },
+      { bookingType: { $in: ["schedule", "scheduled"] } },
+      { scheduledAt: { $ne: null } },
+      { slotKey: { $ne: null } },
+    ],
+  };
+
+  // Compute KPI counts across all scheduled bookings
+  const [
+    countInReview,
+    countUnassigned,
+    countAssigned,
+    countOverdue,
+    countAll,
+  ] = await Promise.all([
+    ServiceBooking.countDocuments({
+      ...baseScheduled,
+      $or: [
+        { "scheduledPool.adminReviewStatus": "open" },
+        {
+          status: "pending",
+          technicianId: null,
+          scheduledAt: { $lt: new Date(Date.now() + 2 * 60 * 60 * 1000) },
+        },
+      ],
+    }),
+    ServiceBooking.countDocuments({
+      ...baseScheduled,
+      technicianId: null,
+      status: { $in: ["pending", "broadcasted", "open"] },
+    }),
+    ServiceBooking.countDocuments({
+      ...baseScheduled,
+      technicianId: { $ne: null },
+      status: { $in: ["accepted", "on_the_way", "reached", "in_progress", "started", "completed"] },
+    }),
+    ServiceBooking.countDocuments({
+      ...baseScheduled,
+      scheduledAt: { $lt: now },
+      status: { $nin: ["completed", "cancelled", "canceled"] },
+    }),
+    ServiceBooking.countDocuments(baseScheduled),
+  ]);
+
+  const counts = {
+    in_review: countInReview,
+    unassigned: countUnassigned,
+    assigned: countAssigned,
+    overdue: countOverdue,
+    all: countAll,
+  };
+
+  // Build filter query for current view
+  const query = { ...baseScheduled };
+
+  const normStatus = String(status || "").trim().toLowerCase();
+  if (normStatus === "in_review") {
+    query.$or = [
+      { "scheduledPool.adminReviewStatus": "open" },
+      {
+        status: "pending",
+        technicianId: null,
+        scheduledAt: { $lt: new Date(Date.now() + 2 * 60 * 60 * 1000) },
+      },
+    ];
+  } else if (normStatus === "unassigned") {
     query.technicianId = null;
-  } else if (status) {
-    query.status = status;
+    query.status = { $in: ["pending", "broadcasted", "open"] };
+  } else if (normStatus === "assigned") {
+    query.technicianId = { $ne: null };
+    query.status = { $in: ["accepted", "on_the_way", "reached", "in_progress", "started", "completed"] };
+  } else if (normStatus === "overdue") {
+    query.scheduledAt = { $lt: now };
+    query.status = { $nin: ["completed", "cancelled", "canceled"] };
+  } else if (normStatus && normStatus !== "all") {
+    query.status = normStatus;
   }
-  if (reviewStatus) query["scheduledPool.adminReviewStatus"] = reviewStatus;
+
+  if (reviewStatus) {
+    query["scheduledPool.adminReviewStatus"] = reviewStatus;
+  }
+
+  if (districtId && districtId !== "ALL") {
+    query.districtId = districtId;
+  }
+
   if (from || to) {
-    query.scheduledAt = {};
+    query.scheduledAt = query.scheduledAt || {};
     if (from) query.scheduledAt.$gte = new Date(from);
     if (to) query.scheduledAt.$lte = new Date(to);
   }
 
+  // Handle text search if provided
+  if (search && String(search).trim()) {
+    const s = String(search).trim();
+    const regex = new RegExp(s.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, "\\$&"), "i");
+    query.$and = query.$and || [];
+    query.$and.push({
+      $or: [
+        { slotLabel: regex },
+        { customerStatusLabel: regex },
+        { cancelReason: regex },
+      ],
+    });
+  }
+
   const [rows, total] = await Promise.all([
     ServiceBooking.find(query)
-      .populate("serviceId", "serviceName durationMinutes technicianAmount")
-      .populate("customerId", "fname lname mobileNumber")
-      .populate("technicianId", "userId")
-      .sort({ scheduledAt: 1 })
+      .populate("serviceId", "serviceName durationMinutes technicianAmount serviceCost")
+      .populate("customerId", "fname lname mobileNumber email")
+      .populate({
+        path: "technicianId",
+        select: "userId profileImage technicianName",
+        populate: {
+          path: "userId",
+          select: "mobileNumber fname lname name email",
+        },
+      })
+      .populate("districtId", "name districtName city")
+      .sort({ scheduledAt: 1, createdAt: -1 })
       .skip((safePage - 1) * safeLimit)
       .limit(safeLimit)
       .lean(),
     ServiceBooking.countDocuments(query),
   ]);
 
-  return {
-    page: safePage,
-    limit: safeLimit,
-    total,
-    jobs: rows.map((booking) => ({
+  const formattedRows = rows.map((booking) => {
+    const techUser = booking.technicianId?.userId;
+    const techName = techUser
+      ? `${techUser.fname || ""} ${techUser.lname || ""}`.trim() || techUser.name
+      : booking.technicianId?.technicianName || null;
+    const techMobile = techUser?.mobileNumber || null;
+
+    return {
+      _id: booking._id,
       bookingId: booking._id,
+      id: booking._id,
       status: booking.status,
+      bookingType: booking.bookingType,
       scheduledAt: booking.scheduledAt,
       scheduledDateLocal: booking.scheduledDateLocal || null,
       scheduledTimeLocal: booking.scheduledTimeLocal || null,
       slotKey: booking.slotKey || null,
       slotLabel: booking.slotLabel || null,
-      serviceId: booking.serviceId?._id || booking.serviceId,
-      serviceName: booking.serviceId?.serviceName || "Service",
-      customerId: booking.customerId?._id || null,
+      serviceId: booking.serviceId || null,
+      serviceName: booking.serviceId?.serviceName || booking.serviceName || "Service",
+      customerId: booking.customerId || null,
       customerName: booking.customerId
         ? `${booking.customerId.fname || ""} ${booking.customerId.lname || ""}`.trim()
         : null,
       customerMobile: booking.customerId?.mobileNumber || null,
-      technicianId: booking.technicianId?._id || null,
-      scheduledPool: booking.scheduledPool || null,
+      address: booking.address || booking.addressSnapshot || null,
+      districtId: booking.districtId || null,
+      districtName: booking.districtId?.name || booking.districtId?.districtName || booking.districtName || null,
+      technicianId: booking.technicianId || null,
+      technicianName: techName,
+      technicianMobile: techMobile,
+      baseAmount: booking.baseAmount,
+      totalAmount: booking.totalAmount,
+      serviceCost: booking.serviceCost,
+      scheduledPool: booking.scheduledPool || {
+        enabled: true,
+        adminReviewStatus: booking.status === "pending" && !booking.technicianId ? "open" : "none",
+      },
       createdAt: booking.createdAt,
-    })),
+    };
+  });
+
+  return {
+    page: safePage,
+    limit: safeLimit,
+    total,
+    totalDocs: total,
+    totalPages: Math.ceil(total / safeLimit) || 1,
+    docs: formattedRows,
+    jobs: formattedRows,
+    counts,
   };
 };
 
@@ -779,8 +915,11 @@ export const adminAssignScheduledPoolBooking = async ({
   if (candidate.bookingType !== "schedule") {
     throw httpError(400, "Booking is not a scheduled booking", "INVALID_BOOKING_TYPE");
   }
+  if (["cancelled", "canceled", "completed", "expired"].includes(candidate.status)) {
+    throw httpError(409, `Booking is already closed (${candidate.status})`, "BOOKING_CLOSED");
+  }
   if (candidate.technicianId || !["pending", "broadcasted"].includes(candidate.status)) {
-    throw httpError(409, "Booking is already assigned or closed", "BOOKING_ALREADY_ASSIGNED");
+    throw httpError(409, "Booking is already assigned to a technician. Use emergency reassignment instead.", "BOOKING_ALREADY_ASSIGNED");
   }
 
   const technician = await TechnicianProfile.findById(technicianProfileId)

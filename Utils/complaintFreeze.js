@@ -1,17 +1,57 @@
+import mongoose from "mongoose";
 import ReserveHold from "../Schemas/ReserveHold.js";
 import BookingPayoutBlock from "../Schemas/BookingPayoutBlock.js";
 import TechnicianProfile from "../Schemas/TechnicianProfile.js";
+import ServiceBooking from "../Schemas/ServiceBooking.js";
+import { toPaise } from "./money.js";
 
-export const freezeForComplaint = async ({ bookingId, technicianId, reportId, session = null }) => {
+export const ACTIVE_COMPLAINT_STATUSES = ["open", "under_review"];
+export const TERMINAL_COMPLAINT_STATUSES = ["resolved_refunded", "resolved_no_refund", "withdrawn", "expired"];
+export const ACTIVE_PENALTY_STATUSES = ["pending_investigation", "pending_owner_approval", "applying"];
+export const TERMINAL_PENALTY_STATUSES = ["none", "applied", "rejected", "waived", "reversed", "partially_reversed"];
+
+const resolveBookingTechAmountPaise = async (bookingId, explicitPaise = null, opts = {}) => {
+  if (explicitPaise != null && Number.isFinite(Number(explicitPaise))) {
+    return Math.max(0, Math.round(Number(explicitPaise)));
+  }
+  if (!bookingId) return 0;
+  const booking = await ServiceBooking.findById(
+    bookingId,
+    { technicianAmount: 1, "financialSnapshot.technicianAmountPaise": 1, baseAmount: 1, totalAmount: 1 },
+    opts
+  ).lean();
+  const fromSnap = toPaise(booking?.financialSnapshot?.technicianAmountPaise);
+  if (fromSnap > 0) return fromSnap;
+  if (booking?.technicianAmount > 0) return Math.round(Number(booking.technicianAmount) * 100);
+  const Payment = (await import("../Schemas/Payment.js")).default;
+  const payment = await Payment.findOne(
+    { bookingId, status: "success" },
+    { technicianAmountPaise: 1 },
+    opts
+  ).lean();
+  return toPaise(payment?.technicianAmountPaise) || 0;
+};
+
+/**
+ * Exposure lien & retention freeze on complaint filing:
+ * 1. Freeze the booking's ReserveHold (if any; otherwise freeze existing reserve snapshot).
+ * 2. Compute shortfall vs booking's technician earning -> add to TechnicianProfile.lienPaise.
+ *    Withdrawable = availableBalancePaise - lienPaise.
+ * 3. Create BookingPayoutBlock as an auditable record of the booking exposure.
+ */
+export const freezeForComplaint = async ({
+  bookingId,
+  technicianId,
+  reportId,
+  bookingTechnicianAmountPaise = null,
+  session = null,
+}) => {
   const opts = session ? { session } : {};
   let frozeReserve = false;
   let payoutBlocked = false;
+  let lienPaise = 0;
 
   if (technicianId) {
-    // Real freeze: if a hold already exists for this booking, mark it frozen.
-    // Otherwise create one so the retention reserve is genuinely locked and
-    // `frozeReserve` reflects reality (previously this was a no-op when the
-    // reserve hadn't been seeded yet).
     let hold = await ReserveHold.findOneAndUpdate(
       { bookingId, technicianId, status: { $in: ["held", "released"] } },
       { $set: { status: "frozen", frozenReason: "complaint", reportId, releasedAt: null } },
@@ -35,89 +75,162 @@ export const freezeForComplaint = async ({ bookingId, technicianId, reportId, se
       hold = Array.isArray(hold) ? hold[0] : hold;
     }
     frozeReserve = true;
+
+    const expectedTechPaise = await resolveBookingTechAmountPaise(bookingId, bookingTechnicianAmountPaise, opts);
+    const heldPaise = Math.max(0, toPaise(hold?.amountPaise) || 0);
+    lienPaise = Math.max(0, expectedTechPaise - heldPaise);
+
+    if (lienPaise > 0) {
+      await TechnicianProfile.updateOne(
+        { _id: technicianId },
+        { $inc: { lienPaise, walletVersion: 1 } },
+        opts
+      );
+    }
   }
 
   if (bookingId) {
     const existing = await BookingPayoutBlock.findOne({ bookingId }, null, opts).lean();
     if (!existing) {
       await BookingPayoutBlock.create(
-        [{ bookingId, technicianId, reason: "complaint_open", reportId }],
+        [{ bookingId, technicianId, reason: "complaint_open", reportId, lienPaise }],
+        opts
+      );
+      payoutBlocked = true;
+    } else if (existing.releasedAt) {
+      await BookingPayoutBlock.updateOne(
+        { _id: existing._id },
+        { $set: { releasedAt: null, reportId, reason: "complaint_open", lienPaise } },
         opts
       );
       payoutBlocked = true;
     }
   }
 
-  return { frozeReserve, payoutBlocked };
+  return { frozeReserve, payoutBlocked, lienPaise };
 };
 
 /**
- * Returns true if the technician currently has an unresolved payout block
- * (e.g. an open complaint). Payout paths MUST call this and abort/defer when
- * it returns true (O1).
+ * Returns true if the technician has an explicit admin account payout freeze
+ * (`payoutBlocked === true`).
+ * Withdrawal endpoints use `getTechnicianWithdrawableSummary` (exposure lien =
+ * availableBalancePaise - lienPaise) instead of blocking the whole wallet.
  */
 export const hasActivePayoutBlock = async (technicianId, { session = null } = {}) => {
   const opts = session ? { session } : {};
-  const [block, profile] = await Promise.all([
-    BookingPayoutBlock.findOne(
-      { technicianId, releasedAt: null },
-      { _id: 1 },
-      opts
-    ).lean(),
-    TechnicianProfile.findById(technicianId, { payoutBlocked: 1 }, opts).lean(),
-  ]);
-  return !!block || profile?.payoutBlocked === true;
+  const profile = await TechnicianProfile.findById(technicianId, { payoutBlocked: 1 }, opts).lean();
+  return profile?.payoutBlocked === true;
 };
 
+/**
+ * Computes withdrawable balance under the exposure-lien model:
+ * withdrawable = max(0, availableBalancePaise - lienPaise - maintenanceFloorPaise).
+ */
+export const getTechnicianWithdrawableSummary = (tech = {}, maintenanceFloorPaise = 0) => {
+  const availablePaise = Math.max(0, toPaise(tech.availableBalancePaise ?? tech.walletBalance ?? 0) || 0);
+  const lienPaise = Math.max(0, toPaise(tech.lienPaise ?? 0) || 0);
+  const floorPaise = Math.max(0, toPaise(maintenanceFloorPaise) || 0);
+  const netAvailableAfterLienPaise = Math.max(0, availablePaise - lienPaise);
+  const withdrawablePaise = Math.max(0, netAvailableAfterLienPaise - floorPaise);
+  return {
+    availablePaise,
+    lienPaise,
+    netAvailableAfterLienPaise,
+    withdrawablePaise,
+  };
+};
+
+/**
+ * Releases reserve hold, booking payout block, and technician exposure lien ONLY
+ * when BOTH `report.status` and `report.penaltyStatus` are terminal (and no
+ * other active complaint/penalty exists for the booking).
+ */
 export const releaseOnResolution = async ({ bookingId, reportId, session = null }) => {
   const opts = session ? { session } : {};
+  const Report = (await import("../Schemas/Report.js")).default;
+
+  if (reportId) {
+    const thisReport = await Report.findById(
+      reportId,
+      { status: 1, penaltyStatus: 1, lienPaise: 1, technicianId: 1 },
+      opts
+    ).lean();
+    if (thisReport) {
+      const complaintActive = ACTIVE_COMPLAINT_STATUSES.includes(thisReport.status);
+      const penaltyActive = ACTIVE_PENALTY_STATUSES.includes(thisReport.penaltyStatus);
+      if (complaintActive || penaltyActive) {
+        return {
+          released: false,
+          reason: complaintActive ? "COMPLAINT_STILL_ACTIVE" : "PENALTY_STILL_ACTIVE",
+        };
+      }
+    }
+  }
+
   if (bookingId) {
-    // 🔒 Multi-Complaint Financial Guard: Check if ANY OTHER active complaint exists for this booking.
-    // H14: reuses ACTIVE_COMPLAINT_STATUSES (single source of truth) — the
-    // per-booking payout block releases only when zero active complaints
-    // remain; per-report holds below stay scoped to the resolving reportId.
-    const Report = (await import("../Schemas/Report.js")).default;
     const otherActive = await Report.findOne(
       {
         bookingId,
-        _id: { $ne: reportId },
-        status: { $in: ACTIVE_COMPLAINT_STATUSES },
+        ...(reportId ? { _id: { $ne: reportId } } : {}),
+        $or: [
+          { status: { $in: ACTIVE_COMPLAINT_STATUSES } },
+          { penaltyStatus: { $in: ACTIVE_PENALTY_STATUSES } },
+        ],
       },
       { _id: 1 },
       opts
     ).lean();
 
     if (otherActive) {
-      console.log(`[COMPLAINT_FREEZE] Other active complaint (${otherActive._id}) exists for booking ${bookingId} — keeping payout hold & reserve frozen.`);
+      console.log(
+        `[COMPLAINT_FREEZE] Other active complaint/penalty (${otherActive._id}) exists for booking ${bookingId} — keeping hold & lien.`
+      );
       return { released: false, reason: "OTHER_ACTIVE_COMPLAINT_EXISTS" };
     }
 
     await BookingPayoutBlock.updateOne(
-      { bookingId },
+      { bookingId, releasedAt: null },
       { $set: { releasedAt: new Date() } },
       opts
     );
   }
+
+  let releasedLienPaise = 0;
+  if (reportId) {
+    const claimedReport = await Report.findOneAndUpdate(
+      { _id: reportId, lienPaise: { $gt: 0 } },
+      { $set: { lienPaise: 0 } },
+      { new: false, ...opts }
+    ).lean();
+    if (claimedReport && claimedReport.lienPaise > 0 && claimedReport.technicianId) {
+      releasedLienPaise = claimedReport.lienPaise;
+      await TechnicianProfile.updateOne(
+        { _id: claimedReport.technicianId },
+        [
+          {
+            $set: {
+              lienPaise: {
+                $max: [{ $subtract: [{ $ifNull: ["$lienPaise", 0] }, releasedLienPaise] }, 0],
+              },
+              walletVersion: { $add: [{ $ifNull: ["$walletVersion", 0] }, 1] },
+            },
+          },
+        ],
+        opts
+      );
+    }
+  }
+
   await ReserveHold.updateMany(
-    { bookingId, status: "frozen", reportId },
+    { bookingId, status: "frozen", ...(reportId ? { reportId } : {}) },
     { $set: { status: "held", releaseAt: new Date(), frozenReason: null } },
     opts
   );
-  return { released: true };
+
+  return { released: true, releasedLienPaise };
 };
 
-// H14: complaint terminal states per the Report schema enum. An open or
-// under-review complaint keeps its holds frozen regardless of age; every
-// other status (resolved_*, withdrawn, expired) permits expiry release.
-export const ACTIVE_COMPLAINT_STATUSES = ["open", "under_review"];
-
 export const releaseExpiredHolds = async (maxHours) => {
-  // H14: never release by age alone. Each frozen hold / payout block is
-  // released only when NO active complaint references its booking (or its
-  // report). Missing or inconsistent references fail safe: the hold is kept
-  // and surfaced via ReconciliationException. The read-check-release for one
-  // booking runs in a transaction on replica sets so a concurrent complaint
-  // update cannot slip between the check and the release.
   const cutoff = new Date(Date.now() - maxHours * 36e5);
   const { default: Report } = await import("../Schemas/Report.js");
   const { raiseReconciliationException } = await import("./paymentTransitions.js");
@@ -147,16 +260,21 @@ export const releaseExpiredHolds = async (maxHours) => {
   const releaseOneBooking = async (bookingId, session) => {
     const opts = session ? { session } : {};
     const activeComplaint = await Report.findOne(
-      { bookingId, status: { $in: ACTIVE_COMPLAINT_STATUSES } },
+      {
+        bookingId,
+        $or: [
+          { status: { $in: ACTIVE_COMPLAINT_STATUSES } },
+          { penaltyStatus: { $in: ACTIVE_PENALTY_STATUSES } },
+        ],
+      },
       { _id: 1 },
       opts
     ).lean();
-    if (activeComplaint) return { released: false, reason: "ACTIVE_COMPLAINT" };
+    if (activeComplaint) return { released: false, reason: "ACTIVE_COMPLAINT_OR_PENALTY" };
 
-    const reports = await Report.find({ bookingId }, { _id: 1 }, opts).lean();
+    const reports = await Report.find({ bookingId }, { _id: 1, technicianId: 1, lienPaise: 1 }, opts).lean();
     const holdsForBooking = candidateHolds.filter((h) => String(h.bookingId) === String(bookingId));
     if (holdsForBooking.length > 0 && reports.length === 0 && holdsForBooking.some((h) => h.reportId)) {
-      // Hold points at a report that does not exist: fail safe + surface.
       await raiseReconciliationException({
         code: "HOLD_DANGLING_REPORT",
         severity: "critical",
@@ -164,6 +282,31 @@ export const releaseExpiredHolds = async (maxHours) => {
         session: session || undefined,
       });
       return { released: false, reason: "DANGLING_REFERENCE" };
+    }
+
+    for (const r of reports) {
+      if ((r.lienPaise || 0) > 0 && r.technicianId) {
+        const claimed = await Report.findOneAndUpdate(
+          { _id: r._id, lienPaise: { $gt: 0 } },
+          { $set: { lienPaise: 0 } },
+          { new: false, ...opts }
+        ).lean();
+        if (claimed?.lienPaise > 0) {
+          await TechnicianProfile.updateOne(
+            { _id: r.technicianId },
+            [
+              {
+                $set: {
+                  lienPaise: {
+                    $max: [{ $subtract: [{ $ifNull: ["$lienPaise", 0] }, claimed.lienPaise] }, 0],
+                  },
+                },
+              },
+            ],
+            opts
+          );
+        }
+      }
     }
 
     const holdRes = await ReserveHold.updateMany(
@@ -176,14 +319,10 @@ export const releaseExpiredHolds = async (maxHours) => {
       { $set: { releasedAt: new Date() } },
       opts
     );
-    // H14: count only actual transitions — a concurrent sweeper that arrives
-    // after the release matches zero documents (updates are idempotent), so
-    // exactly one sweep reports the release and double-release is observable.
     const transitioned = (holdRes.modifiedCount || 0) + (blockRes.modifiedCount || 0);
     return { released: transitioned > 0, holds: holdRes.modifiedCount || 0, blocks: blockRes.modifiedCount || 0 };
   };
 
-  // Bookings with NO bookingId at all cannot be complaint-checked: keep + surface.
   const orphans = [...candidateHolds, ...candidateBlocks].filter((r) => !r.bookingId);
   for (const o of orphans) {
     await raiseReconciliationException({
@@ -193,7 +332,6 @@ export const releaseExpiredHolds = async (maxHours) => {
     });
   }
 
-  const mongoose = (await import("mongoose")).default;
   for (const bookingId of bookingIds) {
     let session = null;
     try {

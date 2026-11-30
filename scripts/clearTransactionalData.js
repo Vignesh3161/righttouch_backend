@@ -220,7 +220,7 @@ const main = async () => {
         rating: { avg: 0, count: 0 },
         walletBalance: 0,
         availableBalancePaise: 0,
-        reservedBalancePaise: 0,
+        inTransitPaise: 0,
         reserveBalancePaise: 0,
         outstandingDuesPaise: 0,
         lifetimeEarnedPaise: 0,

@@ -248,6 +248,7 @@ io.on(SOCKET_EVENTS.CONNECTION, (socket) => {
 
   if (role === "Technician" && techProfileId) {
     // Technician operational room — uses techProfileId
+    socket.join(SOCKET_ROOMS.TECH(techProfileId));
     socket.join(SOCKET_ROOMS.TECHNICIAN(techProfileId));
     // DO NOT join user_{techProfileId} — causes ID confusion
     console.log(`🏠 [TECH ROOM] Joined: technician_${techProfileId}`);
@@ -269,12 +270,14 @@ io.on(SOCKET_EVENTS.CONNECTION, (socket) => {
       .catch(() => {});
   }
 
-  // Admin/Owner dashboard feed (replaces the old global new_booking io.emit —
-  // Socket Analysis Fix #1). Only Admin/Owner roles ever see it.
-  if (role === "Admin" || role === "Owner") {
+  // Admin/Owner/Finance_Approver dashboard feed (only staff roles ever see it).
+  if (["Admin", "Owner", "Finance_Approver", "finance_approver"].includes(role)) {
     socket.join(SOCKET_ROOMS.ADMIN_DASHBOARD);
     socket.join(SOCKET_ROOMS.ADMIN_ROOM);
     socket.join(SOCKET_ROOMS.ADMIN);
+  }
+  if (["Owner", "Finance_Approver", "finance_approver"].includes(role)) {
+    socket.join(SOCKET_ROOMS.APPROVALS_OWNER);
   }
 
   // 🔍 DIAGNOSTIC: Verify room membership
@@ -422,6 +425,71 @@ io.on(SOCKET_EVENTS.CONNECTION, (socket) => {
   });
 });
 
+// 🛰 Standardized /realtime namespace (JWT handshake, room isolation, server-emit only)
+const realtimeNs = io.of("/realtime");
+realtimeNs.use(createHandshakeLimiter({ max: 20, windowMs: 60000 }));
+realtimeNs.use(socketAuth);
+realtimeNs.on(SOCKET_EVENTS.CONNECTION, (socket) => {
+  const userId = socket.user?.userId;
+  const role = socket.user?.role;
+  const techProfileId = socket.user?.technicianProfileId;
+  const rtRateMap = new Map();
+
+  const allowRtEvent = (event, limit = 15, windowMs = 1000) => {
+    const now = Date.now();
+    const list = (rtRateMap.get(event) || []).filter((t) => now - t < windowMs);
+    if (list.length >= limit) return false;
+    list.push(now);
+    rtRateMap.set(event, list);
+    return true;
+  };
+
+  if (userId) socket.join(SOCKET_ROOMS.USER(userId));
+  if (role) socket.join(SOCKET_ROOMS.ROLE(role));
+  if (role === "Technician" && techProfileId) socket.join(SOCKET_ROOMS.TECH(techProfileId));
+  if (["Owner", "Finance_Approver", "finance_approver"].includes(role)) {
+    socket.join(SOCKET_ROOMS.APPROVALS_OWNER);
+  }
+
+  socket.on("complaint:join", async (payload, ack) => {
+    if (!allowRtEvent("complaint:join")) {
+      return ack?.({ success: false, message: "Rate limit exceeded" });
+    }
+    const reportId = payload?.reportId;
+    if (!reportId || !mongoose.Types.ObjectId.isValid(reportId)) {
+      return ack?.({ success: false, message: "Invalid reportId" });
+    }
+    const ReportModel = (await import("./Schemas/Report.js")).default;
+    const r = await ReportModel.findById(reportId)
+      .select("customerId technicianId reporterId")
+      .lean();
+    if (!r) return ack?.({ success: false, message: "Complaint not found" });
+
+    const isStaff = ["admin", "owner", "finance_approver"].includes(String(role || "").toLowerCase());
+    const isParticipant =
+      String(r.customerId) === String(userId) ||
+      (techProfileId && String(r.technicianId) === String(techProfileId)) ||
+      String(r.reporterId) === String(userId);
+    if (!isStaff && !isParticipant) {
+      return ack?.({ success: false, message: "Access denied" });
+    }
+    socket.join(SOCKET_ROOMS.COMPLAINT(reportId));
+    return ack?.({ success: true, room: SOCKET_ROOMS.COMPLAINT(reportId) });
+  });
+
+  socket.onAny((eventName, _payload, ack) => {
+    if (eventName !== "complaint:join") {
+      if (typeof ack === "function") {
+        ack({ success: false, message: "Server-emit only namespace: use REST APIs for mutations" });
+      }
+    }
+  });
+
+  socket.on(SOCKET_EVENTS.DISCONNECT, () => {
+    rtRateMap.clear();
+  });
+});
+
 import { handleLocationUpdate } from "./Utils/technicianLocation.js";
 import { fetchTechnicianJobsInternal } from "./Utils/technicianJobFetch.js";
 import { initBookingCrons } from "./Utils/bookingCron.js";
@@ -436,18 +504,11 @@ import { startPaymentNotificationWorker, stopPaymentNotificationWorker } from ".
 import { processQuotationDeliveries } from "./Services/quotationDeliveryService.js";
 import { expireQuotations } from "./Services/quotationService.js";
 import { startNotificationWorker, stopNotificationWorker } from "./Utils/notificationWorker.js";
-import {
-  refundWorker,
-  reconcileRefunds,
-  classARefundScanner,
-  complaintSlaEscalation,
-} from "./Utils/refundEngine.js";
-import { releaseExpiredHolds } from "./Utils/complaintFreeze.js";
-import { getRefundPolicy } from "./Utils/refundPolicy.js";
 import { validateSecrets } from "./Utils/secretValidation.js";
 import { enforceTransactionSupport } from "./Utils/mongoTransactions.js";
 import { assertScheduleSlotBootConfig } from "./Utils/schedulingConfig.js";
 import { initSlotConfig } from "./Utils/slotConfig.js";
+import { initGstConfig } from "./Utils/gstConfig.js";
 
 // Middleware to attach io to all requests
 App.use((req, res, next) => {
@@ -557,23 +618,12 @@ const startBackgroundWorkers = async () => {
   }, 5 * 60 * 1000);
   broadcastMetricsTimer.unref?.();
 
-  // 💰 Initialize payment reconciliation crons (Phase 1 payments + Phase 3 payouts)
-  initPaymentCrons();
+  // 💰 Initialize distributed-locked payment, refund & complaint crons
+  await initPaymentCrons();
 
   // 💳 Customer payment-management: attempt expiry sweeper + real-time status worker
   startAttemptExpirySweeper();
   startPaymentNotificationWorker();
-
-  // 🧾 Refund / complaint engine crons
-  const refundPolicy = await getRefundPolicy();
-  setInterval(() => refundWorker(25).catch((e) => console.error("[RefundWorker]", e.message)), 30 * 1000).unref?.();
-  setInterval(() => reconcileRefunds().catch((e) => console.error("[RefundReconcile]", e.message)), 5 * 60 * 1000).unref?.();
-  setInterval(() => classARefundScanner().catch((e) => console.error("[ClassAScanner]", e.message)), 2 * 60 * 1000).unref?.();
-  setInterval(() => complaintSlaEscalation().catch((e) => console.error("[ComplaintSLA]", e.message)), 60 * 60 * 1000).unref?.();
-  setInterval(
-    () => releaseExpiredHolds(refundPolicy.COMPLAINT_HOLD_MAX_HOURS).catch((e) => console.error("[ReserveFreezeExpiry]", e.message)),
-    15 * 60 * 1000
-  ).unref?.();
 
   // 🔔 Central notification system (outbox → socket + FCM push; SMS for OTP)
   startNotificationWorker(5000);
@@ -767,6 +817,7 @@ const startServer = async () => {
     const transactionSupported = await enforceTransactionSupport();
     assertScheduleSlotBootConfig({ transactionSupported });
     await initSlotConfig();
+    await initGstConfig();
 
     // 3b. Initialize Redis Socket.IO Adapter for multi-server pub/sub
     await initRedisAdapter(io);
@@ -793,6 +844,7 @@ mongoose.connection.on("disconnected", () => {
 mongoose.connection.on("reconnected", () => {
   console.log("✅ MongoDB reconnected — workers resumed.");
   initSlotConfig().catch((err) => console.error("Slot config reload failed:", err.message));
+  initGstConfig().catch((err) => console.error("GST config reload failed:", err.message));
 });
 mongoose.connection.on("error", (err) => {
   console.error("MongoDB connection error:", err.message);

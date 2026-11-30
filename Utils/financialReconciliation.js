@@ -40,7 +40,7 @@ import { toPaise, rupeesToPaise } from "./money.js";
  * Canonical rules reused (not reinvented):
  * - settlement eligibility + split: `deriveSettlementSplit()` from
  *   Utils/settlement.js (payment.success + completed + snapshot equality).
- * - reserve policy: reservedBalancePaise == SUM(gross) of active withdrawals
+ * - reserve policy: inTransitPaise == SUM(gross) of active withdrawals
  *   (statuses matching the `uniq_active_payout_per_technician` partial
  *   index). `reserveBalancePaise` (complaint/retention hold) is a SEPARATE
  *   field and is excluded. `availableBalancePaise` is NOT reconstructed:
@@ -448,11 +448,11 @@ export const runFinancialReconciliation = async ({ limit = 10000 } = {}) => {
   }
   const profilesWithReserve = await TechnicianProfile.find({
     $or: [
-      { reservedBalancePaise: { $gt: 0 } },
+      { inTransitPaise: { $gt: 0 } },
       { _id: { $in: [...grossByTech.keys()].map((k) => k) } },
     ],
   })
-    .select("_id reservedBalancePaise")
+    .select("_id inTransitPaise")
     .limit(cap)
     .lean();
   report.scanned.reserveProfiles = profilesWithReserve.length;
@@ -460,11 +460,11 @@ export const runFinancialReconciliation = async ({ limit = 10000 } = {}) => {
   for (const p of profilesWithReserve) {
     seenTech.add(String(p._id));
     const expected = toPaise(grossByTech.get(String(p._id)) || 0);
-    if (toPaise(p.reservedBalancePaise) !== expected) {
+    if (toPaise(p.inTransitPaise) !== expected) {
       S.reserves.discrepancies.push({
         code: "RESERVE_MISMATCH",
         technicianId: id(p._id),
-        reservedPaise: toPaise(p.reservedBalancePaise),
+        reservedPaise: toPaise(p.inTransitPaise),
         activeGrossPaise: expected,
       });
     }

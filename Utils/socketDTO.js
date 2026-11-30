@@ -69,6 +69,11 @@ export const toJobNewDTO = (jobData, broadcast) => {
     customerName: jobData?.customerName || "Customer",
     customerMobile: jobData?.customerMobile || "",
     baseAmount: jobData?.baseAmount ?? null,
+    // Tip + tip-inclusive technician payout (never commission/customer total).
+    tipAmountPaise: jobData?.tipAmountPaise ?? 0,
+    tipAmount: jobData?.tipAmount ?? 0,
+    technicianAmountPaise: jobData?.technicianAmountPaise ?? 0,
+    technicianAmount: jobData?.technicianAmount ?? 0,
     address: jobData?.address || "Location unavailable",
     city: jobData?.city || "",
     state: jobData?.state || "",

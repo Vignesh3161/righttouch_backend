@@ -70,12 +70,19 @@ export const SOCKET_EVENTS = {
     SESSION_REPLACED: "session:replaced",
     PERMISSION_STATUS_CHANGED: "permission_status_changed",
 
-    // 🧾 Refunds / Complaints
+    // 🧾 Refunds / Complaints / Approvals
+    COMPLAINT_NEW: "complaint:new",
+    COMPLAINT_UPDATED: "complaint:updated",
     COMPLAINT_RECEIVED: "complaint:received",
     COMPLAINT_UNDER_REVIEW: "complaint:under_review",
     COMPLAINT_REJECTED: "complaint:rejected",
     COMPLAINT_FILED_AGAINST_YOU: "complaint:filed_against_you",
     COMPLAINT_SLA_BREACH: "complaint:sla_breach",
+    COMPLAINT_SLA_ESCALATED: "complaint:sla_escalated",
+    COMPLAINT_RESPOND_DUE: "complaint:respond_due",
+    APPROVAL_PENDING: "approval:pending",
+    APPROVAL_DECIDED: "approval:decided",
+    REFUND_STATE: "refund:state",
     REFUND_INITIATED: "refund:initiated",
     REFUND_PROCESSED: "refund:processed",
     REFUND_FAILED: "refund:failed",
@@ -84,10 +91,13 @@ export const SOCKET_EVENTS = {
     HOLD_RELEASED: "hold:released",
     COMPLAINT_RESOLVED_IN_FAVOUR: "complaint:resolved_in_favour",
     COMPLAINT_STATUS_UPDATED: "complaint:status_updated",
+    PENALTY_STATE: "penalty:state",
     PENALTY_APPLIED: "penalty:applied",
     PENALTY_CLEARED: "penalty:cleared",
     REFUND_MANUAL_REVIEW: "refund:manual_review",
     CREDIT_NOTE_DEADLINE_APPROACHING: "credit_note:deadline_approaching",
+    WITHDRAWAL_STATE: "withdrawal:state",
+    WALLET_UPDATED: "wallet:updated",
 };
 
 /**
@@ -96,7 +106,10 @@ export const SOCKET_EVENTS = {
 export const SOCKET_ROOMS = {
     // Standardized user/role rooms
     USER: (userId) => `user:${userId}`,
+    TECH: (techId) => `tech:${techId}`,
     ROLE: (role) => `role:${String(role).toLowerCase()}`,
+    COMPLAINT: (reportId) => `complaint:${reportId}`,
+    APPROVALS_OWNER: "approvals:owner",
 
     // Backward-compatible legacy rooms
     TECHNICIAN: (id) => `technician_${id}`,

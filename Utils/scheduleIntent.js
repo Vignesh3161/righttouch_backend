@@ -23,7 +23,7 @@ import {
   getScheduleDaysCount,
   localDateTimeToUtc,
   localDateInBusinessTimezone,
-  formatInBusinessTimezone,
+  formatBusinessTime24h,
   validateScheduledAtUtc,
 } from "./slots.js";
 
@@ -121,7 +121,7 @@ const scheduleResult = (check, source) => ({
   scheduledTimeLocal:
     check.scheduledTimeLocal ||
     (() => {
-      const local = formatInBusinessTimezone(check.scheduledAt);
+      const local = formatBusinessTime24h(check.scheduledAt);
       return `${local.hours}:${local.minutes}`;
     })(),
 });
@@ -293,7 +293,15 @@ export const resolveCartItemSchedule = (
   { now = new Date(), fallbackSchedule = null } = {}
 ) => {
   if (cartItem.scheduledDate && cartItem.scheduledTime) {
-    return normalizeScheduleRequest(cartItem, { now });
+    const resolved = normalizeScheduleRequest(cartItem, { now });
+    // Self-heal legacy carts: rows written before the 24-hour fix stored
+    // afternoon/evening slots as "03:00"/"06:00". When the stored date+time
+    // pair is no longer valid, fall back to the canonical UTC scheduledAt
+    // instead of failing the whole checkout.
+    if (!resolved.error || !cartItem.scheduledAt) return resolved;
+    const atCheck = validateScheduledAtUtc(new Date(cartItem.scheduledAt), { now });
+    if (atCheck.valid) return scheduleResult(atCheck, "cart_item");
+    return resolved;
   }
   if (cartItem.scheduledAt) {
     const check = validateScheduledAtUtc(new Date(cartItem.scheduledAt), { now });

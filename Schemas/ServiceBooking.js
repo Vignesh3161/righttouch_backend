@@ -80,8 +80,10 @@ const serviceBookingSchema = new mongoose.Schema(
       min: 0,
     },
 
-    // 🧾 TAX SNAPSHOT — GST is charged on top of baseAmount and is a separate
-    // liability (remitted to government), never part of technician earnings.
+    // 🧾 TAX SNAPSHOT — GST is INCLUDED in baseAmount (the customer-facing
+    // total) and is a separate liability (remitted to government), never part
+    // of technician earnings. Kept for legacy display; new bookings use the
+    // financialSnapshot fields below.
     gstPercentage: {
       type: Number,
       default: 0,
@@ -280,8 +282,10 @@ const serviceBookingSchema = new mongoose.Schema(
       commissionOverridden: { type: Boolean, default: false },
       financialSnapshotAt: { type: Date, default: null },
       // TAX — GST snapshot (service flow; product flow snapshots its own lines)
+      // v3+: the inclusive customer price = baseAmountPaise + gstAmountPaise.
       gstPercentage: { type: Number, default: 0, min: 0, max: 100 },
       gstAmountPaise: { type: Number, default: 0, min: 0 },
+      gstIncluded: { type: Boolean, default: false },
       tipAmountPaise: { type: Number, default: 0, min: 0 },
     },
 

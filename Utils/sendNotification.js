@@ -389,9 +389,12 @@ export const notifyTechnicianOfNewJob = async (io, technicianId, jobData, broadc
 
     const jobDTO = toJobNewDTO(jobData, broadcast);
     const offerTitle = isScheduled ? "🗓 New Scheduled Job Available" : "🆕 New Job Available";
-    const offerBody = isScheduled
-      ? `Scheduled ${jobDTO.serviceName || "service"}${jobDTO.slotLabel ? ` · ${jobDTO.slotLabel}` : ""}`
-      : `New ${jobDTO.serviceName || "service"} job in your area`;
+    const tipPaise = Math.max(Number(jobDTO.tipAmountPaise) || 0, 0);
+    const tipSuffix = tipPaise > 0 ? ` · Tip ₹${(tipPaise / 100).toFixed(0)}` : "";
+    const offerBody =
+      (isScheduled
+        ? `Scheduled ${jobDTO.serviceName || "service"}${jobDTO.slotLabel ? ` · ${jobDTO.slotLabel}` : ""}`
+        : `New ${jobDTO.serviceName || "service"} job in your area`) + tipSuffix;
 
     if (await alreadySent(jobDTO.broadcastId, technicianId, jobDTO.version)) {
       console.log(`⚠️ Skipped duplicate job:new ${jobDTO.broadcastId} → tech ${technicianId}`);
@@ -502,6 +505,8 @@ export const notifyTechnicianOfNewJob = async (io, technicianId, jobData, broadc
           bookingType: String(jobDTO.bookingType || "instant"),
           scheduledAt: String(jobDTO.scheduledAt || ""),
           slotLabel: String(jobDTO.slotLabel || ""),
+          tipAmountPaise: String(jobDTO.tipAmountPaise || 0),
+          technicianAmountPaise: String(jobDTO.technicianAmountPaise || 0),
         },
       }, { recipientType: "technician" }).catch((err) => ({
         success: false,
@@ -620,14 +625,19 @@ export const broadcastJobToTechnicians = async (io, technicianIds, jobData, broa
     );
 
     // ⚡ 2. BATCH FCM PUSH IN BACKGROUND (1 Query, Non-blocking)
+    const batchTipPaise = Math.max(Number(jobData.tipAmountPaise) || 0, 0);
     const pushPayload = {
       title: "🆕 New Job Available",
-      body: `New ${jobData.serviceName || "service"} job in your area`,
+      body:
+        `New ${jobData.serviceName || "service"} job in your area` +
+        (batchTipPaise > 0 ? ` · Tip ₹${(batchTipPaise / 100).toFixed(0)}` : ""),
       data: {
         type: "new_job",
         bookingId: String(jobData.bookingId || ""),
         serviceId: String(jobData.serviceId || ""),
         scheduledAt: String(jobData.scheduledAt || ""),
+        tipAmountPaise: String(batchTipPaise),
+        technicianAmountPaise: String(Math.max(Number(jobData.technicianAmountPaise) || 0, 0)),
       },
     };
 

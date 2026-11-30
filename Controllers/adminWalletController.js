@@ -22,8 +22,10 @@ import {
 } from "../Utils/autoPayout.js";
 import AuditLog from "../Schemas/AuditLog.js";
 import GlobalSetting from "../Schemas/GlobalSetting.js";
+import Report from "../Schemas/Report.js";
 import { adminResolveManualReview } from "../Utils/paymentCrons.js";
-import { hasActivePayoutBlock } from "../Utils/complaintFreeze.js";
+import { hasActivePayoutBlock, getTechnicianWithdrawableSummary } from "../Utils/complaintFreeze.js";
+import { assertDistinctActors } from "../Middleware/separationOfDuties.js";
 
 const isValidObjectId = (v) => mongoose.Types.ObjectId.isValid(v);
 
@@ -253,7 +255,7 @@ export const getAdminWalletSummary = async (req, res) => {
             $group: {
               _id: null,
               available: { $sum: "$availableBalancePaise" },
-              reserved: { $sum: "$reservedBalancePaise" },
+              reserved: { $sum: "$inTransitPaise" },
             },
           },
         ]),
@@ -750,15 +752,17 @@ export const approveWithdrawal = async (req, res) => {
       penaltyAmount,
       penaltyPaise,
       penaltyReason,
+      penaltyCaseId,
       commissionAmount,
       commissionPaise,
       otherDeductions,
       otherDeductionsPaise,
+      otherDeductionsReason,
       adminNote,
     } = req.body || {};
 
     const existing = await WithdrawalRequest.findById(req.params.id)
-      .select("requestedAmountPaise amountPaise amount status origin requiresApproval initiatedBy")
+      .select("technicianId requestedAmountPaise amountPaise amount status origin requiresApproval initiatedBy")
       .lean();
     if (!existing) {
       return res.status(404).json({ success: false, message: "Withdrawal request not found" });
@@ -802,15 +806,84 @@ export const approveWithdrawal = async (req, res) => {
       existing.requestedAmountPaise ?? existing.amountPaise ?? rupeesToPaise(existing.amount)
     );
 
-    const pPaise = penaltyPaise != null ? toPaise(penaltyPaise) : (penaltyAmount != null ? rupeesToPaise(penaltyAmount) : 0);
+    let pPaise = penaltyPaise != null ? toPaise(penaltyPaise) : (penaltyAmount != null ? rupeesToPaise(penaltyAmount) : 0);
+    const requestedPenaltyPaise = pPaise;
+    let maxRecoverablePenaltyPaise = 0;
+    let penaltyRecoveryMode = "wallet_debit";
     const cPaise = commissionPaise != null ? toPaise(commissionPaise) : (commissionAmount != null ? rupeesToPaise(commissionAmount) : 0);
     const oPaise = otherDeductionsPaise != null ? toPaise(otherDeductionsPaise) : (otherDeductions != null ? rupeesToPaise(otherDeductions) : 0);
 
-    if (pPaise > 0 && (!penaltyReason || !String(penaltyReason).trim())) {
-      return res.status(400).json({
-        success: false,
-        message: "Penalty reason is required when applying a penalty reduction.",
-      });
+    if (pPaise > 0) {
+      if (!penaltyCaseId || !isValidObjectId(penaltyCaseId)) {
+        return res.status(400).json({
+          success: false,
+          message: "Valid penaltyCaseId in applied state is required when applying a penalty deduction.",
+        });
+      }
+      const penaltyCase = await Report.findById(penaltyCaseId)
+        .select(
+          "technicianId penaltyStatus penaltyDuesPaise payoutRecoveryWithdrawalId"
+        )
+        .lean();
+      if (!penaltyCase) {
+        return res.status(404).json({ success: false, message: "Penalty case not found." });
+      }
+      if (penaltyCase.penaltyStatus !== "applied") {
+        return res.status(409).json({
+          success: false,
+          message: `Penalty case must be in 'applied' state (current: '${penaltyCase.penaltyStatus}').`,
+        });
+      }
+      if (String(penaltyCase.technicianId) !== String(existing.technicianId)) {
+        return res.status(403).json({
+          success: false,
+          message: "Penalty case does not belong to this technician.",
+        });
+      }
+      if (!penaltyReason || !String(penaltyReason).trim()) {
+        return res.status(400).json({
+          success: false,
+          message: "Penalty reason is required when applying a penalty reduction.",
+        });
+      }
+      if (
+        penaltyCase.payoutRecoveryWithdrawalId &&
+        String(penaltyCase.payoutRecoveryWithdrawalId) !== String(existing._id)
+      ) {
+        return res.status(409).json({
+          success: false,
+          message:
+            "This penalty case is already linked to another withdrawal recovery.",
+        });
+      }
+      maxRecoverablePenaltyPaise = toPaise(penaltyCase.penaltyDuesPaise || 0) || 0;
+      if (maxRecoverablePenaltyPaise <= 0) {
+        return res.status(409).json({
+          success: false,
+          message:
+            "This penalty has already been fully collected from the wallet. No dues remain to recover from a payout.",
+        });
+      }
+      if (pPaise > maxRecoverablePenaltyPaise) {
+        pPaise = maxRecoverablePenaltyPaise;
+      }
+      penaltyRecoveryMode = "dues_recovery";
+    }
+
+    if (oPaise > 0) {
+      if (!otherDeductionsReason || !String(otherDeductionsReason).trim()) {
+        return res.status(400).json({
+          success: false,
+          message: "A reason (otherDeductionsReason) is required for other deductions.",
+        });
+      }
+      const maxOtherPaise = Math.floor(requestedAmountPaise * 0.5);
+      if (oPaise > maxOtherPaise) {
+        return res.status(400).json({
+          success: false,
+          message: `Other deductions cannot exceed 50% of the requested withdrawal (max ₹${paiseToRupees(maxOtherPaise).toFixed(2)}).`,
+        });
+      }
     }
 
     if (pPaise + cPaise + oPaise > requestedAmountPaise) {
@@ -842,9 +915,12 @@ export const approveWithdrawal = async (req, res) => {
           adminNote: adminNote || "Approved by Admin",
           requestedAmountPaise,
           penaltyDeductionPaise: pPaise,
+          penaltyCaseId: pPaise > 0 ? penaltyCaseId : null,
           penaltyReason: penaltyReason ? String(penaltyReason).trim() : null,
+          penaltyRecoveryMode,
           commissionDeductionPaise: cPaise,
           otherDeductionsPaise: oPaise,
+          otherDeductionsReason: oPaise > 0 ? String(otherDeductionsReason).trim() : null,
           netPayoutAmountPaise: netPaise,
         },
       },
@@ -869,6 +945,9 @@ export const approveWithdrawal = async (req, res) => {
         status: "approved",
         requestedAmountPaise,
         penaltyDeductionPaise: pPaise,
+        requestedPenaltyPaise,
+        maxRecoverablePenaltyPaise,
+        penaltyRecoveryMode,
         penaltyReason,
         commissionDeductionPaise: cPaise,
         netPayoutAmountPaise: netPaise,
@@ -876,13 +955,20 @@ export const approveWithdrawal = async (req, res) => {
       reason: adminNote || null,
     });
 
+    const penaltyCapped =
+      requestedPenaltyPaise > 0 && pPaise !== requestedPenaltyPaise;
     res.json({
       success: true,
-      message: "Withdrawal approved successfully",
+      message: penaltyCapped
+        ? `Withdrawal approved. Penalty deduction capped to outstanding dues of ₹${paiseToRupees(pPaise).toFixed(2)}.`
+        : "Withdrawal approved successfully",
       result: {
         withdrawalId: withdrawal._id,
         requestedAmount: paiseToRupees(requestedAmountPaise),
         penaltyDeduction: paiseToRupees(pPaise),
+        penaltyDeductionPaise: pPaise,
+        maxRecoverablePaise: maxRecoverablePenaltyPaise,
+        penaltyRecoveryMode,
         penaltyReason: withdrawal.penaltyReason,
         commissionDeduction: paiseToRupees(cPaise),
         netPayoutAmount: paiseToRupees(netPaise),
@@ -968,12 +1054,12 @@ export const rejectWithdrawal = async (req, res) => {
         // H11: honor the guard — on a miss no funds moved, so skip the
         // credit row and surface the shortfall for human review.
         const moved = await TechnicianProfile.findOneAndUpdate(
-          { _id: updated.technicianId, reservedBalancePaise: { $gte: amountPaiseNum } },
+          { _id: updated.technicianId, inTransitPaise: { $gte: amountPaiseNum } },
           [
             {
               $set: {
                 availableBalancePaise: { $add: ["$availableBalancePaise", amountPaiseNum] },
-                reservedBalancePaise: { $subtract: ["$reservedBalancePaise", amountPaiseNum] },
+                inTransitPaise: { $subtract: ["$inTransitPaise", amountPaiseNum] },
                 walletVersion: { $add: [{ $ifNull: ["$walletVersion", 0] }, 1] },
               },
             },
@@ -1058,6 +1144,8 @@ export const rejectWithdrawal = async (req, res) => {
   }
 };
 
+
+
 /* ── Stage 1 manual-flow helpers ── */
 
 const UTR_RE = /^[A-Z0-9]{8,30}$/;
@@ -1070,7 +1158,7 @@ const normalizeUtr = (v) => String(v || "").trim().toUpperCase();
  * verified + fingerprint). Read-only; throws with .statusCode on failure.
  * Same semantics as the old automated engine gates, minus any mutation.
  */
-const assertManualPayable = async (technicianId) => {
+const assertManualPayable = async (technicianId, options = {}) => {
   if (await hasActivePayoutBlock(technicianId)) {
     const err = new Error(
       "Payout blocked: an open complaint is holding the retention reserve. Resolve the complaint first."
@@ -1087,9 +1175,11 @@ const assertManualPayable = async (technicianId) => {
     err.statusCode = 404;
     throw err;
   }
-  if ((techProfile.outstandingDuesPaise || 0) > 0) {
+  const outstandingDuesPaise = toPaise(techProfile.outstandingDuesPaise || 0) || 0;
+  const allowDuesRecoveryPaise = toPaise(options.allowDuesRecoveryPaise || 0) || 0;
+  if (outstandingDuesPaise > 0 && outstandingDuesPaise > allowDuesRecoveryPaise) {
     const err = new Error(
-      `Payout blocked: technician has outstanding dues of ₹${(techProfile.outstandingDuesPaise / 100).toFixed(2)}. Recover via earnings first.`
+      `Payout blocked: technician has outstanding dues of ₹${paiseToRupees(outstandingDuesPaise).toFixed(2)}. Recover via earnings first.`
     );
     err.statusCode = 409;
     throw err;
@@ -1152,7 +1242,7 @@ export const markWithdrawalPaid = async (req, res) => {
         message: "utr is required: 8-30 uppercase alphanumerics (bank UTR / UPI reference).",
       });
     }
-    const paymentMode = String(req.body?.paymentMode || "").trim().toUpperCase();
+    const paymentMode = String(req.body?.paymentMode || req.body?.payoutMode || "").trim().toUpperCase();
     if (!MANUAL_PAYOUT_MODES.includes(paymentMode)) {
       return res.status(400).json({
         success: false,
@@ -1213,30 +1303,32 @@ export const markWithdrawalPaid = async (req, res) => {
       });
     }
 
-    // Re-run gates at record time.
+    const penaltyRecoveryMode = existing.penaltyRecoveryMode || "wallet_debit";
+    const penaltyPaise = toPaise(existing.penaltyDeductionPaise || 0);
+    const allowDuesRecoveryPaise =
+      penaltyRecoveryMode === "dues_recovery" ? penaltyPaise : 0;
+
+    // Re-run gates at record time. Dues are allowed only when this approved
+    // withdrawal is explicitly recovering them from the payout.
     try {
-      await assertManualPayable(existing.technicianId);
+      await assertManualPayable(existing.technicianId, { allowDuesRecoveryPaise });
     } catch (gateErr) {
       return res.status(gateErr.statusCode || 422).json({ success: false, message: gateErr.message });
     }
 
-    // Optional maker-checker: approver cannot record the payment.
-    if (
-      process.env.MAKER_CHECKER_ENABLED === "true" &&
-      existing.approvedBy &&
-      String(existing.approvedBy) === String(req.user.userId)
-    ) {
-      return res.status(403).json({
-        success: false,
-        message: "Maker-checker is enabled: the admin who approved this withdrawal cannot mark it paid.",
-      });
-    }
+    // Separation of duties: maker/initiator and approver cannot execute mark-paid.
+    assertDistinctActors(
+      [
+        ["Executor", req.user.userId, "Approver", existing.approvedBy],
+        ["Executor", req.user.userId, "Maker", existing.origin === "admin_direct" ? existing.initiatedBy?.actorId : null],
+      ],
+      "Maker-checker violation: executor must be distinct from maker and approver"
+    );
 
     const grossPaise = toPaise(
       existing.requestedAmountPaise ?? existing.amountPaise ?? rupeesToPaise(existing.amount)
     );
     const commissionPaise = toPaise(existing.commissionDeductionPaise || 0);
-    const penaltyPaise = toPaise(existing.penaltyDeductionPaise || 0);
     const otherPaise = toPaise(existing.otherDeductionsPaise || 0);
     const netPaise = toPaise(existing.netPayoutAmountPaise ?? grossPaise - commissionPaise - penaltyPaise - otherPaise);
     if (grossPaise <= 0 || netPaise <= 0) {
@@ -1299,11 +1391,11 @@ export const markWithdrawalPaid = async (req, res) => {
       // Release the reserve (gross) + record lifetime withdrawn (net),
       // guarded so reserved never goes negative; bump walletVersion.
       const wallet = await TechnicianProfile.findOneAndUpdate(
-        { _id: existing.technicianId, reservedBalancePaise: { $gte: grossPaise } },
+        { _id: existing.technicianId, inTransitPaise: { $gte: grossPaise } },
         [
           {
             $set: {
-              reservedBalancePaise: { $subtract: ["$reservedBalancePaise", grossPaise] },
+              inTransitPaise: { $subtract: ["$inTransitPaise", grossPaise] },
               lifetimeWithdrawnPaise: { $add: [{ $ifNull: ["$lifetimeWithdrawnPaise", 0] }, netPaise] },
               walletVersion: { $add: [{ $ifNull: ["$walletVersion", 0] }, 1] },
             },
@@ -1319,7 +1411,63 @@ export const markWithdrawalPaid = async (req, res) => {
         throw err;
       }
 
-      if (penaltyPaise > 0) {
+      if (penaltyPaise > 0 && penaltyRecoveryMode === "dues_recovery") {
+        if (!existing.penaltyCaseId) {
+          const err = new Error(
+            "Penalty recovery withdrawal is missing its penalty case. Escalate to engineering."
+          );
+          err.statusCode = 409;
+          throw err;
+        }
+
+        const recoveredCase = await Report.findOneAndUpdate(
+          {
+            _id: existing.penaltyCaseId,
+            penaltyStatus: "applied",
+            penaltyDuesPaise: { $gte: penaltyPaise },
+            $or: [
+              { payoutRecoveryWithdrawalId: null },
+              { payoutRecoveryWithdrawalId: existing._id },
+            ],
+          },
+          {
+            $inc: {
+              penaltyDuesPaise: -penaltyPaise,
+              payoutRecoveredPaise: penaltyPaise,
+            },
+            $set: {
+              payoutRecoveryWithdrawalId: existing._id,
+              payoutRecoveredAt: new Date(),
+            },
+          },
+          { session, new: true }
+        );
+        if (!recoveredCase) {
+          const err = new Error(
+            "Penalty case dues changed or were already recovered. Refresh and retry."
+          );
+          err.statusCode = 409;
+          throw err;
+        }
+
+        const duesCleared = await TechnicianProfile.findOneAndUpdate(
+          {
+            _id: existing.technicianId,
+            outstandingDuesPaise: { $gte: penaltyPaise },
+          },
+          {
+            $inc: { outstandingDuesPaise: -penaltyPaise, walletVersion: 1 },
+          },
+          { session, new: true }
+        );
+        if (!duesCleared) {
+          const err = new Error(
+            "Technician outstanding dues are lower than the approved penalty recovery. Refresh and retry."
+          );
+          err.statusCode = 409;
+          throw err;
+        }
+      } else if (penaltyPaise > 0) {
         await WalletTransaction.create(
           [
             {
@@ -1377,6 +1525,10 @@ export const markWithdrawalPaid = async (req, res) => {
         status: "paid",
         grossPaise,
         netPaise,
+        penaltyPaise,
+        penaltyRecoveryMode,
+        penaltyRecoveredPaise:
+          penaltyRecoveryMode === "dues_recovery" ? penaltyPaise : 0,
         utr,
         paymentMode,
         paidAt: paidAt.toISOString(),
@@ -1452,6 +1604,192 @@ export const markWithdrawalPaid = async (req, res) => {
 };
 
 /**
+ * Re-pay a failed/reverted withdrawal: requires a second Owner/Finance_Approver
+ * distinct from `revertedBy`. Re-reserves `grossPaise` from availableBalancePaise
+ * into inTransitPaise and creates a replacement WithdrawalRequest in `approved` state.
+ */
+export const rePayFailedWithdrawal = async (req, res) => {
+  const session = await mongoose.startSession();
+  try {
+    ensureAdmin(req);
+    const { note } = req.body || {};
+    const existing = await WithdrawalRequest.findById(req.params.id).lean();
+    if (!existing) {
+      return res.status(404).json({ success: false, message: "Withdrawal request not found" });
+    }
+    if (existing.status !== "failed") {
+      return res.status(409).json({
+        success: false,
+        message: `Only failed/reverted withdrawals can be re-paid (current: '${existing.status}')`,
+      });
+    }
+
+    assertDistinctActors(
+      [["Re-pay Approver", req.user.userId, "Reverter", existing.revertedBy]],
+      "Second approval required: the actor who reverted the payment cannot approve re-pay"
+    );
+
+    const grossPaise = toPaise(
+      existing.requestedAmountPaise ?? existing.amountPaise ?? rupeesToPaise(existing.amount)
+    );
+    const netPaise = toPaise(existing.netPayoutAmountPaise ?? grossPaise);
+
+    let replacement = null;
+    await session.withTransaction(async () => {
+      const moved = await TechnicianProfile.findOneAndUpdate(
+        { _id: existing.technicianId, availableBalancePaise: { $gte: grossPaise } },
+        [
+          {
+            $set: {
+              availableBalancePaise: { $subtract: ["$availableBalancePaise", grossPaise] },
+              inTransitPaise: { $add: [{ $ifNull: ["$inTransitPaise", 0] }, grossPaise] },
+              walletVersion: { $add: [{ $ifNull: ["$walletVersion", 0] }, 1] },
+            },
+          },
+        ],
+        { session, new: true }
+      );
+      if (!moved) {
+        const err = new Error("Insufficient available balance to re-reserve payout");
+        err.statusCode = 409;
+        throw err;
+      }
+
+      const [created] = await WithdrawalRequest.create(
+        [
+          {
+            technicianId: existing.technicianId,
+            amount: paiseToRupees(grossPaise),
+            amountPaise: grossPaise,
+            requestedAmountPaise: grossPaise,
+            commissionDeductionPaise: existing.commissionDeductionPaise || 0,
+            penaltyDeductionPaise: existing.penaltyDeductionPaise || 0,
+            penaltyCaseId: existing.penaltyCaseId || null,
+            penaltyReason: existing.penaltyReason || null,
+            penaltyRecoveryMode: existing.penaltyRecoveryMode || "wallet_debit",
+            otherDeductionsPaise: existing.otherDeductionsPaise || 0,
+            otherDeductionsReason: existing.otherDeductionsReason || null,
+            netPayoutAmountPaise: netPaise,
+            origin: "admin_direct",
+            status: "approved",
+            approvedAt: new Date(),
+            approvedBy: req.user.userId,
+            replacesWithdrawalId: existing._id,
+            initiatedBy: { actorType: "admin", actorId: existing.revertedBy || req.user.userId },
+            adminNote: note || `Re-pay replacement for reverted withdrawal #${existing._id}`,
+          },
+        ],
+        { session }
+      );
+      replacement = created;
+
+      await WalletTransaction.create(
+        [
+          {
+            technicianId: existing.technicianId,
+            amountPaise: grossPaise,
+            amount: paiseToRupees(grossPaise),
+            type: "debit",
+            source: "withdraw",
+            withdrawalId: created._id,
+            idempotencyKey: `withdrawal:${created._id}`,
+            note: `Re-reserved for replacement payout #${created._id} (replacing #${existing._id})`,
+          },
+        ],
+        { session }
+      );
+    });
+
+    await writeAuditLog({
+      actor: req.user.userId,
+      actorRole: req.user.role,
+      action: "WITHDRAWAL_REPAY_APPROVED",
+      targetType: "WithdrawalRequest",
+      targetId: replacement._id,
+      after: { replacesWithdrawalId: existing._id, grossPaise, status: "approved" },
+      reason: note || null,
+    });
+
+    return res.status(201).json({
+      success: true,
+      message: "Replacement withdrawal approved and reserved. Transfer offline and mark paid with UTR.",
+      result: { withdrawal: replacement },
+    });
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({ success: false, message: error.message });
+  } finally {
+    session.endSession();
+  }
+};
+
+/**
+ * Release a failed/reverted withdrawal to available balance cleanly with a second approval.
+ * Moves any residual inTransitPaise back if still held, or finalizes the release audit state.
+ */
+export const releaseFailedWithdrawalToAvailable = async (req, res) => {
+  const session = await mongoose.startSession();
+  try {
+    ensureAdmin(req);
+    const { note } = req.body || {};
+    const existing = await WithdrawalRequest.findById(req.params.id).lean();
+    if (!existing) {
+      return res.status(404).json({ success: false, message: "Withdrawal request not found" });
+    }
+    if (existing.status !== "failed") {
+      return res.status(409).json({
+        success: false,
+        message: `Only failed/reverted withdrawals can be finalized as released (current: '${existing.status}')`,
+      });
+    }
+    if (existing.releasedAt) {
+      return res.status(200).json({
+        success: true,
+        message: "Withdrawal already released to available balance.",
+        result: { withdrawalId: existing._id, releasedAt: existing.releasedAt },
+      });
+    }
+
+    assertDistinctActors(
+      [["Release Approver", req.user.userId, "Reverter", existing.revertedBy]],
+      "Second approval required: the actor who reverted the payment cannot approve release-to-available"
+    );
+
+    const updated = await WithdrawalRequest.findOneAndUpdate(
+      { _id: existing._id, status: "failed", releasedAt: null },
+      {
+        $set: {
+          releasedAt: new Date(),
+          releasedBy: req.user.userId,
+          releaseApprovedBy: req.user.userId,
+          decisionNote: note || "Confirmed released to technician available balance",
+        },
+      },
+      { new: true }
+    );
+
+    await writeAuditLog({
+      actor: req.user.userId,
+      actorRole: req.user.role,
+      action: "WITHDRAWAL_RELEASED_TO_AVAILABLE",
+      targetType: "WithdrawalRequest",
+      targetId: existing._id,
+      after: { releasedAt: updated.releasedAt },
+      reason: note || null,
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "Failed withdrawal finalized as released to available balance.",
+      result: { withdrawal: updated },
+    });
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({ success: false, message: error.message });
+  } finally {
+    session.endSession();
+  }
+};
+
+/**
  * @desc  Revert a wrongly-recorded manual payment (bounced transfer or data
  *        entry error). paid -> failed (with REVERTED markers; no new status).
  *        Append-only: existing ledger/wallet rows are NEVER edited or deleted.
@@ -1509,6 +1847,7 @@ export const revertPaidWithdrawal = async (req, res) => {
     const netPaise = toPaise(existing.netPayoutAmountPaise ?? grossPaise);
     const commissionPaise = toPaise(existing.commissionDeductionPaise || 0);
     const penaltyPaise = toPaise(existing.penaltyDeductionPaise || 0);
+    const penaltyRecoveryMode = existing.penaltyRecoveryMode || "wallet_debit";
 
     const ip = req.ip || null;
     let reverted = null;
@@ -1579,7 +1918,57 @@ export const revertPaidWithdrawal = async (req, res) => {
           if (creditErr?.code !== 11000) throw creditErr;
         }
       }
-      if (penaltyPaise > 0) {
+      if (penaltyPaise > 0 && penaltyRecoveryMode === "dues_recovery") {
+        if (!existing.penaltyCaseId) {
+          const err = new Error(
+            "Penalty recovery withdrawal is missing its penalty case. Escalate to engineering."
+          );
+          err.statusCode = 409;
+          throw err;
+        }
+
+        const restoredCase = await Report.findOneAndUpdate(
+          {
+            _id: existing.penaltyCaseId,
+            penaltyStatus: "applied",
+            payoutRecoveryWithdrawalId: existing._id,
+            payoutRecoveredPaise: { $gte: penaltyPaise },
+          },
+          {
+            $inc: {
+              penaltyDuesPaise: penaltyPaise,
+              payoutRecoveredPaise: -penaltyPaise,
+            },
+            $set: {
+              payoutRecoveryWithdrawalId: null,
+              payoutRecoveredAt: null,
+            },
+          },
+          { session, new: true }
+        );
+        if (!restoredCase) {
+          const err = new Error(
+            "Penalty case recovery link is no longer valid. Reconcile this reversal manually."
+          );
+          err.statusCode = 409;
+          throw err;
+        }
+
+        const duesRestored = await TechnicianProfile.findOneAndUpdate(
+          { _id: existing.technicianId },
+          {
+            $inc: { outstandingDuesPaise: penaltyPaise, walletVersion: 1 },
+          },
+          { session, new: true }
+        );
+        if (!duesRestored) {
+          const err = new Error(
+            "Technician profile not found while restoring penalty dues."
+          );
+          err.statusCode = 404;
+          throw err;
+        }
+      } else if (penaltyPaise > 0) {
         try {
           await WalletTransaction.create(
             [
@@ -1626,7 +2015,14 @@ export const revertPaidWithdrawal = async (req, res) => {
       targetType: "WithdrawalRequest",
       targetId: reverted._id,
       before: { status: "paid", utr: existing.utr || null },
-      after: { status: "failed", reason, bankReturnUtr },
+      after: {
+        status: "failed",
+        reason,
+        bankReturnUtr,
+        penaltyRecoveryMode,
+        penaltyRestoredPaise:
+          penaltyRecoveryMode === "dues_recovery" ? penaltyPaise : 0,
+      },
       reason,
       metadata: { ip },
     });
@@ -1668,6 +2064,8 @@ export const revertPaidWithdrawal = async (req, res) => {
     session.endSession();
   }
 };
+
+
 
 
 /**
@@ -2003,13 +2401,14 @@ export const adminManualPayoutToTechnician = async (req, res) => {
       0,
       toPaise(autoConfig.minimumMaintenancePaise ?? 0)
     );
-    const availablePaise = toPaise(tech.availableBalancePaise ?? 0);
-    const maxWithdrawablePaise = Math.max(0, availablePaise - maintenanceFloorPaise);
+    const { availablePaise, lienPaise, withdrawablePaise: maxWithdrawablePaise } = getTechnicianWithdrawableSummary(tech, maintenanceFloorPaise);
     if (amountPaiseNum > maxWithdrawablePaise) {
       return res.status(400).json({
         success: false,
         message:
-          maintenanceFloorPaise > 0
+          lienPaise > 0
+            ? `Amount exceeds the withdrawable balance of ₹${paiseToRupees(maxWithdrawablePaise).toFixed(2)} (₹${paiseToRupees(lienPaise).toFixed(2)} held as dispute lien).`
+            : maintenanceFloorPaise > 0
             ? `Amount exceeds the withdrawable balance of ₹${paiseToRupees(maxWithdrawablePaise).toFixed(2)} (maintenance floor ₹${paiseToRupees(maintenanceFloorPaise).toFixed(2)} must remain).`
             : `Amount exceeds the available balance of ₹${paiseToRupees(maxWithdrawablePaise).toFixed(2)}.`,
       });
@@ -2059,7 +2458,7 @@ export const adminManualPayoutToTechnician = async (req, res) => {
             {
               $set: {
                 availableBalancePaise: { $subtract: ["$availableBalancePaise", amountPaiseNum] },
-                reservedBalancePaise: { $add: ["$reservedBalancePaise", amountPaiseNum] },
+                inTransitPaise: { $add: ["$inTransitPaise", amountPaiseNum] },
                 walletVersion: { $add: [{ $ifNull: ["$walletVersion", 0] }, 1] },
               },
             },
@@ -2171,6 +2570,8 @@ export const adminManualPayoutToTechnician = async (req, res) => {
     session.endSession();
   }
 };
+
+
 
 /**
  * 🛠️ Admin resolution of a legacy `manual_review` payout. Nothing runs
@@ -2466,7 +2867,7 @@ export const getTechnicianWalletOverview = async (req, res) => {
     }
 
     const tech = await TechnicianProfile.findById(technicianId)
-      .select("userId availableBalancePaise reservedBalancePaise reserveBalancePaise outstandingDuesPaise lifetimeEarnedPaise lifetimeWithdrawnPaise walletVersion payoutBlocked payoutBlockedReason payoutSettings workStatus status")
+      .select("userId availableBalancePaise inTransitPaise reserveBalancePaise lienPaise outstandingDuesPaise lifetimeEarnedPaise lifetimeWithdrawnPaise walletVersion payoutBlocked payoutBlockedReason payoutSettings workStatus status")
       .populate({ path: "userId", select: "fname lname mobileNumber email status" })
       .lean();
     if (!tech) {
@@ -2507,8 +2908,7 @@ export const getTechnicianWalletOverview = async (req, res) => {
       toPaise(autoConfig.minWithdrawalAmountPaise ?? 0)
     );
     const maximumWithdrawalAmountPaise = toPaise(autoConfig.maxWithdrawalAmountPaise);
-    const availablePaise = toPaise(tech.availableBalancePaise ?? 0);
-    const maxWithdrawablePaise = Math.max(0, availablePaise - maintenanceFloorPaise);
+    const { availablePaise, lienPaise, withdrawablePaise: maxWithdrawablePaise } = getTechnicianWithdrawableSummary(tech, maintenanceFloorPaise);
 
     return res.json({
       success: true,
@@ -2521,8 +2921,10 @@ export const getTechnicianWalletOverview = async (req, res) => {
         },
         wallet: {
           availableBalancePaise: availablePaise,
-          reservedBalancePaise: toPaise(tech.reservedBalancePaise ?? 0),
+          inTransitPaise: toPaise(tech.inTransitPaise ?? 0),
           reserveBalancePaise: toPaise(tech.reserveBalancePaise ?? 0),
+          lienPaise,
+          withdrawablePaise: maxWithdrawablePaise,
           outstandingDuesPaise: toPaise(tech.outstandingDuesPaise ?? 0),
           lifetimeEarnedPaise: toPaise(tech.lifetimeEarnedPaise ?? 0),
           lifetimeWithdrawnPaise: toPaise(tech.lifetimeWithdrawnPaise ?? 0),

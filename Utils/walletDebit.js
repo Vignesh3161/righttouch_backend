@@ -60,15 +60,17 @@ export const atomicWalletDebit = async ({
   amountPaise,
   reason = "debit",
   idempotencyKey,
+  source = "refund",
+  bookingId = null,
   session = null,
   allowDues = true,
 }) => {
   const total = Math.max(Math.round(amountPaise || 0), 0);
-  if (total === 0) return { reserve: 0, available: 0, dues: 0 };
+  if (total === 0) return { reserve: 0, available: 0, dues: 0, transactionIds: [] };
   const opts = session ? { session } : {};
 
   const profileExists = await TechnicianProfile.exists({ _id: technicianId });
-  if (!profileExists) return { reserve: 0, available: 0, dues: 0 };
+  if (!profileExists) return { reserve: 0, available: 0, dues: 0, transactionIds: [] };
 
   let remaining = total;
   const reserveTaken = await claimBucket(technicianId, "reserveBalancePaise", remaining, opts);
@@ -93,21 +95,24 @@ export const atomicWalletDebit = async ({
 
   const rows = [];
   if (reserveTaken > 0)
-    rows.push({ technicianId, amountPaise: reserveTaken, type: "debit", source: "refund", idempotencyKey: `${idempotencyKey}:reserve`, note: `${reason} (reserve)` });
+    rows.push({ technicianId, bookingId, amountPaise: reserveTaken, type: "debit", source, idempotencyKey: `${idempotencyKey}:reserve`, note: `${reason} (reserve)` });
   if (availableTaken > 0)
-    rows.push({ technicianId, amountPaise: availableTaken, type: "debit", source: "refund", idempotencyKey: `${idempotencyKey}:available`, note: `${reason} (available)` });
+    rows.push({ technicianId, bookingId, amountPaise: availableTaken, type: "debit", source, idempotencyKey: `${idempotencyKey}:available`, note: `${reason} (available)` });
   if (duesTaken > 0)
-    rows.push({ technicianId, amountPaise: duesTaken, type: "debit", source: "refund", idempotencyKey: `${idempotencyKey}:dues`, note: `${reason} (dues)` });
+    rows.push({ technicianId, bookingId, amountPaise: duesTaken, type: "debit", source, idempotencyKey: `${idempotencyKey}:dues`, note: `${reason} (dues)` });
 
+  const transactionIds = [];
   for (const r of rows) {
     try {
-      await WalletTransaction.create([{ ...r, amount: null }], opts);
+      const created = await WalletTransaction.create([{ ...r, amount: null }], opts);
+      const doc = Array.isArray(created) ? created[0] : created;
+      if (doc?._id) transactionIds.push(doc._id);
     } catch (e) {
       if (e?.code !== 11000) throw e; // idempotent — duplicate key => already recorded
     }
   }
 
-  return { reserve: reserveTaken, available: availableTaken, dues: duesTaken };
+  return { reserve: reserveTaken, available: availableTaken, dues: duesTaken, transactionIds };
 };
 
 /**

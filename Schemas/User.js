@@ -4,7 +4,7 @@ const userSchema = new mongoose.Schema(
   {
     role: {
       type: String,
-      enum: ["Customer", "Technician", "Owner", "Admin"],
+      enum: ["Customer", "Technician", "Owner", "Admin", "Finance_Approver", "finance_approver"],
       required: true,
       index: true,
     },
@@ -104,6 +104,11 @@ const userSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+    customerDuesPaise: { type: Number, default: 0, min: 0 },
+    strikeCount: { type: Number, default: 0, min: 0 },
+    bookingBlocked: { type: Boolean, default: false },
+    bookingBlockedReason: { type: String, default: null },
+
     privacyPolicyAt: {
       type: Date,
       default: null,

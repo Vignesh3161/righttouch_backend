@@ -32,6 +32,18 @@ const rewardPolicySchema = new mongoose.Schema(
     maxCoinsPerBooking: { type: Number, default: null, min: 1 },
     expiryMonths: { type: Number, default: 12, min: 1, max: 60 },
     notes: { type: String, trim: true, default: null },
+    // Service-level Rewards Eligibility Setup
+    serviceEligibilityMode: {
+      type: String,
+      enum: ["ALL", "SELECTED", "EXCLUDED"],
+      default: "ALL",
+    },
+    applicableServiceIds: [
+      { type: mongoose.Schema.Types.ObjectId, ref: "Service" },
+    ],
+    excludedServiceIds: [
+      { type: mongoose.Schema.Types.ObjectId, ref: "Service" },
+    ],
     // Technician Rewards Configuration
     technicianRewards: {
       enabled: { type: Boolean, default: true },

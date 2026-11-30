@@ -46,7 +46,7 @@ const refundSchema = new mongoose.Schema(
     gstRecoverable: { type: Boolean, default: false },
     creditNoteId: { type: mongoose.Schema.Types.ObjectId, ref: "CreditNote", default: null },
 
-    rail: { type: String, enum: ["razorpay_reverse", "razorpayx_payout"], default: "razorpay_reverse" },
+    rail: { type: String, enum: ["razorpay_reverse", "manual_bank"], default: "razorpay_reverse" },
     speed: { type: String, enum: ["normal", "optimum"], default: "normal" },
     providerRefundId: { type: String, default: null },
     providerStatus: { type: String, default: null },
@@ -54,6 +54,11 @@ const refundSchema = new mongoose.Schema(
     status: {
       type: String,
       enum: [
+        "draft",
+        "verified",
+        "approved",
+        "executing",
+        "rejected",
         "pending_execution",
         "initiated",
         "processed",
@@ -62,9 +67,19 @@ const refundSchema = new mongoose.Schema(
         "manual_review",
         "unrefundable_source",
       ],
-      default: "pending_execution",
+      default: "draft",
       required: true,
     },
+
+    verifiedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+    verifiedAt: { type: Date, default: null },
+    approvedAt: { type: Date, default: null },
+    executedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+    rejectedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+    rejectedAt: { type: Date, default: null },
+    rejectionReason: { type: String, default: null },
+    sideEffectsApplied: { type: Boolean, default: false },
+    approvalRequestId: { type: mongoose.Schema.Types.ObjectId, ref: "ApprovalRequest", default: null },
 
     attempts: { type: Number, default: 0 },
     lastError: { type: String, default: null },

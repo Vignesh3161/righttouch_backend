@@ -1,23 +1,31 @@
-import mongoose from "mongoose";
-
 import Refund from "../Schemas/Refund.js";
-import Payment from "../Schemas/Payment.js";
 import CustomerRefundPayout from "../Schemas/CustomerRefundPayout.js";
 import RefundOutbox from "../Schemas/RefundOutbox.js";
+import ApprovalRequest from "../Schemas/ApprovalRequest.js";
 import { getRefundPolicy } from "../Utils/refundPolicy.js";
 import {
   previewRefund,
   createRefund,
+  verifyRefund,
   approveRefund,
+  rejectRefund,
+  queueRefundExecution,
+  executeManualCustomerPayout,
   retryRefund,
 } from "../Utils/refundEngine.js";
 import { writeAuditLog } from "../Utils/audit.js";
-
+import { assertDistinctActors } from "../Middleware/separationOfDuties.js";
 import { ok, fail } from "../Utils/apiResponse.js";
 
-const requireAdmin = (req, res) => {
-  if (!["Admin", "Owner"].includes(req.user?.role)) {
-    fail(res, 403, "Admin/Owner access only");
+const isFinanceStaff = (role) =>
+  ["admin", "owner", "finance_approver"].includes(String(role || "").toLowerCase());
+
+const isApproverStaff = (role) =>
+  ["owner", "finance_approver"].includes(String(role || "").toLowerCase());
+
+const requireStaff = (req, res) => {
+  if (!isFinanceStaff(req.user?.role)) {
+    fail(res, 403, "Admin/Owner/Finance Approver access only");
     return false;
   }
   return true;
@@ -25,6 +33,7 @@ const requireAdmin = (req, res) => {
 
 export const adminPreviewRefund = async (req, res) => {
   try {
+    if (!requireStaff(req, res)) return;
     const preview = await previewRefund(req.body);
     return ok(res, 200, "Refund preview", { preview });
   } catch (e) {
@@ -34,7 +43,7 @@ export const adminPreviewRefund = async (req, res) => {
 
 export const adminCreateRefund = async (req, res) => {
   try {
-    if (!requireAdmin(req, res)) return;
+    if (!requireStaff(req, res)) return;
     const {
       paymentId,
       requestedPaise,
@@ -45,7 +54,7 @@ export const adminCreateRefund = async (req, res) => {
       speed = "normal",
       reportId = null,
       confirmNetRefundPaise,
-      approvedBy = null,
+      note = null,
     } = req.body;
 
     if (!paymentId || !reason) return fail(res, 400, "paymentId and reason are required");
@@ -71,30 +80,7 @@ export const adminCreateRefund = async (req, res) => {
       return fail(res, 409, "AMOUNT_CHANGED", { serverNetRefundPaise: serverNet });
     }
 
-    // H9: request dedupe — clients SHOULD send Idempotency-Key; duplicate
-    // deliveries with the same key return the original refund.
     const requestIdem = req.get("Idempotency-Key") || req.body.idempotencyKey || null;
-
-    const policy = await getRefundPolicy();
-    if (serverNet > policy.REFUND_DUAL_APPROVAL_ABOVE_PAISE && !approvedBy) {
-      const awaiting = await createRefund({
-        paymentId,
-        requestedPaise,
-        reason,
-        faultParty,
-        materialCostPaise,
-        sharePct,
-        speed,
-        reportId,
-        initiatedBy: req.user.userId,
-        idempotencyKey: requestIdem,
-      }).catch((e) => {
-        if (e.code === "DUAL_APPROVAL_REQUIRED") return null;
-        throw e;
-      });
-      if (!awaiting) return fail(res, 428, "DUAL_APPROVAL_REQUIRED", { policyAbovePaise: policy.REFUND_DUAL_APPROVAL_ABOVE_PAISE });
-      return ok(res, 428, "Refund created, awaiting second-admin approval", { refund: awaiting, serverNetRefundPaise: serverNet });
-    }
 
     const refund = await createRefund({
       paymentId,
@@ -106,10 +92,31 @@ export const adminCreateRefund = async (req, res) => {
       speed,
       reportId,
       initiatedBy: req.user.userId,
-      approvedBy,
+      actorRole: req.user.role,
+      note,
       idempotencyKey: requestIdem,
     });
-    return ok(res, 201, "Refund authorised", { refund, serverNetRefundPaise: serverNet });
+
+    const policy = await getRefundPolicy();
+    return ok(res, 201, "Refund draft created — awaiting verification and approval", {
+      refund,
+      serverNetRefundPaise: serverNet,
+      requiresDualApproval: serverNet > policy.REFUND_DUAL_APPROVAL_ABOVE_PAISE,
+    });
+  } catch (e) {
+    return fail(res, e.statusCode || 500, e.message);
+  }
+};
+
+export const adminVerifyRefund = async (req, res) => {
+  try {
+    if (!requireStaff(req, res)) return;
+    const { note } = req.body || {};
+    const refund = await verifyRefund(req.params.id, req.user.userId, {
+      note,
+      actorRole: req.user.role,
+    });
+    return ok(res, 200, "Refund verified — ready for approval", { refund });
   } catch (e) {
     return fail(res, e.statusCode || 500, e.message);
   }
@@ -117,9 +124,43 @@ export const adminCreateRefund = async (req, res) => {
 
 export const adminApproveRefund = async (req, res) => {
   try {
-    if (!requireAdmin(req, res)) return;
-    const refund = await approveRefund(req.params.id, req.body.approvedBy || req.user.userId);
-    return ok(res, 200, "Refund approved and queued for execution", { refund });
+    if (!requireStaff(req, res)) return;
+    const { note } = req.body || {};
+    const refund = await approveRefund(req.params.id, req.user.userId, {
+      note,
+      actorRole: req.user.role,
+    });
+    return ok(res, 200, "Refund approved (side effects applied) — ready for execution click", { refund });
+  } catch (e) {
+    return fail(res, e.statusCode || 500, e.message);
+  }
+};
+
+export const adminRejectRefund = async (req, res) => {
+  try {
+    if (!requireStaff(req, res)) return;
+    const { reason } = req.body || {};
+    const refund = await rejectRefund(req.params.id, req.user.userId, {
+      reason,
+      actorRole: req.user.role,
+    });
+    return ok(res, 200, "Refund rejected", { refund });
+  } catch (e) {
+    return fail(res, e.statusCode || 500, e.message);
+  }
+};
+
+export const adminExecuteRefund = async (req, res) => {
+  try {
+    if (!isApproverStaff(req.user?.role)) {
+      return fail(res, 403, "Owner or Finance Approver access required to execute refunds");
+    }
+    const { note } = req.body || {};
+    const refund = await queueRefundExecution(req.params.id, req.user.userId, {
+      note,
+      actorRole: req.user.role,
+    });
+    return ok(res, 200, "Refund queued for gateway execution", { refund });
   } catch (e) {
     return fail(res, e.statusCode || 500, e.message);
   }
@@ -127,7 +168,9 @@ export const adminApproveRefund = async (req, res) => {
 
 export const adminRetryRefund = async (req, res) => {
   try {
-    if (!requireAdmin(req, res)) return;
+    if (!isApproverStaff(req.user?.role)) {
+      return fail(res, 403, "Owner or Finance Approver access required");
+    }
     const refund = await retryRefund(req.params.id, req.user.userId);
     return ok(res, 200, "Refund re-queued", { refund });
   } catch (e) {
@@ -137,6 +180,7 @@ export const adminRetryRefund = async (req, res) => {
 
 export const adminListRefunds = async (req, res) => {
   try {
+    if (!requireStaff(req, res)) return;
     const { status } = req.query;
     const q = status ? { status } : {};
     const refunds = await Refund.find(q)
@@ -156,19 +200,18 @@ export const adminListRefunds = async (req, res) => {
 
 export const adminCreateCustomerPayoutRefund = async (req, res) => {
   try {
-    if (!requireAdmin(req, res)) return;
+    if (!requireStaff(req, res)) return;
     const { refundId, destination } = req.body;
     if (!refundId || !destination) return fail(res, 400, "refundId and destination are required");
 
     const refund = await Refund.findById(refundId);
     if (!refund) return fail(res, 404, "Refund not found");
-    if (refund.rail === "razorpayx_payout") {
-      return fail(res, 409, "Customer payout refund already created");
+    if (!["approved", "failed", "manual_review", "unrefundable_source"].includes(refund.status)) {
+      return fail(res, 409, `Refund must be approved before switching to manual_bank rail (current: ${refund.status})`);
     }
-    // H9 Option A (single rail): the razorpay_reverse outbox must be
-    // provably unsubmitted before parking it. If the reverse may already
-    // have reached the provider, STOP — reconcile first, never double-pay.
-    // Reservation + clawback are KEPT (customer is still owed the money).
+    if (refund.rail === "manual_bank") {
+      return fail(res, 409, "Customer manual bank payout refund already created");
+    }
     if (refund.providerRefundId) {
       await writeAuditLog({
         action: "CUSTOMER_REFUND_PAYOUT_BLOCKED",
@@ -180,7 +223,7 @@ export const adminCreateCustomerPayoutRefund = async (req, res) => {
       });
       return fail(res, 409, "RAIL_AUTHORITY_AMBIGUOUS", {
         code: "RAIL_AUTHORITY_AMBIGUOUS",
-        detail: "Reverse refund already submitted to provider — reconcile provider status before creating a payout rail refund",
+        detail: "Reverse refund already submitted to provider — reconcile provider status before creating a manual_bank payout refund",
         providerRefundId: refund.providerRefundId,
       });
     }
@@ -196,7 +239,7 @@ export const adminCreateCustomerPayoutRefund = async (req, res) => {
       });
       return fail(res, 409, "RAIL_AUTHORITY_AMBIGUOUS", {
         code: "RAIL_AUTHORITY_AMBIGUOUS",
-        detail: `Reverse outbox is '${reverseOutbox.status}' — reconcile provider status before creating a payout rail refund`,
+        detail: `Reverse outbox is '${reverseOutbox.status}' — reconcile provider status before creating a manual_bank payout refund`,
         outboxStatus: reverseOutbox.status,
       });
     }
@@ -216,20 +259,29 @@ export const adminCreateCustomerPayoutRefund = async (req, res) => {
       amountPaise: refund.netRefundPaise,
       destination,
       nameMatch,
+      rail: "manual_bank",
       status: "pending_approval",
       idempotencyKey: `crp:${refundId}`,
     });
 
-    await Refund.updateOne({ _id: refund._id }, { $set: { rail: "razorpayx_payout", status: "manual_review" } });
-    // H9 Option A: park the unclaimed reverse outbox (new → failed with
-    // reason) so the worker can never charge the provider on the old rail.
-    // Done AFTER the rail flip decision, only for provably-unsubmitted rows.
+    await Refund.updateOne({ _id: refund._id }, { $set: { rail: "manual_bank", status: "manual_review" } });
     if (reverseOutbox && reverseOutbox.status === "new") {
       await RefundOutbox.updateOne(
         { _id: reverseOutbox._id, status: "new" },
-        { $set: { status: "failed", lastError: "parked: superseded by razorpayx_payout rail" } }
+        { $set: { status: "failed", lastError: "parked: superseded by manual_bank rail" } }
       );
     }
+
+    await ApprovalRequest.create({
+      type: "customer_payout",
+      entityType: "CustomerRefundPayout",
+      entityId: payout._id,
+      amountPaise: payout.amountPaise,
+      requestedBy: req.user.userId,
+      status: "pending",
+      requiresDualApproval: true,
+      decisions: [{ step: "request", actorId: req.user.userId, actorRole: req.user.role, at: new Date() }],
+    });
 
     await writeAuditLog({
       action: "CUSTOMER_REFUND_PAYOUT_CREATED",
@@ -237,10 +289,82 @@ export const adminCreateCustomerPayoutRefund = async (req, res) => {
       targetId: payout._id,
       actor: req.user.userId,
       actorRole: req.user.role,
-      after: { refundId, amountPaise: payout.amountPaise, nameMatch },
+      after: { refundId, amountPaise: payout.amountPaise, nameMatch, rail: "manual_bank" },
     });
 
-    return ok(res, 201, "Customer refund payout pending approval", { payout });
+    return ok(res, 201, "Customer manual bank refund payout pending approval", { payout });
+  } catch (e) {
+    return fail(res, e.statusCode || 500, e.message);
+  }
+};
+
+export const adminApproveCustomerPayoutRefund = async (req, res) => {
+  try {
+    if (!isApproverStaff(req.user?.role)) {
+      return fail(res, 403, "Owner or Finance Approver access required");
+    }
+    const payout = await CustomerRefundPayout.findById(req.params.payoutId);
+    if (!payout) return fail(res, 404, "Customer refund payout not found");
+    if (payout.status !== "pending_approval") {
+      return fail(res, 409, `Cannot approve payout in status '${payout.status}'`);
+    }
+
+    const reqDoc = await ApprovalRequest.findOne({
+      entityType: "CustomerRefundPayout",
+      entityId: payout._id,
+    });
+    if (reqDoc?.requestedBy) {
+      assertDistinctActors(
+        [["Approver", req.user.userId, "Requester", reqDoc.requestedBy]],
+        "Approver cannot be the same user who created the payout request"
+      );
+    }
+
+    payout.status = "approved";
+    payout.approvedBy = req.user.userId;
+    if (!payout.dualApprovedBy.includes(req.user.userId)) {
+      payout.dualApprovedBy.push(req.user.userId);
+    }
+    await payout.save();
+
+    if (reqDoc) {
+      reqDoc.status = "approved";
+      reqDoc.approvedBy = req.user.userId;
+      reqDoc.decisions.push({ step: "approve", actorId: req.user.userId, actorRole: req.user.role, at: new Date() });
+      await reqDoc.save();
+    }
+
+    await writeAuditLog({
+      action: "CUSTOMER_REFUND_PAYOUT_APPROVED",
+      targetType: "CustomerRefundPayout",
+      targetId: payout._id,
+      actor: req.user.userId,
+      actorRole: req.user.role,
+      after: { status: "approved" },
+    });
+
+    return ok(res, 200, "Customer manual bank refund approved for UTR execution", { payout });
+  } catch (e) {
+    return fail(res, e.statusCode || 500, e.message);
+  }
+};
+
+export const adminExecuteCustomerPayoutRefund = async (req, res) => {
+  try {
+    if (!isApproverStaff(req.user?.role)) {
+      return fail(res, 403, "Owner or Finance Approver access required");
+    }
+    const { utr, payoutMode = "NEFT", proofUrl, note } = req.body || {};
+    const payout = await executeManualCustomerPayout({
+      payoutId: req.params.payoutId,
+      utr,
+      payoutMode,
+      proofUrl,
+      executedBy: req.user.userId,
+      actorRole: req.user.role,
+      note,
+    });
+    return ok(res, 200, "Customer manual bank refund marked paid", { payout });
   } catch (e) {
     return fail(res, e.statusCode || 500, e.message);
   }

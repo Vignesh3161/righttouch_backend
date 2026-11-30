@@ -8,7 +8,11 @@ import { resolveOperationalCityFromCoordinates } from "./technicianMatching.js";
 import { evaluateTechnicianEligibility } from "../Services/technicianEligibilityService.js";
 import { getGpsState } from "./locationConfig.js";
 import { bookingDeadlineFilter } from "./bookingStatus.js";
-import { buildJobScheduleFields, resolveBookingJobLocation } from "./jobPayload.js";
+import {
+    buildJobScheduleFields,
+    buildTechnicianMoneyFields,
+    resolveBookingJobLocation,
+} from "./jobPayload.js";
 
 /**
  * Internal logic to fetch jobs for a technician (shared by Controller and Socket)
@@ -194,7 +198,7 @@ export const fetchTechnicianJobsInternal = async (technicianProfileId) => {
             jobRadiusKm: Number((eligibility.details.effectiveRadiusMeters / 1000).toFixed(1)),
             maxRadiusKm: Number((eligibility.details.effectiveRadiusMeters / 1000).toFixed(1)),
             maxAllowedMeters: eligibility.details.effectiveRadiusMeters,
-            technicianAmount: booking.serviceId?.technicianAmount || booking.technicianAmount || 0,
+            ...buildTechnicianMoneyFields(booking),
             service: booking.serviceId || null,
             faultProblem: booking.faultProblem,
             createdAt: booking.createdAt,

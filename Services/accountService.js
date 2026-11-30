@@ -60,12 +60,12 @@ export const deleteMyAccountInternal = async ({ userId, tokenRole }) => {
 
       if (user.role === "Technician") {
         const techProfile = await TechnicianProfile.findOne({ userId })
-          .select("_id availableBalancePaise walletBalance reservedBalancePaise reserveBalancePaise outstandingDuesPaise")
+          .select("_id availableBalancePaise walletBalance inTransitPaise reserveBalancePaise outstandingDuesPaise")
           .session(session);
 
         if (techProfile) {
           const availablePaise = Number(techProfile.availableBalancePaise) || (Number(techProfile.walletBalance) || 0) * 100 || 0;
-          const reservedPaise = Number(techProfile.reservedBalancePaise) || 0;
+          const reservedPaise = Number(techProfile.inTransitPaise) || 0;
           const reservePaise = Number(techProfile.reserveBalancePaise) || 0;
           const totalActiveBalancePaise = availablePaise + reservedPaise + reservePaise;
 
@@ -179,12 +179,12 @@ export const deleteUserByIdInternal = async ({ adminUser, targetUserId }) => {
 
       if (user.role === "Technician") {
         const techProfile = await TechnicianProfile.findOne({ userId: targetUserId })
-          .select("_id availableBalancePaise walletBalance reservedBalancePaise reserveBalancePaise outstandingDuesPaise")
+          .select("_id availableBalancePaise walletBalance inTransitPaise reserveBalancePaise outstandingDuesPaise")
           .session(session);
 
         if (techProfile) {
           const availablePaise = Number(techProfile.availableBalancePaise) || (Number(techProfile.walletBalance) || 0) * 100 || 0;
-          const reservedPaise = Number(techProfile.reservedBalancePaise) || 0;
+          const reservedPaise = Number(techProfile.inTransitPaise) || 0;
           const reservePaise = Number(techProfile.reserveBalancePaise) || 0;
           const totalActiveBalancePaise = availablePaise + reservedPaise + reservePaise;
 

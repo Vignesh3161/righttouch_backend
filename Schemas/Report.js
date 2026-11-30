@@ -32,7 +32,43 @@ const reportSchema = new mongoose.Schema(
     customerId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
-      required: true,
+      required: false,
+      default: null,
+    },
+
+    reporterType: {
+      type: String,
+      enum: ["customer", "technician", "admin"],
+      default: "customer",
+      index: true,
+    },
+    reporterId: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null,
+      index: true,
+    },
+    againstType: {
+      type: String,
+      enum: ["technician", "customer", "platform"],
+      default: "technician",
+    },
+    againstId: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null,
+    },
+    stageAtEvent: {
+      type: String,
+      enum: [
+        "pre_assignment",
+        "assigned",
+        "en_route",
+        "arrived",
+        "in_progress",
+        "completed",
+        "post_completion",
+        null,
+      ],
+      default: null,
     },
 
     complaint: {
@@ -41,6 +77,7 @@ const reportSchema = new mongoose.Schema(
     },
 
     image: String,
+    customerEvidence: { type: [String], default: [] },
 
     status: {
       type: String,
@@ -54,8 +91,18 @@ const reportSchema = new mongoose.Schema(
       ],
       default: "open",
     },
+    subStatus: {
+      type: String,
+      enum: ["none", "pending_approval", "awaiting_info", null],
+      default: "none",
+    },
+    resolutionType: {
+      type: String,
+      enum: ["refunded", "no_refund", "rejected", "expired", null],
+      default: null,
+    },
 
-    // Kind of complaint — drives Class A (automatic) vs Class B (adjudication).
+    // Kind of complaint — drives Class A (pre-filled) vs Class B (adjudication) vs Class C (conduct/safety).
     category: {
       type: String,
       enum: [
@@ -66,10 +113,36 @@ const reportSchema = new mongoose.Schema(
         "goodwill",
         "product_issue",
         "post_completion_cancellation",
+        "technician_no_show",
+        "technician_cancelled_late",
+        "overcharge",
+        "duplicate_payment",
+        "customer_no_show",
+        "customer_late_cancellation",
+        "customer_misconduct",
+        "unsafe_site",
+        "customer_payment_dispute",
+        "false_complaint_flag",
         "other",
       ],
       default: "quality_dispute",
     },
+
+    recommendedOutcome: { type: mongoose.Schema.Types.Mixed, default: null },
+    assignedAdminId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+      index: true,
+    },
+    internalNotes: [
+      {
+        note: { type: String, required: true },
+        addedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+        addedByRole: { type: String, default: "Admin" },
+        createdAt: { type: Date, default: Date.now },
+      },
+    ],
 
     refundId: {
       type: mongoose.Schema.Types.ObjectId,
@@ -87,23 +160,31 @@ const reportSchema = new mongoose.Schema(
 
     resolutionNote: { type: String, default: null },
 
-    // Financial resolution adjustments (Refund / Penalty amounts in INR & Fault allocation)
+    // Financial resolution adjustments (canonical integer paise + legacy INR alias)
+    refundAmountPaise: { type: Number, default: 0, min: 0 },
+    penaltyAmountPaise: { type: Number, default: 0, min: 0 },
     refundAmount: { type: Number, default: 0 },
     penaltyAmount: { type: Number, default: 0 },
     faultParty: {
       type: String,
-      enum: ["technician", "customer", "company", null],
+      enum: ["technician", "customer", "company", "platform", null],
       default: null,
     },
 
-    // Post-completion cancellation penalty lifecycle. Kept separate from the
-    // complaint status so Admin investigation and Owner financial approval
-    // remain independently auditable.
+    // Penalty lifecycle. Kept separate from complaint status so Admin investigation
+    // and Owner financial approval remain independently auditable.
     penaltyPolicy: {
       type: String,
-      enum: ["post_completion_cancellation", null],
       default: null,
     },
+    penaltyPolicyId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "PenaltyPolicy",
+      default: null,
+    },
+    compensationPaise: { type: Number, default: 0, min: 0 },
+    compensationCredited: { type: Boolean, default: false },
+    customerDuesAddedPaise: { type: Number, default: 0, min: 0 },
     penaltyStatus: {
       type: String,
       enum: [
@@ -131,6 +212,13 @@ const reportSchema = new mongoose.Schema(
       ref: "WalletTransaction",
       default: null,
     },
+    payoutRecoveryWithdrawalId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "WithdrawalRequest",
+      default: null,
+    },
+    payoutRecoveredPaise: { type: Number, default: 0, min: 0 },
+    payoutRecoveredAt: { type: Date, default: null },
     penaltyRecommendedBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
@@ -188,13 +276,37 @@ const reportSchema = new mongoose.Schema(
     withdrawnAt: { type: Date, default: null },
     withdrawalReason: { type: String, default: null },
 
-    // SLA deadline for admin response (complaintSlaCron escalates past this).
+    // SLA deadline for admin response (complaintSlaEscalation monitors past this).
     slaDeadline: { type: Date, default: null },
     slaBreached: { type: Boolean, default: false },
+    slaBreachedAt: { type: Date, default: null },
+    slaEscalatedAt: { type: Date, default: null },
+    technicianResponseDueAt: { type: Date, default: null },
+    responseReminderSentAt: { type: Date, default: null },
 
-    // Whether the complaint froze a reserve hold (audit trail).
+    // Exposure lien & reserve freeze audit trail.
     frozeReserve: { type: Boolean, default: false },
     payoutBlocked: { type: Boolean, default: false },
+    lienPaise: { type: Number, default: 0, min: 0 },
+
+    // Appeal & Reopen (one appeal per terminal complaint, Owner decides)
+    appeal: {
+      status: {
+        type: String,
+        enum: ["none", "pending", "approved", "rejected"],
+        default: "none",
+      },
+      reason: { type: String, default: null },
+      evidence: { type: [String], default: [] },
+      appealedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+      appealedAt: { type: Date, default: null },
+      decidedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+      decidedAt: { type: Date, default: null },
+      decisionNote: { type: String, default: null },
+    },
+    reopenedAt: { type: Date, default: null },
+    reopenedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+    reopenReason: { type: String, default: null },
 
     isRead: { type: Boolean, default: false, index: true },
     readAt: { type: Date, default: null },

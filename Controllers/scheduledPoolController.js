@@ -197,6 +197,8 @@ export const adminListScheduledPool = async (req, res) => {
     const result = await listAdminScheduledPool({
       status: req.query.status,
       reviewStatus: req.query.reviewStatus,
+      search: req.query.search,
+      districtId: req.query.districtId,
       page: req.query.page,
       limit: req.query.limit,
       from: req.query.from,

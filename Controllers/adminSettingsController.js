@@ -8,6 +8,14 @@ import {
   resetSlotConfig,
   saveSlotConfig,
 } from "../Utils/slotConfig.js";
+import {
+  DEFAULT_GST_PERCENTAGE,
+  GST_PERCENTAGE_KEY,
+  getGstConfigState,
+  loadGstConfig,
+  resetGstPercentage,
+  saveGstPercentage,
+} from "../Utils/gstConfig.js";
 import { getBookingSchedulePayload } from "../Utils/slots.js";
 import { clearSlotAvailabilityCache } from "../Services/slotAvailabilityService.js";
 
@@ -162,6 +170,97 @@ export const setScheduleSlotSetting = async (req, res) => {
     });
   } catch (err) {
     console.error("setScheduleSlotSetting Error:", err);
+    return res.status(err.statusCode || 500).json({
+      success: false,
+      message: err.message,
+      result: err.details || {},
+    });
+  }
+};
+
+/* ============ ADMIN: GLOBAL GST (INCLUSIVE) ============ */
+
+const buildGstSettingResponse = (state) => ({
+  key: GST_PERCENTAGE_KEY,
+  gstPercentage: state.gstPercentage,
+  default: DEFAULT_GST_PERCENTAGE,
+  gstIncluded: true,
+  description:
+    "Global GST rate. The service price entered by the owner is the customer-facing total; GST is included in that amount and never added on top.",
+  updatedBy: state.updatedBy,
+  updatedByRole: state.updatedByRole,
+  lastUpdatedAt: state.updatedAt,
+});
+
+export const getGstSetting = async (req, res) => {
+  try {
+    const state = await loadGstConfig({ force: true });
+    return res.status(200).json({
+      success: true,
+      message: "GST setting fetched",
+      result: buildGstSettingResponse(state),
+    });
+  } catch (err) {
+    console.error("getGstSetting Error:", err);
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+export const setGstSetting = async (req, res) => {
+  try {
+    const before = getGstConfigState();
+    const input = req.body?.gstPercentage ?? req.body?.percentage ?? req.body;
+    const state = await saveGstPercentage(input, req.user);
+
+    await writeAuditLog({
+      actor: req.user?.userId || null,
+      actorRole: req.user?.role || null,
+      action: "setting.update",
+      targetType: "GlobalSetting",
+      before: { key: GST_PERCENTAGE_KEY, value: before.gstPercentage },
+      after: { key: GST_PERCENTAGE_KEY, value: state.gstPercentage },
+      reason: "Admin updated global inclusive GST percentage",
+      metadata: { key: GST_PERCENTAGE_KEY },
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "GST percentage updated. Changes apply to new bookings only.",
+      result: buildGstSettingResponse(state),
+    });
+  } catch (err) {
+    console.error("setGstSetting Error:", err);
+    return res.status(err.statusCode || 500).json({
+      success: false,
+      message: err.message,
+      result: err.details || {},
+    });
+  }
+};
+
+export const resetGstSetting = async (req, res) => {
+  try {
+    const before = getGstConfigState();
+    const state = await resetGstPercentage(req.user);
+
+    await writeAuditLog({
+      actor: req.user?.userId || null,
+      actorRole: req.user?.role || null,
+      action: "setting.update",
+      targetType: "GlobalSetting",
+      before: { key: GST_PERCENTAGE_KEY, value: before.gstPercentage },
+      after: { key: GST_PERCENTAGE_KEY, value: state.gstPercentage },
+      reason: "Admin reset global inclusive GST percentage to default",
+      metadata: { key: GST_PERCENTAGE_KEY },
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "GST percentage reset to default",
+      result: buildGstSettingResponse(state),
+    });
+  } catch (err) {
+    console.error("resetGstSetting Error:", err);
     return res.status(err.statusCode || 500).json({
       success: false,
       message: err.message,

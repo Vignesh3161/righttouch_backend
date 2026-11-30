@@ -14,6 +14,7 @@ import {
   verifyWebhookSignature,
 } from "../Utils/razorpay.js";
 import { toPaise, rupeesToPaise } from "../Utils/money.js";
+import { buildPriceBreakdownFromSnapshot } from "../Utils/priceBreakdown.js";
 import { normalizeBookingStatus } from "../Utils/bookingStatus.js";
 import { isServicePaymentEligible } from "../Utils/servicePaymentEligibility.js";
 
@@ -607,18 +608,17 @@ export const createPaymentOrder = async (req, res) => {
         discountPaise: payment.rewardDiscountPaise || 0,
         redemptionId: payment.rewardRedemptionId || null,
       },
+      // Customer-safe breakdown — commission and technician amounts are
+      // deliberately omitted. `split` keeps every pre-existing customer-visible
+      // key (plus the legacy `serviceAmountPaise` alias) so website/Flutter
+      // clients that treat it as an opaque map keep working.
+      priceBreakdown: buildPriceBreakdownFromSnapshot(snapshot, { variant: "customer" }),
       split: {
+        ...buildPriceBreakdownFromSnapshot(snapshot, { variant: "customer" }),
         serviceAmountPaise: toPaise(snapshot.baseAmountPaise),
-        gstPercentage: snapshot.gstPercentage ?? 0,
-        gstAmountPaise: toPaise(snapshot.gstAmountPaise),
-        tipAmountPaise: toPaise(snapshot.tipAmountPaise),
-        commissionPercentage: snapshot.commissionPercentage ?? 0,
-        commissionAmountPaise: toPaise(snapshot.commissionAmountPaise),
-        technicianAmountPaise: toPaise(snapshot.technicianAmountPaise),
         grossTotalAmountPaise: toPaise(payment.grossTotalAmountPaise || snapshotTotalPaise),
         rewardDiscountPaise: toPaise(payment.rewardDiscountPaise),
         totalAmountPaise: payablePaise,
-        ruleSource: snapshot.commissionRuleSource ?? null,
         calculationVersion: snapshot.calculationVersion ?? 1,
       },
     });

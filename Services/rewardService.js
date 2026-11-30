@@ -8,6 +8,7 @@ import RewardTransaction from "../Schemas/RewardTransaction.js";
 import RewardLot from "../Schemas/RewardLot.js";
 import RewardRedemption from "../Schemas/RewardRedemption.js";
 import Refund from "../Schemas/Refund.js";
+import User from "../Schemas/User.js";
 import { writeAuditLog } from "../Utils/audit.js";
 import { calcRedemptionPreview } from "../Utils/rewardRedemptionRules.js";
 
@@ -134,11 +135,23 @@ export const awardServiceReward = async (bookingId) => {
     return { awarded: false, coins: 0, reason: "program_disabled" };
   }
   const booking = await ServiceBooking.findById(bookingId)
-    .select("_id customerId status paymentStatus settlementStatus paymentId financialSnapshot baseAmount paidAmountPaise rewardAwardStatus")
+    .select("_id customerId serviceId status paymentStatus settlementStatus paymentId financialSnapshot baseAmount paidAmountPaise rewardAwardStatus")
     .lean();
   if (!booking) return { awarded: false, coins: 0, reason: "booking_not_found" };
   if (booking.status !== "completed" || booking.paymentStatus !== "paid") {
     return { awarded: false, coins: 0, reason: "not_completed_paid" };
+  }
+
+  // Check service-level reward applicability rules
+  if (booking.serviceId) {
+    const sId = String(booking.serviceId);
+    if (policy.serviceEligibilityMode === "SELECTED") {
+      const allowed = (policy.applicableServiceIds || []).some((id) => String(id?._id || id) === sId);
+      if (!allowed) return { awarded: false, coins: 0, reason: "service_not_eligible" };
+    } else if (policy.serviceEligibilityMode === "EXCLUDED") {
+      const excluded = (policy.excludedServiceIds || []).some((id) => String(id?._id || id) === sId);
+      if (excluded) return { awarded: false, coins: 0, reason: "service_excluded" };
+    }
   }
   // Authoritative payment record — same rule as settlement.
   let payment = null;
@@ -1224,7 +1237,7 @@ export const listRewardRedemptionsForAdmin = async ({
 
 /** Liability snapshot for Admin/Owner dashboards. */
 export const getRewardLiabilitySummary = async () => {
-  const [walletAgg, redemptionAgg, lotAgg] = await Promise.all([
+  const [walletAgg, redemptionAgg, lotAgg, txAgg] = await Promise.all([
     CustomerRewardsWallet.aggregate([
       {
         $group: {
@@ -1243,17 +1256,49 @@ export const getRewardLiabilitySummary = async () => {
     RewardLot.aggregate([
       { $group: { _id: null, remaining: { $sum: "$coinsRemaining" }, lots: { $sum: 1 } } },
     ]),
+    RewardTransaction.aggregate([
+      { $group: { _id: "$type", total: { $sum: "$coins" }, count: { $sum: 1 } } },
+    ]),
   ]);
   const wallets = walletAgg[0] || {
     wallets: 0, available: 0, reserved: 0, redeemed: 0, restored: 0, expired: 0, reversed: 0,
   };
+  const byTypeMap = Object.fromEntries(txAgg.map((t) => [t._id, t.total]));
+  const earn = byTypeMap.EARN || 0;
+  const restore = byTypeMap.RESTORE || 0;
+  const redeem = byTypeMap.REDEEM || 0;
+  const expire = byTypeMap.EXPIRE || 0;
+  const reversal = byTypeMap.REVERSAL || 0;
+  const ledgerNet = earn + restore - redeem - expire - reversal;
+
+  const walletSpendable = wallets.available || 0;
+  const walletReserved = wallets.reserved || 0;
+  const walletTotal = walletSpendable + walletReserved;
+  const discrepancy = walletTotal - ledgerNet;
+
   return {
     wallets,
     redemptions: Object.fromEntries(redemptionAgg.map((r) => [r._id, { coins: r.coins, count: r.count }])),
     lots: lotAgg[0] || { remaining: 0, lots: 0 },
-    outstandingCoins: wallets.available + wallets.reserved,
-    outstandingRupees: (wallets.available + wallets.reserved) / 100,
+    outstandingCoins: walletTotal,
+    outstandingRupees: walletTotal / 100,
+    liabilityPaise: walletTotal,
+    expiredCoins: wallets.expired || 0,
     lifetimeRedeemedCoins: wallets.redeemed - wallets.restored,
+    reconciliation: {
+      earn,
+      restore,
+      redeem,
+      expire,
+      reversal,
+      walletSpendable,
+      walletReserved,
+      walletTotal,
+      ledgerNet,
+      discrepancy,
+      isBalanced: discrepancy === 0,
+      auditedAt: new Date().toISOString(),
+    },
   };
 };
 
@@ -1407,20 +1452,57 @@ const ADMIN_WALLET_SORTS = {
 /**
  * Paginated wallet overview for Admin/Owner (liability breakdown).
  * `minAvailableCoins` filters thin wallets out of the support view.
+ * `search` safely searches customer name, mobile, email, or ObjectId.
  */
 export const listRewardWalletsForAdmin = async ({
   page = 1,
   limit = 20,
-  sort = "updatedAt",
+  sort = "availableCoins",
   minAvailableCoins = 0,
+  search = null,
 } = {}) => {
   const { pageNum, limitNum } = toPageLimit(page, limit);
-  const sortSpec = ADMIN_WALLET_SORTS[sort] || ADMIN_WALLET_SORTS.updatedAt;
+  const sortSpec = ADMIN_WALLET_SORTS[sort] || ADMIN_WALLET_SORTS.availableCoins || { availableCoins: -1 };
   const minAvail = Math.max(0, Math.floor(Number(minAvailableCoins) || 0));
-  const filter = minAvail > 0 ? { availableCoins: { $gte: minAvail } } : {};
+  const filter = {};
+  if (minAvail > 0) {
+    filter.availableCoins = { $gte: minAvail };
+  }
+
+  if (search && typeof search === "string" && search.trim().length > 0) {
+    const term = search.trim();
+    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const regex = new RegExp(escaped, "i");
+
+    const userQueries = [
+      { fname: regex },
+      { lname: regex },
+      { mobileNumber: regex },
+      { email: regex },
+    ];
+
+    if (mongoose.Types.ObjectId.isValid(term)) {
+      userQueries.push({ _id: new mongoose.Types.ObjectId(term) });
+    }
+
+    const matchedUsers = await User.find({ $or: userQueries }).select("_id").lean();
+    const userIds = matchedUsers.map((u) => u._id);
+
+    if (mongoose.Types.ObjectId.isValid(term)) {
+      userIds.push(new mongoose.Types.ObjectId(term));
+    }
+
+    if (userIds.length === 0) {
+      return { items: [], total: 0, page: pageNum, limit: limitNum };
+    }
+
+    filter.customerId = { $in: userIds };
+  }
+
   const [items, total] = await Promise.all([
     CustomerRewardsWallet.find(filter)
       .select("customerId availableCoins reservedCoins lifetimeEarnedCoins lifetimeRedeemedCoins lifetimeExpiredCoins lifetimeReversedCoins lifetimeRestoredCoins updatedAt createdAt")
+      .populate("customerId", "fname lname mobileNumber email")
       .sort(sortSpec)
       .skip((pageNum - 1) * limitNum)
       .limit(limitNum)
@@ -1431,7 +1513,7 @@ export const listRewardWalletsForAdmin = async ({
 };
 
 /**
- * Per-customer support view: balance + reconciliation + wallet doc.
+ * Per-customer support view: balance + reconciliation + wallet doc + active lots + recent transactions.
  * Returns zeros + wallet:null when the customer never earned (no 404,
  * so support can distinguish "never earned" from errors).
  */
@@ -1441,12 +1523,29 @@ export const getCustomerRewardOverview = async (customerId) => {
     err.statusCode = 400;
     throw err;
   }
-  const [balance, reconcile, wallet] = await Promise.all([
+  const [balance, reconcile, wallet, customer, lots, recentTransactions] = await Promise.all([
     getRewardBalance(customerId),
     reconcileRewardWallet(customerId),
     CustomerRewardsWallet.findOne({ customerId })
       .select("customerId availableCoins reservedCoins lifetimeEarnedCoins lifetimeRedeemedCoins lifetimeExpiredCoins lifetimeReversedCoins lifetimeRestoredCoins updatedAt createdAt")
       .lean(),
+    User.findById(customerId).select("fname lname mobileNumber email").lean(),
+    RewardLot.find({ customerId, coinsRemaining: { $gt: 0 } })
+      .select("_id bookingId coinsTotal coinsRemaining earnedAt expiresAt policyVersion")
+      .sort({ expiresAt: 1 })
+      .lean(),
+    RewardTransaction.find({ customerId })
+      .sort({ createdAt: -1 })
+      .limit(10)
+      .lean(),
   ]);
-  return { customerId: String(customerId), balance, reconcile, wallet };
+  return {
+    customerId: String(customerId),
+    customer: customer || null,
+    balance,
+    reconcile,
+    wallet,
+    lots: lots || [],
+    recentTransactions: recentTransactions || [],
+  };
 };

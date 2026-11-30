@@ -20,12 +20,17 @@ export const listNotifications = async (req, res) => {
     const { recipientId, recipientType } = getRecipient(req);
     const limit = Math.min(parseInt(req.query.limit, 10) || 20, 50);
     const cursor = req.query.cursor;
+    const sinceEventId = req.query.sinceEventId;
     const query = { recipientId, recipientType, ...notExpired() };
-    if (cursor) {
+    let sortDir = -1;
+    if (sinceEventId && /^[0-9a-fA-F]{24}$/.test(String(sinceEventId))) {
+      query._id = { $gt: sinceEventId };
+      sortDir = 1;
+    } else if (cursor) {
       const d = new Date(cursor);
       if (!isNaN(d)) query.createdAt = { $lt: d };
     }
-    const items = await Notification.find(query).sort({ createdAt: -1 }).limit(limit + 1).lean();
+    const items = await Notification.find(query).sort({ createdAt: sortDir, _id: sortDir }).limit(limit + 1).lean();
     let nextCursor = null;
     if (items.length > limit) {
       nextCursor = items[limit].createdAt.toISOString();

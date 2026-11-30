@@ -28,6 +28,7 @@ import { paiseToRupees, percentageOf, toPaise, isPayableTotalPaise } from "../Ut
 import { failLegacy } from "../Utils/apiResponse.js";
 import { toBookingCreatedDTO, toBookingCancelledDTO } from "../Utils/socketDTO.js";
 import { buildJobScheduleFields } from "../Utils/jobPayload.js";
+import { assertCustomerCanBook } from "../Services/strikeService.js";
 import { notifyCustomerOfRebroadcast } from "../Utils/sendReminder.js";
 import {
   resolveScheduleInput,
@@ -49,7 +50,9 @@ import {
   getSlotForTime,
 } from "../Utils/slots.js";
 import { refreshSlotConfigIfStale } from "../Utils/slotConfig.js";
+import { getGstPercentage, refreshGstConfigIfStale } from "../Utils/gstConfig.js";
 import { getScheduledPoolConfig, buildScheduledPoolState } from "../Utils/scheduledPoolConfig.js";
+import { buildPriceBreakdownFromSnapshot } from "../Utils/priceBreakdown.js";
 import { buildScheduledJobCalendar, resolveCalendarRange } from "../Utils/jobScheduleView.js";
 import {
   computeDispatchEligibleAt,
@@ -207,6 +210,7 @@ export const createBooking = async (req, res) => {
       return res.status(401).json({ success: false, message: "Invalid token user", result: {} });
     }
     const customerId = req.user.userId;
+    await assertCustomerCanBook(customerId);
 
     const { serviceId, baseAmount } = req.body;
     const radiusInput = toFiniteNumber(req.body?.radius);
@@ -302,10 +306,13 @@ export const createBooking = async (req, res) => {
     // tip (optional) passes through 100% to the technician.
     // The client can NEVER influence money fields: we take baseAmount/tip only
     // as hints and compute the canonical financial snapshot server-side.
+    await refreshGstConfigIfStale();
+    const gstPercentage = getGstPercentage();
     const snapshot = await resolveCommissionSnapshot({
       booking: { baseAmount: baseAmountNum, itemType: "service" },
       service,
       tipAmountRupees: toFiniteNumber(req.body?.tipAmount) || 0,
+      gstPercentage,
     });
     const commissionPct = snapshot.commissionPercentage;
     const commissionAmt = paiseToRupees(snapshot.commissionAmountPaise);
@@ -487,6 +494,7 @@ export const storeBookingSchedule = async (req, res) => {
     if (req.user?.role !== "Customer") {
       return res.status(403).json({ success: false, message: "Customer access only", result: {} });
     }
+    await assertCustomerCanBook(req.user.userId);
 
     await refreshSlotConfigIfStale();
 
@@ -549,11 +557,13 @@ export const storeBookingSchedule = async (req, res) => {
     const poolConfig = schedule.bookingType === "schedule"
       ? await getScheduledPoolConfig()
       : null;
+    await refreshGstConfigIfStale();
     const doc = await buildServiceBookingDoc({
       service,
       resolvedLocation,
       schedule,
       tipAmountRupees: toFiniteNumber(req.body?.tipAmount) || 0,
+      gstPercentage: getGstPercentage(),
       customerId: req.user.userId,
       faultProblem: faultProblem || null,
       cityZoneId: zoneCheck.zoneId,
@@ -1077,6 +1087,10 @@ const stripSensitiveFinancials = (booking) => {
   delete o.commissionAmount;
   delete o.commissionPercentage;
   delete o.commissionOverridden;
+  // Additive customer-safe breakdown (no commission / technician amounts).
+  o.priceBreakdown = buildPriceBreakdownFromSnapshot(o.financialSnapshot || {}, {
+    variant: "customer",
+  });
   return o;
 };
 

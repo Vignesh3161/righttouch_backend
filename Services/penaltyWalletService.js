@@ -1,13 +1,17 @@
 import mongoose from "mongoose";
 import Report from "../Schemas/Report.js";
+import User from "../Schemas/User.js";
+import Refund from "../Schemas/Refund.js";
 import TechnicianProfile from "../Schemas/TechnicianProfile.js";
 import WalletTransaction from "../Schemas/WalletTransaction.js";
-import {
-  POST_COMPLETION_CANCELLATION_POLICY,
-} from "./penaltyPolicyService.js";
+import { POST_COMPLETION_CANCELLATION_POLICY } from "./penaltyPolicyService.js";
 import { notify } from "./notificationService.js";
 import { writeAuditLog } from "../Utils/audit.js";
 import { paiseToRupees } from "../Utils/money.js";
+import { atomicWalletDebit } from "../Utils/walletDebit.js";
+import { releaseOnResolution } from "../Utils/complaintFreeze.js";
+import { assertDistinctActors } from "../Middleware/separationOfDuties.js";
+import { issueStrike } from "./strikeService.js";
 
 const fail = (message, statusCode = 400) => {
   const err = new Error(message);
@@ -20,6 +24,10 @@ const findPenaltyReport = async (reportId) => {
   if (!report) fail("Complaint not found", 404);
   return report;
 };
+
+const isPenaltyCaseReport = (report) =>
+  Boolean(report?.penaltyPolicy) ||
+  (Number(report?.policyAmountPaise || 0) > 0 && report?.penaltyStatus && report.penaltyStatus !== "none");
 
 const notifyPenaltyOutcome = async ({ report, eventType, data, keySuffix }) => {
   if (!report.technicianId) return;
@@ -47,33 +55,50 @@ const writePenaltyAudit = async ({ action, report, adminUser, before, after, rea
   });
 };
 
-export const recommendPostCompletionPenalty = async ({ reportId, note, adminUser }) => {
+export const recommendPostCompletionPenalty = async ({ reportId, amountPaise = null, compensationPaise = null, note, adminUser }) => {
   const now = new Date();
+  const existingPre = await findPenaltyReport(reportId);
+
+  if (!isPenaltyCaseReport(existingPre) && amountPaise == null) {
+    fail("This complaint does not have a configured penalty policy");
+  }
+
+  const resolvedAmountPaise =
+    amountPaise != null
+      ? Math.round(Number(amountPaise))
+      : Math.round(Number(existingPre.policyAmountPaise) || 0);
+
+  if (!Number.isFinite(resolvedAmountPaise) || resolvedAmountPaise <= 0) {
+    fail("Penalty amount must be greater than zero");
+  }
+
+  const resolvedCompPaise =
+    compensationPaise != null
+      ? Math.max(0, Math.round(Number(compensationPaise)))
+      : Math.max(0, Math.round(Number(existingPre.compensationPaise) || 0));
+
   const report = await Report.findOneAndUpdate(
     {
       _id: reportId,
-      penaltyPolicy: POST_COMPLETION_CANCELLATION_POLICY,
-      penaltyStatus: "pending_investigation",
+      penaltyStatus: { $in: ["none", "pending_investigation"] },
     },
-    [
-      {
-        $set: {
-          penaltyStatus: "pending_owner_approval",
-          recommendedPenaltyPaise: { $ifNull: ["$policyAmountPaise", 0] },
-          penaltyRecommendedBy: adminUser?.userId || null,
-          penaltyRecommendedAt: now,
-          penaltyRecommendationNote: note || null,
-        },
+    {
+      $set: {
+        penaltyPolicy: existingPre.penaltyPolicy || existingPre.category || POST_COMPLETION_CANCELLATION_POLICY,
+        penaltyStatus: "pending_owner_approval",
+        policyAmountPaise: existingPre.policyAmountPaise > 0 ? existingPre.policyAmountPaise : resolvedAmountPaise,
+        recommendedPenaltyPaise: resolvedAmountPaise,
+        compensationPaise: resolvedCompPaise,
+        penaltyRecommendedBy: adminUser?.userId || null,
+        penaltyRecommendedAt: now,
+        penaltyRecommendationNote: note || null,
       },
-    ],
+    },
     { new: true }
   ).lean();
 
   if (!report) {
     const existing = await findPenaltyReport(reportId);
-    if (existing.penaltyPolicy !== POST_COMPLETION_CANCELLATION_POLICY) {
-      fail("This complaint is not a post-completion cancellation penalty case");
-    }
     if (existing.penaltyStatus === "pending_owner_approval") {
       return { report: existing, noChange: true };
     }
@@ -90,11 +115,12 @@ export const recommendPostCompletionPenalty = async ({ reportId, note, adminUser
     action: "PENALTY_RECOMMENDED",
     report,
     adminUser,
-    before: { penaltyStatus: "pending_investigation" },
+    before: { penaltyStatus: existingPre.penaltyStatus },
     after: {
       penaltyStatus: "pending_owner_approval",
       policyAmountPaise: report.policyAmountPaise,
       recommendedPenaltyPaise: report.recommendedPenaltyPaise,
+      compensationPaise: report.compensationPaise,
       note: note || null,
     },
     reason: note || null,
@@ -108,10 +134,19 @@ const applyPenaltyTransaction = async ({ reportId, note, adminUser }) => {
   try {
     return await session.withTransaction(async () => {
       const now = new Date();
+      const preCheck = await Report.findById(reportId).session(session).lean();
+      if (!preCheck) fail("Complaint not found", 404);
+
+      if (preCheck.penaltyStatus === "pending_owner_approval" && preCheck.penaltyRecommendedBy && adminUser?.userId) {
+        assertDistinctActors(
+          [["Approver", adminUser.userId, "Recommender", preCheck.penaltyRecommendedBy]],
+          "Penalty approver cannot be the same user who recommended it"
+        );
+      }
+
       const report = await Report.findOneAndUpdate(
         {
           _id: reportId,
-          penaltyPolicy: POST_COMPLETION_CANCELLATION_POLICY,
           penaltyStatus: "pending_owner_approval",
         },
         {
@@ -129,13 +164,13 @@ const applyPenaltyTransaction = async ({ reportId, note, adminUser }) => {
       if (!report) {
         const existing = await Report.findById(reportId).session(session).lean();
         if (!existing) fail("Complaint not found", 404);
-        if (existing.penaltyPolicy !== POST_COMPLETION_CANCELLATION_POLICY) {
-          fail("This complaint is not a post-completion cancellation penalty case");
+        if (!isPenaltyCaseReport(existing)) {
+          fail("This complaint is not a penalty case");
         }
         if (existing.penaltyStatus === "applied") {
           return { report: existing, noChange: true };
         }
-        if (existing.penaltyStatus === "pending_investigation") {
+        if (existing.penaltyStatus === "pending_investigation" || existing.penaltyStatus === "none") {
           fail("Admin recommendation is required before applying the penalty", 409);
         }
         if (existing.penaltyStatus === "applying") {
@@ -144,56 +179,139 @@ const applyPenaltyTransaction = async ({ reportId, note, adminUser }) => {
         fail(`Penalty case cannot be approved from status ${existing.penaltyStatus}`, 409);
       }
 
-      const amountPaise = Math.round(Number(report.policyAmountPaise) || 0);
+      const amountPaise = Math.round(Number(report.recommendedPenaltyPaise || report.policyAmountPaise) || 0);
       if (amountPaise <= 0) fail("Penalty amount is not configured for this case", 409);
-      if (!report.technicianId) fail("Penalty case has no technician", 409);
 
-      const technician = await TechnicianProfile.findById(report.technicianId)
-        .select("availableBalancePaise walletBalance")
-        .session(session)
-        .lean();
-      if (!technician) fail("Technician profile not found", 409);
+      const targetParty =
+        report.faultParty === "customer" || report.againstType === "customer"
+          ? "customer"
+          : "technician";
 
-      const availablePaise = Math.max(0, Math.round(Number(technician.availableBalancePaise) || 0));
-      const availableDebitedPaise = Math.min(amountPaise, availablePaise);
-      const duesAddedPaise = amountPaise - availableDebitedPaise;
+      let reserveDebitedPaise = 0;
+      let availableDebitedPaise = 0;
+      let duesAddedPaise = 0;
+      let customerDuesAddedPaise = 0;
+      let penaltyTransactionId = null;
 
-      const increments = {
-        outstandingDuesPaise: duesAddedPaise,
-        walletVersion: 1,
-      };
-      if (availableDebitedPaise > 0) {
-        increments.availableBalancePaise = -availableDebitedPaise;
+      if (targetParty === "customer") {
+        // Customer penalty: deduct from draft/verified refund on the booking first,
+        // otherwise add shortfall to User.customerDuesPaise (hard booking block).
+        let remaining = amountPaise;
+        const openRefund = await Refund.findOne({
+          bookingId: report.bookingId,
+          status: { $in: ["draft", "verified"] },
+        }).session(session);
+
+        if (openRefund && (openRefund.netRefundPaise || 0) > 0) {
+          const deductedFromRefund = Math.min(openRefund.netRefundPaise, remaining);
+          openRefund.materialCostPaise = (openRefund.materialCostPaise || 0) + deductedFromRefund;
+          openRefund.netRefundPaise = Math.max(0, openRefund.netRefundPaise - deductedFromRefund);
+          await openRefund.save({ session });
+          remaining -= deductedFromRefund;
+        }
+
+        if (remaining > 0 && report.customerId) {
+          await User.updateOne(
+            { _id: report.customerId },
+            { $inc: { customerDuesPaise: remaining } },
+            { session }
+          );
+          customerDuesAddedPaise = remaining;
+        }
+
+        // Technician compensation credit happens ONLY after the penalty case is approved.
+        const compPaise = Math.max(0, Math.round(Number(report.compensationPaise) || 0));
+        if (compPaise > 0 && report.technicianId) {
+          const compTech = await TechnicianProfile.findById(report.technicianId)
+            .select("availableBalancePaise")
+            .session(session)
+            .lean();
+          if (compTech) {
+            const newAvail = (compTech.availableBalancePaise || 0) + compPaise;
+            await TechnicianProfile.updateOne(
+              { _id: report.technicianId },
+              {
+                $inc: { availableBalancePaise: compPaise, lifetimeEarnedPaise: compPaise, walletVersion: 1 },
+                $set: { walletBalance: paiseToRupees(newAvail) },
+              },
+              { session }
+            );
+            try {
+              const [compTxn] = await WalletTransaction.create(
+                [
+                  {
+                    technicianId: report.technicianId,
+                    bookingId: report.bookingId,
+                    amountPaise: compPaise,
+                    amount: paiseToRupees(compPaise),
+                    type: "credit",
+                    source: "bonus",
+                    idempotencyKey: `penalty-compensation:${report._id}`,
+                    note: `Approved compensation for complaint #${report._id}`,
+                    reason: note || null,
+                  },
+                ],
+                { session }
+              );
+              penaltyTransactionId = compTxn?._id || null;
+            } catch (e) {
+              if (e?.code !== 11000) throw e;
+            }
+          }
+        }
+      } else {
+        if (!report.technicianId) fail("Penalty case has no technician", 409);
+
+        const technician = await TechnicianProfile.findById(report.technicianId)
+          .select("availableBalancePaise reserveBalancePaise walletBalance")
+          .session(session)
+          .lean();
+        if (!technician) fail("Technician profile not found", 409);
+
+        // Unified recovery order: reserveBalancePaise -> availableBalancePaise -> outstandingDuesPaise
+        const debitResult = await atomicWalletDebit({
+          technicianId: technician._id,
+          amountPaise,
+          reason: note || "Post-completion cancellation penalty",
+          idempotencyKey: `penalty-case:${report._id}`,
+          source: "penalty",
+          bookingId: report.bookingId,
+          session,
+          allowDues: true,
+        });
+
+        reserveDebitedPaise = debitResult.reserve;
+        availableDebitedPaise = debitResult.available;
+        duesAddedPaise = debitResult.dues;
+        penaltyTransactionId = debitResult.transactionIds?.[0] || null;
+
+        // Keep legacy walletBalance rupee mirror synced
+        const updatedTech = await TechnicianProfile.findById(technician._id)
+          .select("availableBalancePaise")
+          .session(session)
+          .lean();
+        if (updatedTech) {
+          await TechnicianProfile.updateOne(
+            { _id: technician._id },
+            { $set: { walletBalance: paiseToRupees(updatedTech.availableBalancePaise || 0) } },
+            { session }
+          );
+        }
       }
 
-      await TechnicianProfile.updateOne(
-        { _id: technician._id },
-        {
-          $inc: increments,
-          $set: { walletBalance: paiseToRupees(availablePaise - availableDebitedPaise) },
-        },
-        { session }
-      );
-
-      let penaltyTransactionId = null;
-      if (availableDebitedPaise > 0) {
-        const [transaction] = await WalletTransaction.create(
-          [
-            {
-              technicianId: technician._id,
-              bookingId: report.bookingId,
-              amountPaise: availableDebitedPaise,
-              amount: paiseToRupees(availableDebitedPaise),
-              type: "debit",
-              source: "penalty",
-              idempotencyKey: `penalty-case:${report._id}`,
-              note: "Post-completion cancellation penalty",
-              reason: note || null,
-            },
-          ],
-          { session }
-        );
-        penaltyTransactionId = transaction._id;
+      // Issue strike for approved fault party (idempotent per report)
+      const partyId = targetParty === "customer" ? report.customerId : report.technicianId;
+      if (partyId) {
+        await issueStrike({
+          partyType: targetParty,
+          partyId,
+          reportId: report._id,
+          bookingId: report.bookingId,
+          reason: report.category || "penalty_applied",
+          weight: 1,
+          issuedBy: adminUser?.userId || null,
+          session,
+        });
       }
 
       const applied = await Report.findOneAndUpdate(
@@ -202,14 +320,17 @@ const applyPenaltyTransaction = async ({ reportId, note, adminUser }) => {
           $set: {
             penaltyStatus: "applied",
             penaltyAmount: paiseToRupees(amountPaise),
+            penaltyAmountPaise: amountPaise,
             approvedPenaltyPaise: amountPaise,
             penaltyAppliedPaise: amountPaise,
-            penaltyDuesPaise: duesAddedPaise,
+            penaltyDuesPaise: targetParty === "customer" ? customerDuesAddedPaise : duesAddedPaise,
+            customerDuesAddedPaise,
+            compensationCredited: targetParty === "customer" && (report.compensationPaise || 0) > 0,
             penaltyTransactionId,
             penaltyApprovedBy: adminUser?.userId || null,
             penaltyApprovedAt: now,
             penaltyAppliedAt: now,
-            faultParty: "technician",
+            faultParty: targetParty,
           },
         },
         { new: true, session }
@@ -217,11 +338,20 @@ const applyPenaltyTransaction = async ({ reportId, note, adminUser }) => {
 
       if (!applied) fail("Penalty case could not be finalised", 409);
 
+      // Release hold & lien only if complaint status is ALSO terminal
+      await releaseOnResolution({
+        bookingId: applied.bookingId,
+        reportId: applied._id,
+        session,
+      });
+
       return {
         report: applied,
         noChange: false,
+        reserveDebitedPaise,
         availableDebitedPaise,
         duesAddedPaise,
+        customerDuesAddedPaise,
       };
     });
   } finally {
@@ -233,7 +363,7 @@ export const approvePostCompletionPenalty = async ({ reportId, note, adminUser }
   const result = await applyPenaltyTransaction({ reportId, note, adminUser });
   if (result.noChange) return result;
 
-  const { report, availableDebitedPaise, duesAddedPaise } = result;
+  const { report, reserveDebitedPaise, availableDebitedPaise, duesAddedPaise } = result;
 
   try {
     await notifyPenaltyOutcome({
@@ -243,7 +373,7 @@ export const approvePostCompletionPenalty = async ({ reportId, note, adminUser }
         reportId: String(report._id),
         bookingId: String(report.bookingId),
         amountRupees: paiseToRupees(report.penaltyAppliedPaise),
-        deductedRupees: paiseToRupees(availableDebitedPaise),
+        deductedRupees: paiseToRupees(reserveDebitedPaise + availableDebitedPaise),
         duesRupees: paiseToRupees(duesAddedPaise),
       },
       keySuffix: "applied",
@@ -260,6 +390,7 @@ export const approvePostCompletionPenalty = async ({ reportId, note, adminUser }
     after: {
       penaltyStatus: "applied",
       penaltyAppliedPaise: report.penaltyAppliedPaise,
+      reserveDebitedPaise,
       availableDebitedPaise,
       duesAddedPaise,
       penaltyTransactionId: report.penaltyTransactionId,
@@ -280,7 +411,6 @@ const decidePenalty = async ({ reportId, note, adminUser, decision }) => {
   const report = await Report.findOneAndUpdate(
     {
       _id: reportId,
-      penaltyPolicy: POST_COMPLETION_CANCELLATION_POLICY,
       penaltyStatus: "pending_owner_approval",
     },
     {
@@ -297,8 +427,8 @@ const decidePenalty = async ({ reportId, note, adminUser, decision }) => {
 
   if (!report) {
     const existing = await findPenaltyReport(reportId);
-    if (existing.penaltyPolicy !== POST_COMPLETION_CANCELLATION_POLICY) {
-      fail("This complaint is not a post-completion cancellation penalty case");
+    if (!isPenaltyCaseReport(existing)) {
+      fail("This complaint is not a penalty case");
     }
     if (existing.penaltyStatus === targetStatus) {
       return { report: existing, noChange: true };
@@ -308,6 +438,8 @@ const decidePenalty = async ({ reportId, note, adminUser, decision }) => {
     }
     fail(`Penalty case cannot be ${targetStatus} from status ${existing.penaltyStatus}`, 409);
   }
+
+  await releaseOnResolution({ bookingId: report.bookingId, reportId: report._id }).catch(() => {});
 
   try {
     await notifyPenaltyOutcome({
@@ -399,6 +531,8 @@ export const recommendPenaltyReversal = async ({ reportId, amountPaise, note, ad
 
 /**
  * Reversal Phase 2: Owner approves the penalty reversal with ledger credit.
+ * Reversal reduces outstandingDuesPaise first, then credits availableBalancePaise,
+ * capped by the remaining cumulative applied penalty amount.
  */
 export const approvePenaltyReversal = async ({ reportId, amountPaise, note, adminUser }) => {
   const session = await mongoose.startSession();
@@ -410,6 +544,13 @@ export const approvePenaltyReversal = async ({ reportId, amountPaise, note, admi
 
       if (!["applied", "reversal_recommended", "partially_reversed"].includes(report.penaltyStatus)) {
         fail(`Cannot approve reversal for complaint with penalty status "${report.penaltyStatus}"`, 400);
+      }
+
+      if (report.reversalRecommendedBy && adminUser?.userId) {
+        assertDistinctActors(
+          [["Approver", adminUser.userId, "Recommender", report.reversalRecommendedBy]],
+          "Penalty reversal approver cannot be the same user who recommended it"
+        );
       }
 
       const alreadyReversed = report.reversedPenaltyPaise || 0;
@@ -426,13 +567,42 @@ export const approvePenaltyReversal = async ({ reportId, amountPaise, note, admi
         fail("Reversal amount must be greater than zero", 400);
       }
       if (reversalPaise > remainingPenalty) {
-        fail(`Reversal amount cannot exceed remaining penalty`, 400);
+        fail("Reversal amount cannot exceed remaining penalty", 400);
+      }
+
+      if (report.faultParty === "customer" && report.customerId) {
+        const user = await User.findById(report.customerId).session(session);
+        const currentCustDues = user?.customerDuesPaise || 0;
+        const cleared = Math.min(currentCustDues, reversalPaise);
+        if (cleared > 0) {
+          await User.updateOne(
+            { _id: report.customerId },
+            { $inc: { customerDuesPaise: -cleared } },
+            { session }
+          );
+        }
+
+        const newTotalReversed = alreadyReversed + reversalPaise;
+        const targetStatus = newTotalReversed >= (report.penaltyAppliedPaise || 0) ? "reversed" : "partially_reversed";
+        report.penaltyStatus = targetStatus;
+        report.reversedPenaltyPaise = newTotalReversed;
+        report.reversalApprovedBy = adminUser?.userId || null;
+        report.reversalApprovedAt = now;
+        report.reversalNote = note || null;
+        await report.save({ session });
+
+        return {
+          report: report.toObject(),
+          reversalPaise,
+          duesCleared: cleared,
+          balanceCredited: 0,
+          transactionId: null,
+        };
       }
 
       const techProfile = await TechnicianProfile.findById(report.technicianId).session(session);
       if (!techProfile) fail("Technician profile not found", 404);
 
-      // Settle against outstanding dues first, rest to available balance
       const currentDues = techProfile.outstandingDuesPaise || 0;
       const duesCleared = Math.min(currentDues, reversalPaise);
       const balanceCredited = reversalPaise - duesCleared;
@@ -453,7 +623,6 @@ export const approvePenaltyReversal = async ({ reportId, amountPaise, note, admi
         { session }
       );
 
-      // Create ledger WalletTransaction
       const [txn] = await WalletTransaction.create(
         [
           {
@@ -463,7 +632,7 @@ export const approvePenaltyReversal = async ({ reportId, amountPaise, note, admi
             amount: paiseToRupees(reversalPaise),
             type: "credit",
             source: "penalty_reversal",
-            idempotencyKey: `penalty-reversal:${report._id}:${Date.now()}`,
+            idempotencyKey: `penalty-reversal:${report._id}:${alreadyReversed}:${reversalPaise}`,
             note: `Penalty reversal approved by ${adminUser?.role || "Owner"}`,
             reason: note || report.reversalRecommendationNote || null,
           },
