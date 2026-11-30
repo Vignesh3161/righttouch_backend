@@ -89,13 +89,14 @@ export const calcRedemptionPreview = ({
   const capPct = Math.floor((eligible * pct) / 100);
   let maxRedeemable = Math.max(0, Math.min(capPct, available, eligible));
 
-  // Provider payments must stay >= ₹1. A discount that would leave 1-99
-  // paise is trimmed down to the largest valid amount instead of creating a
-  // sub-minimum Razorpay order.
+  // Provider payments must stay either ₹0 (100% covered by coins -> free path)
+  // or >= ₹1. A discount leaving ₹0.01–₹0.99 is trimmed to gross - minPayable.
   const gross = totalAmountPaise == null ? null : toNonNegInt(totalAmountPaise);
   const minPayable = toNonNegInt(minPayablePaise);
   if (gross != null) {
-    if (gross <= minPayable) {
+    if (maxRedeemable >= gross) {
+      maxRedeemable = gross;
+    } else if (gross <= minPayable) {
       maxRedeemable = 0;
     } else if (gross - maxRedeemable < minPayable) {
       maxRedeemable = Math.max(0, gross - minPayable);
@@ -136,6 +137,14 @@ export const calcRedemptionPreview = ({
     // request — the client must re-preview (prevents amount manipulation).
     const reason = requested > available ? "insufficient_balance" : "exceeds_cap";
     return { ...base, eligible: false, reason, maxRedeemableCoins: maxRedeemable };
+  }
+  if (gross != null && gross - requested > 0 && gross - requested < minPayable) {
+    return {
+      ...base,
+      eligible: false,
+      reason: "below_min_payable",
+      maxRedeemableCoins: maxRedeemable,
+    };
   }
 
   return {
