@@ -277,7 +277,7 @@ router.post(
   uploadCategoryImage
 );
 router.delete("/category/remove-image", Auth, authorizeRoles("Owner"), removeCategoryImage);
-router.get("/getAllcategory", getAllCategory);
+router.get("/getAllcategory", optionalAuthSoft, getAllCategory);
 router.get("/getByIdcategory/:id", getByIdCategory);
 router.put("/updatecategory/:id", Auth, authorizeRoles("Owner"), updateCategory);
 router.delete("/deletecategory/:id", Auth, authorizeRoles("Owner"), deleteCategory);
@@ -405,7 +405,7 @@ router.put(
   upload.array("productImages", 5),
   replaceProductImages
 );
-router.get("/getProduct", getProduct);
+router.get("/getProduct", optionalAuthSoft, getProduct);
 router.get("/getOneProduct/:id", getOneProduct);
 router.put(
   "/updateProduct/:id",

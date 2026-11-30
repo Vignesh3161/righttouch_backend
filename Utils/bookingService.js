@@ -196,10 +196,7 @@ export const buildServiceBookingDoc = async ({
       ? Math.round(Number(baseAmountOverride) * 100)
       : unitPricePaise * quantity;
   const mrpPaise = Math.max(0, Math.round((Number(service.serviceCost) || 0) * 100)) * quantity;
-  const discountPaise =
-    baseAmountOverride !== null && baseAmountOverride !== undefined
-      ? 0
-      : Math.max(mrpPaise - inclusivePricePaise, 0);
+  const discountPaise = Math.max(mrpPaise - inclusivePricePaise, 0);
 
   const snapshot = await resolveCommissionSnapshot({
     booking: {

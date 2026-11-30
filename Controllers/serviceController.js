@@ -18,6 +18,8 @@ const toNumber = value => {
   return Number.isNaN(num) ? NaN : num;
 };
 
+const isOwnerOrAdmin = (req) => ["Owner", "Admin"].includes(req.user?.role);
+
 
 // CREATE SERVICE (NO IMAGE)
 export const createService = async (req, res) => {
@@ -356,7 +358,7 @@ export const replaceServiceImages = async (req, res) => {
 
 export const getAllServices = async (req, res) => {
   try {
-    const { search, categoryId, latitude, longitude, zoneId, districtId, cityId } = req.query;
+    const { search, categoryId, latitude, longitude, zoneId, districtId, cityId, all, includeInactive } = req.query;
 
     // Required architecture: NO customer API change.
     // Explicit query location (admin/testing/selected address) wins; otherwise
@@ -407,7 +409,15 @@ export const getAllServices = async (req, res) => {
     }
     const hasCoords = Number.isFinite(effLat) && Number.isFinite(effLng);
 
-    let query = { isActive: true };
+    let query = {};
+    const shouldIncludeInactive =
+      String(includeInactive).toLowerCase() === "true" ||
+      String(all).toLowerCase() === "true" ||
+      isOwnerOrAdmin(req);
+
+    if (!shouldIncludeInactive) {
+      query.isActive = true;
+    }
 
     // Category filter
     if (categoryId) {
@@ -979,8 +989,6 @@ export const deleteService = async (req, res) => {
 ===================================================== */
 import { writeAuditLog } from "../Utils/audit.js";
 import { validateGeoJsonPolygon } from "../Utils/servicePolygon.js";
-
-const isOwnerOrAdmin = (req) => ["Owner", "Admin"].includes(req.user?.role);
 
 // GET service coverage polygon
 export const getServicePolygon = async (req, res) => {

@@ -4,6 +4,18 @@ import mongoose from "mongoose";
 // Escape regex special chars (for safe user-provided search)
 const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+const parseBoolean = (val) => {
+  if (typeof val === "boolean") return val;
+  if (val === 1 || val === "1") return true;
+  if (val === 0 || val === "0") return false;
+  if (typeof val === "string") {
+    const lower = val.trim().toLowerCase();
+    if (["true", "yes", "active", "on"].includes(lower)) return true;
+    if (["false", "no", "inactive", "off"].includes(lower)) return false;
+  }
+  return Boolean(val);
+};
+
 /* ================= CREATE CATEGORY (NO IMAGE) ================= */
 export const serviceCategory = async (req, res) => {
   try {
@@ -222,11 +234,23 @@ export const removeCategoryImage = async (req, res) => {
 /* ================= GET ALL CATEGORIES ================= */
 export const getAllCategory = async (req, res) => {
   try {
-    const { categoryType } = req.query;
+    const { categoryType, includeInactive, all, active } = req.query;
 
-    let query = {
-      isActive: { $ne: false },
-    };
+    let query = {};
+
+    const shouldIncludeAll =
+      String(includeInactive).toLowerCase() === "true" ||
+      String(all).toLowerCase() === "true" ||
+      active === "all" ||
+      (req.user && ["Owner", "Admin"].includes(req.user.role));
+
+    if (!shouldIncludeAll) {
+      if (active !== undefined) {
+        query.isActive = parseBoolean(active);
+      } else {
+        query.isActive = { $ne: false };
+      }
+    }
 
     if (categoryType) {
       query.categoryType = categoryType.trim().toLowerCase();
@@ -320,7 +344,7 @@ export const getByIdCategory = async (req, res) => {
 export const updateCategory = async (req, res) => {
   try {
     const { id } = req.params;
-    const { category, description, categoryType } = req.body;
+    const { category, description, categoryType, isActive } = req.body;
 
     // 🔒 Validate ObjectId
     if (!mongoose.Types.ObjectId.isValid(id)) {
@@ -355,7 +379,7 @@ export const updateCategory = async (req, res) => {
     }
 
     // Duplicate check scoped by name + type - same name allowed for different types
-    if (category) {
+    if (category && category.trim().toLowerCase() !== existingCategory.category?.trim().toLowerCase()) {
       const existing = await Category.findOne({
         category: { $regex: `^${escapeRegex(category)}$`, $options: "i" },
         categoryType: normalizedType,
@@ -379,20 +403,29 @@ export const updateCategory = async (req, res) => {
       }
     }
 
-    const updatePayload = {
-      category,
-      description,
-      categoryType: normalizedType,
-    };
+    const updatePayload = {};
 
-    // Update slug when name changes
-    if (category) {
+    if (category !== undefined) {
+      updatePayload.category = category;
       const typeSuffix = normalizedType ? `-${normalizedType}` : "";
       updatePayload.slug =
         category
           .toLowerCase()
           .replace(/&/g, "and")
-          .replace(/\s+/g, "-") + typeSuffix;
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/^-+|-+$/g, "") + typeSuffix;
+    }
+
+    if (description !== undefined) {
+      updatePayload.description = description;
+    }
+
+    if (categoryType !== undefined) {
+      updatePayload.categoryType = normalizedType;
+    }
+
+    if (isActive !== undefined) {
+      updatePayload.isActive = parseBoolean(isActive);
     }
 
     const updatedCategory = await Category.findByIdAndUpdate(

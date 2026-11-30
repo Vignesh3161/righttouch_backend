@@ -52,7 +52,7 @@ import {
 import { refreshSlotConfigIfStale } from "../Utils/slotConfig.js";
 import { getGstPercentage, refreshGstConfigIfStale } from "../Utils/gstConfig.js";
 import { getScheduledPoolConfig, buildScheduledPoolState } from "../Utils/scheduledPoolConfig.js";
-import { buildPriceBreakdownFromSnapshot } from "../Utils/priceBreakdown.js";
+import { buildPriceBreakdownFromSnapshot, resolveServiceSellingPricePaise } from "../Utils/priceBreakdown.js";
 import { buildScheduledJobCalendar, resolveCalendarRange } from "../Utils/jobScheduleView.js";
 import {
   computeDispatchEligibleAt,
@@ -235,7 +235,7 @@ export const createBooking = async (req, res) => {
     const bookingType = schedule.bookingType === "schedule" ? "scheduled" : "instant";
     const finalScheduledAt = schedule.scheduledAt || null;
 
-    if (!serviceId || baseAmount == null || (!req.body?.address && !addressId && !addressLineInput && !hasCoords)) {
+    if (!serviceId || (!req.body?.address && !addressId && !addressLineInput && !hasCoords)) {
       return res.status(400).json({
         success: false,
         message: "All fields required",
@@ -247,9 +247,11 @@ export const createBooking = async (req, res) => {
       return res.status(400).json({ success: false, message: "Invalid serviceId format", result: {} });
     }
 
-    const baseAmountNum = toNumber(baseAmount);
-    if (Number.isNaN(baseAmountNum) || baseAmountNum < 0) {
-      return res.status(400).json({ success: false, message: "baseAmount must be a non-negative number", result: {} });
+    if (baseAmount !== undefined && baseAmount !== null) {
+      const baseAmountNum = toNumber(baseAmount);
+      if (Number.isNaN(baseAmountNum) || baseAmountNum < 0) {
+        return res.status(400).json({ success: false, message: "baseAmount must be a non-negative number", result: {} });
+      }
     }
 
     const service = await Service.findById(serviceId);
@@ -304,12 +306,20 @@ export const createBooking = async (req, res) => {
 
     // 💰 SERVER-SIDE SPLIT — commission on service amount only; GST separate;
     // tip (optional) passes through 100% to the technician.
-    // The client can NEVER influence money fields: we take baseAmount/tip only
-    // as hints and compute the canonical financial snapshot server-side.
+    // The client can NEVER influence money fields: authoritative selling price
+    // (after catalog discount) is derived server-side from the Service document.
     await refreshGstConfigIfStale();
     const gstPercentage = getGstPercentage();
+    const unitPricePaise = resolveServiceSellingPricePaise(service);
+    const mrpPaise = Math.max(0, Math.round((Number(service.serviceCost) || 0) * 100));
+    const discountPaise = Math.max(mrpPaise - unitPricePaise, 0);
+
     const snapshot = await resolveCommissionSnapshot({
-      booking: { baseAmount: baseAmountNum, itemType: "service" },
+      booking: {
+        servicePricePaise: unitPricePaise,
+        discountAmountPaise: discountPaise,
+        itemType: "service",
+      },
       service,
       tipAmountRupees: toFiniteNumber(req.body?.tipAmount) || 0,
       gstPercentage,

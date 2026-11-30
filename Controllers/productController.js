@@ -361,13 +361,13 @@ export const replaceProductImages = async (req, res) => {
 /* ================= GET ALL PRODUCTS ================= */
 export const getProduct = async (req, res) => {
   try {
-    const { search, categoryId, type, usageType, active, page, limit } = req.query;
+    const { search, categoryId, type, usageType, active, includeInactive, all, page, limit } = req.query;
     let query = {};
 
     // 🔒 Validate + normalize pagination inputs so they can't be abused with
     // huge limits / NaN and are actually applied to the query.
     const pageNum = Math.max(1, parseInt(page, 10) || 1);
-    const limitNum = Math.min(100, Math.max(1, parseInt(limit, 10) || 20));
+    const limitNum = Math.min(1000, Math.max(1, parseInt(limit, 10) || 20));
     const skipNum = (pageNum - 1) * limitNum;
 
     if (categoryId !== undefined) {
@@ -381,7 +381,15 @@ export const getProduct = async (req, res) => {
       query.categoryId = categoryId;
     }
 
-    if (active !== undefined) query.isActive = active === "true";
+    const shouldIncludeAll =
+      String(includeInactive).toLowerCase() === "true" ||
+      String(all).toLowerCase() === "true" ||
+      active === "all" ||
+      (req.user && ["Owner", "Admin"].includes(req.user.role));
+
+    if (!shouldIncludeAll && active !== undefined) {
+      query.isActive = active === "true" || active === true;
+    }
     if (type) query.productType = { $regex: type, $options: "i" };
     if (usageType) query.usageType = usageType;
 
@@ -557,20 +565,27 @@ export const updateProduct = async (req, res) => {
       });
     }
 
-    if (pricingModelValue === "fixed" && (priceFrom === undefined || priceTo === undefined)) {
-      return res.status(400).json({
-        success: false,
-        message: "Both estimatedPriceFrom and estimatedPriceTo are required for fixed pricing",
-        result: {},
-      });
-    }
+    const isModifyingPricing =
+      updateData.hasOwnProperty("pricingModel") ||
+      updateData.hasOwnProperty("estimatedPriceFrom") ||
+      updateData.hasOwnProperty("estimatedPriceTo");
 
-    if (pricingModelValue === "starting_from" && priceFrom === undefined) {
-      return res.status(400).json({
-        success: false,
-        message: "estimatedPriceFrom is required for starting_from pricing",
-        result: {},
-      });
+    if (isModifyingPricing) {
+      if (pricingModelValue === "fixed" && (priceFrom === undefined || priceTo === undefined)) {
+        return res.status(400).json({
+          success: false,
+          message: "Both estimatedPriceFrom and estimatedPriceTo are required for fixed pricing",
+          result: {},
+        });
+      }
+
+      if (pricingModelValue === "starting_from" && priceFrom === undefined) {
+        return res.status(400).json({
+          success: false,
+          message: "estimatedPriceFrom is required for starting_from pricing",
+          result: {},
+        });
+      }
     }
 
     if (updateData.hasOwnProperty("estimatedPriceFrom")) {
@@ -578,6 +593,10 @@ export const updateProduct = async (req, res) => {
     }
     if (updateData.hasOwnProperty("estimatedPriceTo")) {
       updateData.estimatedPriceTo = priceTo;
+    }
+
+    if (updateData.hasOwnProperty("isActive")) {
+      updateData.isActive = toBooleanOrUndefined(updateData.isActive);
     }
 
     if (updateData.hasOwnProperty("siteInspectionRequired")) {
