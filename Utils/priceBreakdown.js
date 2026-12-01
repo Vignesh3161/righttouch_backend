@@ -150,56 +150,120 @@ export const serializeServiceForRole = (service, role = null) => {
   const mrpPricePaise = Math.max(0, Math.round(finiteNumber(raw.serviceCost, 0) * 100));
   const sellingPricePaise = resolveServiceSellingPricePaise(raw);
   const displayPrice = sellingPricePaise / 100;
+  const mrp = mrpPricePaise / 100;
   const discountAmount = Math.max(0, mrpPricePaise - sellingPricePaise) / 100;
+  const discountPercentage =
+    raw.serviceDiscountPercentage !== undefined && raw.serviceDiscountPercentage !== null
+      ? clampPercentage(raw.serviceDiscountPercentage)
+      : mrp > 0 && discountAmount > 0
+        ? Math.round((discountAmount / mrp) * 100)
+        : 0;
+
+  const baseResult = {
+    price: displayPrice,
+    exactPriceWithGst: displayPrice,
+    discountedPrice: displayPrice,
+    sellingPricePaise,
+    displayPrice,
+    displayPricePaise: sellingPricePaise,
+    mrp,
+    mrpPrice: mrp,
+    mrpPricePaise,
+    discountAmount,
+    discountPercentage,
+    gstIncluded: true,
+  };
 
   if (role === "Admin" || role === "Owner") {
     return {
       ...pickAllowedFields(raw, ADMIN_SERVICE_FIELDS),
-      discountAmount,
-      discountedPrice: displayPrice,
-      sellingPricePaise,
-      displayPrice,
-      displayPricePaise: sellingPricePaise,
-      mrpPricePaise,
-      gstIncluded: true,
+      ...baseResult,
     };
   }
 
   return {
     ...pickAllowedFields(raw, CUSTOMER_SERVICE_FIELDS),
-    discountAmount,
-    discountedPrice: displayPrice,
-    sellingPricePaise,
-    displayPrice,
-    displayPricePaise: sellingPricePaise,
-    mrpPricePaise,
-    gstIncluded: true,
+    ...baseResult,
   };
 };
 
 export const buildPriceBreakdownFromSnapshot = (snapshot = {}, { variant = "customer" } = {}) => {
   const baseAmountPaise = toPaise(snapshot.baseAmountPaise);
   const gstAmountPaise = toPaise(snapshot.gstAmountPaise);
+  const discountAmountPaise = toPaise(snapshot.discountAmountPaise);
+  const tipAmountPaise = toPaise(snapshot.tipAmountPaise);
+  const totalAmountPaise = toPaise(snapshot.totalAmountPaise);
   const gstPercentage = finiteNumber(snapshot.gstPercentage, 0);
   const calculationVersion = finiteNumber(snapshot.calculationVersion, 1);
+  const gstIncluded = snapshot.gstIncluded === true || calculationVersion >= 3;
+
+  const baseAmount = baseAmountPaise / 100;
+  const gstAmount = gstAmountPaise / 100;
+  const discountAmount = discountAmountPaise / 100;
+  const tipAmount = tipAmountPaise / 100;
+  const totalAmount = totalAmountPaise / 100;
+  const serviceSellingPricePaise = baseAmountPaise + gstAmountPaise;
+  const serviceSellingPrice = serviceSellingPricePaise / 100;
+  const mrpAmountPaise = serviceSellingPricePaise + discountAmountPaise;
+  const mrpAmount = mrpAmountPaise / 100;
+
+  const split = {
+    mrp: mrpAmount,
+    mrpAmount,
+    discount: discountAmount,
+    discountAmount,
+    itemTotal: serviceSellingPrice,
+    serviceSellingPrice,
+    subtotal: serviceSellingPrice,
+    baseAmount,
+    taxableAmount: baseAmount,
+    gstPercentage,
+    gstAmount,
+    tipAmount,
+    totalAmount,
+    gstIncluded,
+    mrpAmountPaise,
+    serviceSellingPricePaise,
+    baseAmountPaise,
+    discountAmountPaise,
+    taxableAmountPaise: baseAmountPaise,
+    gstAmountPaise,
+    tipAmountPaise,
+    totalAmountPaise,
+  };
 
   const breakdown = {
+    mrpAmountPaise,
+    mrpAmount,
+    serviceSellingPricePaise,
+    serviceSellingPrice,
+    itemTotal: serviceSellingPrice,
+    subtotal: serviceSellingPrice,
     baseAmountPaise,
-    discountAmountPaise: toPaise(snapshot.discountAmountPaise),
+    baseAmount,
+    discountAmountPaise,
+    discountAmount,
     taxableAmountPaise: baseAmountPaise,
+    taxableAmount: baseAmount,
     gstPercentage,
     gstAmountPaise,
+    gstAmount,
     // v1/v2 snapshots used EXCLUSIVE GST; only v3+ (or an explicit flag on the
     // snapshot) is inclusive. Historical snapshots render exactly as before.
-    gstIncluded: snapshot.gstIncluded === true || calculationVersion >= 3,
-    tipAmountPaise: toPaise(snapshot.tipAmountPaise),
-    totalAmountPaise: toPaise(snapshot.totalAmountPaise),
+    gstIncluded,
+    tipAmountPaise,
+    tipAmount,
+    totalAmountPaise,
+    totalAmount,
+    split,
   };
 
   if (variant === "admin") {
     breakdown.commissionPercentage = finiteNumber(snapshot.commissionPercentage, 0);
     breakdown.commissionAmountPaise = toPaise(snapshot.commissionAmountPaise);
     breakdown.technicianAmountPaise = toPaise(snapshot.technicianAmountPaise);
+    breakdown.commissionAmount = breakdown.commissionAmountPaise / 100;
+    breakdown.technicianAmount = breakdown.technicianAmountPaise / 100;
     breakdown.commissionRuleSource = snapshot.commissionRuleSource ?? null;
     breakdown.calculationVersion = calculationVersion;
   }
@@ -230,18 +294,71 @@ export const buildCartLinePriceBreakdown = ({
     gstPercentage: resolvedRate,
   } = splitInclusiveGst(inclusivePricePaise, gstPercentage);
   const tipPaise = Math.max(toPaise(tipAmountPaise), 0);
+  const totalAmountPaise = baseAmountPaise + gstAmountPaise + tipPaise;
 
-  return {
+  const unitPrice = unitPricePaise / 100;
+  const mrp = serviceCost;
+  const mrpAmount = mrpAmountPaise / 100;
+  const serviceSellingPrice = inclusivePricePaise / 100;
+  const itemTotal = serviceSellingPrice;
+  const discountAmount = discountAmountPaise / 100;
+  const baseAmount = baseAmountPaise / 100;
+  const taxableAmount = baseAmountPaise / 100;
+  const gstAmount = gstAmountPaise / 100;
+  const tipAmount = tipPaise / 100;
+  const totalAmount = totalAmountPaise / 100;
+
+  const split = {
+    mrp: mrpAmount,
+    mrpAmount,
+    discount: discountAmount,
+    discountAmount,
+    itemTotal,
+    serviceSellingPrice,
+    subtotal: serviceSellingPrice,
+    baseAmount,
+    taxableAmount,
+    gstPercentage: resolvedRate,
+    gstAmount,
+    tipAmount,
+    totalAmount,
+    gstIncluded: true,
     mrpAmountPaise,
     serviceSellingPricePaise: inclusivePricePaise,
     baseAmountPaise,
     discountAmountPaise,
     taxableAmountPaise: baseAmountPaise,
+    gstAmountPaise,
+    tipAmountPaise: tipPaise,
+    totalAmountPaise,
+  };
+
+  return {
+    unitPrice,
+    price: unitPrice,
+    exactPriceWithGst: serviceSellingPrice,
+    mrp,
+    mrpAmount,
+    mrpAmountPaise,
+    serviceSellingPrice,
+    serviceSellingPricePaise: inclusivePricePaise,
+    itemTotal,
+    subtotal: serviceSellingPrice,
+    baseAmount,
+    baseAmountPaise,
+    discountAmount,
+    discountAmountPaise,
+    taxableAmount,
+    taxableAmountPaise: baseAmountPaise,
     gstPercentage: resolvedRate,
+    gstAmount,
     gstAmountPaise,
     gstIncluded: true,
+    tipAmount,
     tipAmountPaise: tipPaise,
-    totalAmountPaise: baseAmountPaise + gstAmountPaise + tipPaise,
+    totalAmount,
+    totalAmountPaise,
+    split,
   };
 };
 
@@ -286,9 +403,57 @@ export const aggregatePriceBreakdowns = (breakdowns = []) => {
     else if (rate !== itemRate) uniformRate = false;
   }
 
+  const gstPercentage = uniformRate ? (rate ?? 0) : null;
+  const mrpAmount = totals.mrpAmountPaise / 100;
+  const serviceSellingPrice = totals.serviceSellingPricePaise / 100;
+  const itemTotal = serviceSellingPrice;
+  const subtotal = serviceSellingPrice;
+  const baseAmount = totals.baseAmountPaise / 100;
+  const taxableAmount = totals.taxableAmountPaise / 100;
+  const discountAmount = totals.discountAmountPaise / 100;
+  const gstAmount = totals.gstAmountPaise / 100;
+  const tipAmount = totals.tipAmountPaise / 100;
+  const totalAmount = totals.totalAmountPaise / 100;
+
+  const split = {
+    mrp: mrpAmount,
+    mrpAmount,
+    discount: discountAmount,
+    discountAmount,
+    itemTotal,
+    serviceSellingPrice,
+    subtotal,
+    baseAmount,
+    taxableAmount,
+    gstPercentage,
+    gstAmount,
+    tipAmount,
+    totalAmount,
+    gstIncluded: true,
+    mrpAmountPaise: totals.mrpAmountPaise,
+    serviceSellingPricePaise: totals.serviceSellingPricePaise,
+    baseAmountPaise: totals.baseAmountPaise,
+    discountAmountPaise: totals.discountAmountPaise,
+    taxableAmountPaise: totals.taxableAmountPaise,
+    gstAmountPaise: totals.gstAmountPaise,
+    tipAmountPaise: totals.tipAmountPaise,
+    totalAmountPaise: totals.totalAmountPaise,
+  };
+
   return {
     ...totals,
-    gstPercentage: uniformRate ? (rate ?? 0) : null,
+    mrpAmount,
+    serviceSellingPrice,
+    itemTotal,
+    subtotal,
+    baseAmount,
+    discountAmount,
+    taxableAmount,
+    gstAmount,
+    tipAmount,
+    totalAmount,
+    gstPercentage,
     gstIncluded: true,
+    split,
   };
 };

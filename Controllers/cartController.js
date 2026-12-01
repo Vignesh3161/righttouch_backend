@@ -52,16 +52,21 @@ const formatCartItemWithBreakdown = ({ cartItem, service = null, gstPercentage =
                 ? raw.itemId
                 : null;
     const safeItem = resolvedService ? serializeServiceForRole(resolvedService, "Customer") : null;
+    const priceBreakdown = buildCartLinePriceBreakdown({
+        service: resolvedService || {},
+        quantity: raw.quantity || 1,
+        tipAmountPaise: sanitizeTipPaise(raw.tipAmountPaise),
+        gstPercentage,
+    });
     return {
         ...raw,
         itemId: resolvedService?._id || raw.itemId,
         item: safeItem,
-        priceBreakdown: buildCartLinePriceBreakdown({
-            service: resolvedService || {},
-            quantity: raw.quantity || 1,
-            tipAmountPaise: sanitizeTipPaise(raw.tipAmountPaise),
-            gstPercentage,
-        }),
+        unitPrice: priceBreakdown.unitPrice,
+        price: priceBreakdown.unitPrice,
+        exactPriceWithGst: priceBreakdown.exactPriceWithGst,
+        priceBreakdown,
+        split: priceBreakdown.split,
     };
 };
 
@@ -103,19 +108,26 @@ const buildCheckoutReplay = async (res, bookings) => {
         0
     );
     const firstId = serviceBookings[0]?.bookingId;
+    const summary = aggregatePriceBreakdowns(
+        serviceBookings.map((booking) => booking.priceBreakdown)
+    );
     return res.status(200).json({
         success: true,
         message: "Service booking confirmed successfully",
         result: {
             serviceBookings,
-            priceBreakdown: aggregatePriceBreakdowns(
-                serviceBookings.map((booking) => booking.priceBreakdown)
-            ),
+            priceBreakdown: summary,
+            summary,
+            split: summary.split,
             totalAmountPaise,
             totalAmount: totalAmountPaise / 100,
             _id: firstId,
             bookingId: firstId,
             deduped: true,
+        },
+        meta: {
+            summary,
+            split: summary.split,
         },
     });
 };
@@ -230,11 +242,16 @@ export const addToCart = async (req, res) => {
 
         await refreshGstConfigIfStale();
         const gstPercentage = getGstPercentage();
+        const formatted = formatCartItemWithBreakdown({ cartItem, gstPercentage });
 
         res.status(200).json({
             success: true,
             message: `${itemType} added to cart`,
-            result: formatCartItemWithBreakdown({ cartItem, gstPercentage }),
+            result: formatted,
+            meta: {
+                summary: formatted.priceBreakdown,
+                split: formatted.split,
+            },
         });
     } catch (error) {
         if (res.headersSent) return;
@@ -260,11 +277,15 @@ export const getMyCart = async (req, res) => {
         const gstPercentage = getGstPercentage();
 
         if (!cartItems.length) {
+            const emptySummary = aggregatePriceBreakdowns([]);
             return res.status(200).json({
                 success: true,
                 message: "Cart is empty",
                 result: [],
-                meta: { summary: aggregatePriceBreakdowns([]) },
+                meta: {
+                    summary: emptySummary,
+                    split: emptySummary.split,
+                },
             });
         }
 
@@ -285,7 +306,10 @@ export const getMyCart = async (req, res) => {
             success: true,
             message: "Cart fetched successfully",
             result,
-            meta: { summary },
+            meta: {
+                summary,
+                split: summary.split,
+            },
         });
     } catch (error) {
         if (res.headersSent) return;
@@ -347,11 +371,16 @@ export const updateCartItem = async (req, res) => {
 
         await refreshGstConfigIfStale();
         const gstPercentage = getGstPercentage();
+        const formatted = formatCartItemWithBreakdown({ cartItem, gstPercentage });
 
         res.status(200).json({
             success: true,
             message: "Cart item updated",
-            result: formatCartItemWithBreakdown({ cartItem, gstPercentage }),
+            result: formatted,
+            meta: {
+                summary: formatted.priceBreakdown,
+                split: formatted.split,
+            },
         });
     } catch (error) {
         if (res.headersSent) return;
@@ -391,11 +420,16 @@ export const getCartById = async (req, res) => {
 
         await refreshGstConfigIfStale();
         const gstPercentage = getGstPercentage();
+        const formatted = formatCartItemWithBreakdown({ cartItem, gstPercentage });
 
         res.status(200).json({
             success: true,
             message: "Cart item fetched",
-            result: formatCartItemWithBreakdown({ cartItem, gstPercentage }),
+            result: formatted,
+            meta: {
+                summary: formatted.priceBreakdown,
+                split: formatted.split,
+            },
         });
     } catch (error) {
         if (res.headersSent) return;
@@ -547,11 +581,16 @@ export const updateCartById = async (req, res) => {
 
         await refreshGstConfigIfStale();
         const gstPercentage = getGstPercentage();
+        const formatted = formatCartItemWithBreakdown({ cartItem, gstPercentage });
 
         res.status(200).json({
             success: true,
             message: "Cart item updated",
-            result: formatCartItemWithBreakdown({ cartItem, gstPercentage }),
+            result: formatted,
+            meta: {
+                summary: formatted.priceBreakdown,
+                split: formatted.split,
+            },
         });
     } catch (error) {
         if (res.headersSent) return;
@@ -1416,17 +1455,24 @@ export const checkout = async (req, res) => {
         const firstId = bookingResults.serviceBookings?.[0]?.bookingId;
 
         bookingResults.totalAmount = bookingResults.totalAmountPaise / 100;
+        const summary = aggregatePriceBreakdowns(
+            bookingResults.serviceBookings.map((booking) => booking.priceBreakdown)
+        );
 
         return res.status(200).json({
             success: true,
             message: responseMessage,
             result: {
                 ...bookingResults,
-                priceBreakdown: aggregatePriceBreakdowns(
-                    bookingResults.serviceBookings.map((booking) => booking.priceBreakdown)
-                ),
+                priceBreakdown: summary,
+                summary,
+                split: summary.split,
                 _id: firstId,
                 bookingId: firstId,
+            },
+            meta: {
+                summary,
+                split: summary.split,
             },
         });
     } catch (error) {
