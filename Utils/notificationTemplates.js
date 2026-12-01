@@ -16,6 +16,18 @@ const TEMPLATES = {
       body: `Booking ${bookingCode || ""} scheduled for ${scheduledAt || "soon"} is at risk of delay (${delayMinutes || 25} min remaining).`.trim(),
     }),
   },
+  SCHEDULED_POOL_OVERDUE: {
+    en: ({ bookingCode, serviceName, scheduledTime } = {}) => ({
+      title: "🚨 Scheduled Job Overdue & Unassigned",
+      body: `Booking ${bookingCode || ""} (${serviceName || "Service"}) missed its ${scheduledTime || "scheduled"} start window with no technician assigned. Open Scheduling Ops to assign, reschedule, or cancel.`.trim(),
+    }),
+  },
+  BOOKING_OVERDUE_RESCHEDULE_OFFER: {
+    en: ({ bookingCode, serviceName } = {}) => ({
+      title: "⏰ Need to Reschedule Your Booking?",
+      body: `No technician could reach ${serviceName || "your service"} (${bookingCode || ""}) on time. We are working on it—you can reschedule to a new time slot anytime in the app.`.trim(),
+    }),
+  },
   COMPLAINT_SLA_BREACH: {
     en: ({ reportId, elapsedHours } = {}) => ({
       title: "🚨 Complaint SLA Breached",

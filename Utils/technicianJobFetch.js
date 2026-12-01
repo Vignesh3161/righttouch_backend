@@ -7,6 +7,7 @@ import TechnicianKyc from "../Schemas/TechnicianKYC.js";
 import { resolveOperationalCityFromCoordinates } from "./technicianMatching.js";
 import { evaluateTechnicianEligibility } from "../Services/technicianEligibilityService.js";
 import { getGpsState } from "./locationConfig.js";
+import { getTechLastPing } from "./technicianGeo.js";
 import { bookingDeadlineFilter } from "./bookingStatus.js";
 import {
     buildJobScheduleFields,
@@ -57,7 +58,8 @@ export const fetchTechnicianJobsInternal = async (technicianProfileId) => {
             return [];
         }
 
-        const gps = getGpsState(technician, "FETCH");
+        const redisPingMs = await getTechLastPing(technicianProfileId);
+        const gps = getGpsState(technician, "FETCH", redisPingMs);
         if (!gps.valid) {
             console.log(`[fetchJobsInternal] Tech ${technicianProfileId} has invalid/missing GPS coordinates. Hiding jobs.`);
             return [];

@@ -11,8 +11,13 @@ import ServiceBooking from "../Schemas/ServiceBooking.js";
 import User from "../Schemas/User.js";
 import DistrictPermissionHistory from "../Schemas/DistrictPermissionHistory.js";
 import PolygonVersion from "../Schemas/PolygonVersion.js";
+import AuditLog from "../Schemas/AuditLog.js";
+import JobBroadcast from "../Schemas/TechnicianBroadcast.js";
+import TechnicianBookingOffer from "../Schemas/TechnicianBookingOffer.js";
+import DispatchOutbox from "../Schemas/DispatchOutbox.js";
 import { validateAndSanitizePolygon, checkZoneOverlap } from "../Utils/geoValidation.js";
 import { checkTechnicianEligibility } from "../Services/technicianEligibilityService.js";
+import { STALENESS_SECONDS } from "../Utils/locationConfig.js";
 import { resolveServiceAvailability } from "../Services/serviceAvailabilityService.js";
 import { haversineMeters } from "../Utils/feasibility.js";
 import { isValidObjectId, exactRegex, containsRegex, clampLimit, clampPage, internalError } from "../Utils/safeQuery.js";
@@ -746,6 +751,7 @@ export const inspectJobLocation = async (req, res) => {
       const eligibility = await checkTechnicianEligibility({
         technician: tech._id,
         booking,
+        mode: booking?.bookingType === "schedule" ? "ACCEPT" : "BROADCAST",
       });
 
       const distMeters = haversineMeters(
@@ -1035,7 +1041,7 @@ export const validatePolygonPreview = async (req, res) => {
 
 export const getZoneHealthDashboard = async (req, res) => {
   try {
-    const cutoffStale = new Date(Date.now() - 90 * 1000); // 90 second freshness gate
+    const cutoffStale = new Date(Date.now() - STALENESS_SECONDS * 1000); // Dynamic GPS freshness gate
 
     const [
       activeDistricts,
@@ -1044,6 +1050,9 @@ export const getZoneHealthDashboard = async (req, res) => {
       staleTechsCount,
       totalServicesCount,
       disabledServicesCount,
+      districts,
+      techByDistrictAgg,
+      activeBookingsAgg,
     ] = await Promise.all([
       OperationalCity.countDocuments({ status: "ACTIVE" }),
       OperationalCity.countDocuments({ status: "INACTIVE" }),
@@ -1054,14 +1063,115 @@ export const getZoneHealthDashboard = async (req, res) => {
       }),
       Service.countDocuments({ isActive: true }),
       ServiceAvailability.countDocuments({ status: "DISABLED" }),
+      OperationalCity.find({})
+        .select("_id name districtName status city state")
+        .sort({ name: 1 })
+        .limit(100)
+        .lean(),
+      TechnicianProfile.aggregate([
+        { $match: { workStatus: { $in: ["approved", "trained"] } } },
+        { $unwind: { path: "$enabledDistrictIds", preserveNullAndEmptyArrays: false } },
+        {
+          $group: {
+            _id: "$enabledDistrictIds",
+            totalTechs: { $sum: 1 },
+            onlineTechs: {
+              $sum: {
+                $cond: [{ $eq: ["$availability.isOnline", true] }, 1, 0],
+              },
+            },
+            freshTechs: {
+              $sum: {
+                $cond: [
+                  {
+                    $and: [
+                      { $eq: ["$availability.isOnline", true] },
+                      { $gte: ["$locationUpdatedAt", cutoffStale] },
+                    ],
+                  },
+                  1,
+                  0,
+                ],
+              },
+            },
+          },
+        },
+      ]),
+      ServiceBooking.aggregate([
+        {
+          $match: {
+            isArchived: { $ne: true },
+            status: { $in: ["pending", "broadcasted", "accepted", "on_the_way", "reached", "in_progress"] },
+          },
+        },
+        {
+          $group: {
+            _id: "$districtId",
+            activeJobs: { $sum: 1 },
+            unassignedJobs: {
+              $sum: {
+                $cond: [{ $eq: ["$technicianId", null] }, 1, 0],
+              },
+            },
+            assignedJobs: {
+              $sum: {
+                $cond: [{ $ne: ["$technicianId", null] }, 1, 0],
+              },
+            },
+          },
+        },
+      ]),
     ]);
+
+    const techMap = new Map(techByDistrictAgg.map((t) => [String(t._id), t]));
+    const jobMap = new Map(activeBookingsAgg.map((j) => [String(j._id), j]));
+
+    let totalActiveJobs = 0;
+    let totalAssignedJobs = 0;
+    for (const j of activeBookingsAgg) {
+      totalActiveJobs += j.activeJobs || 0;
+      totalAssignedJobs += j.assignedJobs || 0;
+    }
+
+    const zones = districts.map((d) => {
+      const idStr = String(d._id);
+      const tStats = techMap.get(idStr) || { totalTechs: 0, onlineTechs: 0, freshTechs: 0 };
+      const jStats = jobMap.get(idStr) || { activeJobs: 0, unassignedJobs: 0, assignedJobs: 0 };
+      const isUnderSupplied =
+        d.status === "ACTIVE" &&
+        ((jStats.unassignedJobs > 0 && tStats.onlineTechs === 0) ||
+          tStats.onlineTechs < jStats.unassignedJobs);
+      return {
+        zoneId: idStr,
+        name: d.name || d.districtName || d.city || "District",
+        state: d.state || null,
+        status: d.status || "INACTIVE",
+        totalTechs: tStats.totalTechs,
+        onlineTechs: tStats.onlineTechs,
+        freshGpsTechs: tStats.freshTechs,
+        activeJobs: jStats.activeJobs,
+        unassignedJobs: jStats.unassignedJobs,
+        assignedJobs: jStats.assignedJobs,
+        isUnderSupplied,
+      };
+    });
+
+    const underSuppliedCount = zones.filter((z) => z.isUnderSupplied).length;
+    const slotFulfillmentRatio =
+      totalActiveJobs > 0 ? Math.round((totalAssignedJobs / totalActiveJobs) * 100) : null;
 
     const { getRedisClient } = await import("../Utils/redisDedupe.js");
     const redisClient = await getRedisClient();
+    const redisConnected = Boolean(redisClient?.isReady);
 
     return res.status(200).json({
       success: true,
       result: {
+        zones,
+        totalZones: zones.length,
+        underSuppliedCount,
+        geoEngineStatus: redisConnected ? "OPERATIONAL" : "DEGRADED",
+        slotFulfillmentRatio,
         districtHealth: {
           activeDistricts,
           inactiveDistricts,
@@ -1072,7 +1182,7 @@ export const getZoneHealthDashboard = async (req, res) => {
           staleGpsTechnicians: staleTechsCount,
           totalActiveServices: totalServicesCount,
           disabledServiceRules: disabledServicesCount,
-          redisStatus: redisClient?.isReady ? "CONNECTED" : "DISCONNECTED",
+          redisStatus: redisConnected ? "CONNECTED" : "DISCONNECTED",
           mongoSpatialStatus: "OPERATIONAL",
         },
       },
@@ -1191,7 +1301,7 @@ export const listAdminTechnicians = async (req, res) => {
     // old in-memory filters: missing timestamps count as stale; missing
     // coordinates count as missing).
     const now = Date.now();
-    const freshCutoff = new Date(now - 90 * 1000);
+    const freshCutoff = new Date(now - STALENESS_SECONDS * 1000);
     const fresh30Cutoff = new Date(now - 30 * 1000);
     const andClauses = [];
     if (gpsStatus && gpsStatus !== "All") {
@@ -1289,10 +1399,10 @@ export const listAdminTechnicians = async (req, res) => {
       const lastUpdate = tech.locationUpdatedAt ? new Date(tech.locationUpdatedAt).getTime() : 0;
       const ageSeconds = lastUpdate > 0 ? Math.floor((now - lastUpdate) / 1000) : 9999;
 
-      let freshnessBadge = "STALE (>90s)";
+      let freshnessBadge = `STALE (>${STALENESS_SECONDS}s)`;
       if (ageSeconds < 30) freshnessBadge = "< 30s (Fresh)";
       else if (ageSeconds <= 60) freshnessBadge = "30-60s";
-      else if (ageSeconds <= 90) freshnessBadge = "60-90s";
+      else if (ageSeconds <= STALENESS_SECONDS) freshnessBadge = `60-${STALENESS_SECONDS}s`;
 
       // NOTE (B-08): GPS-status/freshness filtering now happens in the DB
       // query above with identical bucket semantics; badges below are
@@ -1314,6 +1424,7 @@ export const listAdminTechnicians = async (req, res) => {
         eligibility = await checkTechnicianEligibility({
           technician: tech._id,
           booking: targetBooking,
+          mode: targetBooking?.bookingType === "schedule" ? "ACCEPT" : "BROADCAST",
         });
       }
 
@@ -1433,8 +1544,8 @@ export const getAdminTechnicianDetails = async (req, res) => {
           coordinates: tech.location?.coordinates || null,
           locationUpdatedAt: tech.locationUpdatedAt,
           ageSeconds,
-          isFresh: ageSeconds <= 90,
-          freshnessBadge: ageSeconds <= 90 ? "Fresh (<=90s)" : "Stale (>90s)",
+          isFresh: ageSeconds <= STALENESS_SECONDS,
+          freshnessBadge: ageSeconds <= STALENESS_SECONDS ? `Fresh (<=${STALENESS_SECONDS}s)` : `Stale (>${STALENESS_SECONDS}s)`,
         },
         permissions: {
           primaryDistrict: primaryDistrictDoc || { name: tech.city || "Unassigned" },
@@ -1488,10 +1599,14 @@ export const updateTechnicianVerification = async (req, res) => {
       tech.workStatus = "suspended";
       tech.availability = tech.availability || {};
       tech.availability.isOnline = false;
+      tech.availability.offlineReason = "verification_revoked";
+      tech.availability.offlineAt = new Date();
     } else if (action === "SUSPEND") {
       tech.workStatus = "suspended";
       tech.availability = tech.availability || {};
       tech.availability.isOnline = false;
+      tech.availability.offlineReason = "verification_revoked";
+      tech.availability.offlineAt = new Date();
     } else {
       return res.status(400).json({ success: false, message: "Invalid action. Allowed: APPROVE, REJECT, SUSPEND, REACTIVATE" });
     }
@@ -1564,19 +1679,187 @@ export const getJobBroadcastAudit = async (req, res) => {
     if (!isValidObjectId(bookingId)) {
       return res.status(400).json({ success: false, message: "Invalid bookingId", code: "INVALID_ID" });
     }
-    const booking = await ServiceBooking.findById(bookingId).lean();
+    const booking = await ServiceBooking.findById(bookingId)
+      .populate({
+        path: "technicianId",
+        select: "userId technicianName",
+        populate: { path: "userId", select: "fname lname mobileNumber" },
+      })
+      .lean();
     if (!booking) return res.status(404).json({ success: false, message: "Booking not found" });
 
+    const [broadcasts, offers, outboxRows, auditLogs] = await Promise.all([
+      JobBroadcast.find({ bookingId })
+        .populate({
+          path: "technicianId",
+          select: "userId technicianName",
+          populate: { path: "userId", select: "fname lname mobileNumber" },
+        })
+        .sort({ createdAt: 1 })
+        .lean(),
+      TechnicianBookingOffer.find({ bookingId })
+        .populate({
+          path: "technicianId",
+          select: "userId technicianName",
+          populate: { path: "userId", select: "fname lname mobileNumber" },
+        })
+        .sort({ offeredAt: 1, createdAt: 1 })
+        .lean(),
+      DispatchOutbox.find({ bookingId })
+        .populate({
+          path: "technicianId",
+          select: "userId technicianName",
+          populate: { path: "userId", select: "fname lname mobileNumber" },
+        })
+        .sort({ createdAt: 1 })
+        .lean(),
+      AuditLog.find({ targetType: "ServiceBooking", targetId: bookingId })
+        .populate("actor", "fname lname role email")
+        .sort({ createdAt: 1 })
+        .lean(),
+    ]);
+
     const attempts = Array.isArray(booking.assignmentAttempts) ? booking.assignmentAttempts : [];
+    const attemptTechIds = [...new Set(attempts.map((a) => String(a.technicianId || "")).filter(Boolean))];
+    const attemptTechs = attemptTechIds.length
+      ? await TechnicianProfile.find({ _id: { $in: attemptTechIds } })
+          .select("userId technicianName")
+          .populate("userId", "fname lname mobileNumber")
+          .lean()
+      : [];
+    const attemptTechMap = new Map(attemptTechs.map((t) => [String(t._id), t]));
+
+    const formatTechName = (techObj) => {
+      if (!techObj) return "Technician";
+      const u = techObj.userId || {};
+      return `${u.fname || ""} ${u.lname || ""}`.trim() || techObj.technicianName || "Technician";
+    };
+
+    const attemptsEnriched = attempts.map((a) => {
+      const tProfile = attemptTechMap.get(String(a.technicianId || ""));
+      return {
+        ...a,
+        technicianName: formatTechName(tProfile),
+        technicianMobile: tProfile?.userId?.mobileNumber || null,
+      };
+    });
+
+    const timeline = [];
+    if (booking.createdAt) {
+      timeline.push({
+        id: `created:${booking._id}`,
+        timestamp: booking.createdAt,
+        category: "booking",
+        title: booking.scheduledPool?.enabled ? "Added to scheduled job pool" : "Booking created",
+        detail: `${booking.bookingType === "instant" ? "Instant" : "Scheduled"} job created`,
+        actor: "Customer",
+      });
+    }
+    for (const b of broadcasts) {
+      timeline.push({
+        id: `broadcast:${b._id}`,
+        timestamp: b.createdAt || b.sentAt,
+        category: "broadcast",
+        title: `Broadcast ${b.status || "sent"} to ${formatTechName(b.technicianId)}`,
+        detail: b.expiredReason ? `Reason: ${b.expiredReason}` : `Wave v${b.version || 1}`,
+        actor: "Dispatch Engine",
+      });
+    }
+    for (const o of offers) {
+      timeline.push({
+        id: `offer:${o._id}`,
+        timestamp: o.respondedAt || o.offeredAt || o.createdAt,
+        category: "offer",
+        title: `Technician offer ${o.decision || "offered"} — ${formatTechName(o.technicianId)}`,
+        detail: o.responseLatencyMs != null ? `Responded in ${Math.round(o.responseLatencyMs / 1000)}s` : null,
+        actor: formatTechName(o.technicianId),
+      });
+    }
+    for (const q of outboxRows) {
+      timeline.push({
+        id: `outbox:${q._id}`,
+        timestamp: q.completedAt || q.updatedAt || q.createdAt,
+        category: "outbox",
+        title: `Notification delivery (${q.kind || "job_new"}): ${q.status}`,
+        detail: q.lastError || `Attempts: ${q.attempts || 0}`,
+        actor: "Dispatch Worker",
+      });
+    }
+    for (const a of attemptsEnriched) {
+      const ts = a.releasedAt || a.acceptedAt;
+      if (!ts) continue;
+      timeline.push({
+        id: `attempt:${a._id || a.attemptNumber}:${ts}`,
+        timestamp: ts,
+        category: "assignment",
+        title:
+          a.status === "assigned"
+            ? `Technician assigned: ${a.technicianName}`
+            : `Technician ${a.status}: ${a.technicianName}`,
+        detail: a.releaseReason || a.reason || null,
+        actor: a.assignedByRole || "System",
+      });
+    }
+    if (booking.scheduledPool?.escalatedAt) {
+      timeline.push({
+        id: `escalated:${booking._id}`,
+        timestamp: booking.scheduledPool.escalatedAt,
+        category: "watchdog",
+        title: "Escalated for admin review",
+        detail: "Scheduled pool SLA threshold reached before a technician claimed it",
+        actor: "Pool Watchdog",
+      });
+    }
+    if (booking.scheduledPool?.overdueAt) {
+      timeline.push({
+        id: `overdue:${booking._id}`,
+        timestamp: booking.scheduledPool.overdueAt,
+        category: "watchdog",
+        title: "Marked overdue",
+        detail: "Start window passed without an assigned technician",
+        actor: "Pool Watchdog",
+      });
+    }
+    if (booking.scheduledPool?.overdueCustomerNotifiedAt) {
+      timeline.push({
+        id: `overdue_customer:${booking._id}`,
+        timestamp: booking.scheduledPool.overdueCustomerNotifiedAt,
+        category: "watchdog",
+        title: "Customer sent self-reschedule prompt",
+        detail: "Automated Stage 2 overdue follow-up delivered",
+        actor: "Pool Watchdog",
+      });
+    }
+    for (const log of auditLogs) {
+      const actorName = log.actor
+        ? `${log.actor.fname || ""} ${log.actor.lname || ""}`.trim() || log.actor.email || log.actorRole
+        : log.actorRole || "System";
+      timeline.push({
+        id: `audit:${log._id}`,
+        timestamp: log.createdAt,
+        category: "audit",
+        title: String(log.action || "AUDIT").replace(/_/g, " "),
+        detail: log.reason || null,
+        actor: actorName,
+      });
+    }
+
+    timeline.sort((a, b) => new Date(a.timestamp || 0) - new Date(b.timestamp || 0));
 
     return res.status(200).json({
       success: true,
       result: {
         bookingId: booking._id,
         status: booking.status,
+        bookingType: booking.bookingType,
         activeBroadcastVersion: booking.activeBroadcastVersion || 1,
         assignedTechnicianId: booking.technicianId,
-        broadcastAudit: attempts,
+        broadcastAudit: attemptsEnriched,
+        broadcasts,
+        offers,
+        dispatchOutbox: outboxRows,
+        auditLogs,
+        timeline,
       },
     });
   } catch (error) {

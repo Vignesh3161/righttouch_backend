@@ -88,7 +88,9 @@ import {
   getCancellationReasons,
   deleteAllCustomerBookings,
   deleteServiceBooking,
-  deleteBookingAsAdmin,
+  adminCancelBooking,
+  adminRescheduleBooking,
+  adminArchiveBooking,
   getOwnerAllBookings,
   getOwnerBookingById,
   getCompletedServices,
@@ -335,8 +337,10 @@ router.get("/booking/:id/completion-status", Auth, getCompletionStatus);
 router.post("/booking/:id/customer-no-show/respond", Auth, respondToCustomerNoShow);
 router.delete("/booking/deleteAll", Auth, deleteAllCustomerBookings);
 router.delete("/booking/:id", Auth, deleteServiceBooking);
-router.delete("/booking/admin/:id", Auth, authorizeRoles("Admin", "Owner"), deleteBookingAsAdmin);
-router.put("/booking/:id/customer-no-show/compensation", Auth, authorizeRoles("Owner"), reviewCustomerNoShowCompensation);
+router.put("/booking/admin/:id/cancel", Auth, authorizeRoles("Admin", "Owner"), adminCancelBooking);
+router.put("/booking/admin/:id/reschedule", Auth, authorizeRoles("Admin", "Owner"), adminRescheduleBooking);
+router.put("/booking/admin/:id/archive", Auth, authorizeRoles("Admin", "Owner"), adminArchiveBooking);
+router.put("/booking/:id/customer-no-show/compensation", Auth, authorizeRoles("Admin", "Owner"), reviewCustomerNoShowCompensation);
 
 /* ================= BOOK AGAIN ================= */
 router.get("/booking/completed-services", Auth, getCompletedServices);

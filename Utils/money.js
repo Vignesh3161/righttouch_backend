@@ -133,10 +133,70 @@ export const splitInclusiveGst = (servicePricePaise, gstPercentage) => {
   return { baseAmountPaise, gstAmountPaise, gstPercentage: pct };
 };
 
-/** True for snapshots created under the inclusive-GST pricing model. */
-export const isInclusiveGstVersion = (version) => toPaise(version) >= 3;
+
+/**
+ * 🧾 splitExclusiveGst — add GST ON TOP of an ex-GST base price.
+ *
+ *   gstAmountPaise  = round(baseAmountPaise × gstPercentage / 100)
+ *   totalAmountPaise = baseAmountPaise + gstAmountPaise
+ *
+ * At rate 0 the total equals the base, so callers that have not enabled GST
+ * are byte-identical to the pre-GST behaviour.
+ */
+export const splitExclusiveGst = (baseAmountPaise, gstPercentage) => {
+  const base = Math.max(toPaise(baseAmountPaise), 0);
+  let pct = Number(gstPercentage);
+  if (!Number.isFinite(pct) || pct <= 0) {
+    return { baseAmountPaise: base, gstAmountPaise: 0, totalAmountPaise: base, gstPercentage: 0 };
+  }
+  if (pct > 100) pct = 100;
+  const gstAmountPaise = percentageOf(base, pct);
+  return {
+    baseAmountPaise: base,
+    gstAmountPaise,
+    totalAmountPaise: base + gstAmountPaise,
+    gstPercentage: pct,
+  };
+};
+
+/**
+ * Assert the v4 payout invariant:
+ *   commission + commissionGst + tcs + technician === customerTotal
+ * Service GST is a technician liability and is already inside technicianAmount.
+ */
+export const assertV4Split = ({
+  totalAmountPaise,
+  commissionAmountPaise,
+  commissionGstAmountPaise = 0,
+  tcsAmountPaise = 0,
+  technicianAmountPaise,
+}) => {
+  const total = toPaise(totalAmountPaise);
+  const commission = toPaise(commissionAmountPaise);
+  const commissionGst = toPaise(commissionGstAmountPaise);
+  const tcs = toPaise(tcsAmountPaise);
+  const technician = toPaise(technicianAmountPaise);
+  if (commission < 0 || commissionGst < 0 || tcs < 0 || technician < 0) {
+    throw new Error(
+      `negative v4 split component (commission=${commission}, commissionGst=${commissionGst}, tcs=${tcs}, technician=${technician})`
+    );
+  }
+  if (commission + commissionGst + tcs + technician !== total) {
+    throw new Error(
+      `v4 split invariant violated: commission(${commission}) + commissionGst(${commissionGst}) + tcs(${tcs}) + technician(${technician}) !== total(${total})`
+    );
+  }
+  return true;
+};
+
+/** True for snapshots created under the inclusive-GST pricing model (v3). */
+export const isInclusiveGstVersion = (version) => toPaise(version) === 3;
+
+/** True for snapshots created under the exclusive-GST pricing model (v4+). */
+export const isExclusiveGstVersion = (version) => toPaise(version) >= 4;
 
 export const CALCULATION_VERSION = 3;
+export const CALCULATION_VERSION_V4 = 4;
 
 export const zeroSnapshot = () => ({
   baseAmountPaise: 0,

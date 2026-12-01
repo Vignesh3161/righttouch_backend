@@ -59,6 +59,12 @@ export const SOCKET_EVENTS = {
     // 👑 Admin Events
     NEW_BOOKING: "new_booking",
     ADMIN_UNREAD_COUNTS_UPDATED: "admin:unread_counts_updated",
+    SCHEDULED_POOL_ASSIGNED: "scheduled_pool_assigned",
+    SCHEDULED_POOL_REASSIGNED: "scheduled_pool_reassigned",
+    SCHEDULED_POOL_ESCALATED: "scheduled_pool_escalated",
+    SCHEDULED_POOL_OVERDUE: "scheduled_pool_overdue",
+    BOOKING_RESCHEDULED: "booking_rescheduled",
+    BOOKING_OVERDUE_RESCHEDULE_OFFER: "booking_overdue_reschedule_offer",
 
     // 🛒 Product quote → quotation → booking flow (admin dashboard)
     PRODUCT_QUOTE_REQUEST_CHANGED: "product_quote_request:changed",

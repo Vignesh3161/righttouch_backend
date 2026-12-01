@@ -8,6 +8,7 @@ import { resolveOperationalCityFromCoordinates } from "../Utils/technicianMatchi
 import { resolveServiceAvailability } from "./serviceAvailabilityService.js";
 import { haversineMeters } from "../Utils/feasibility.js";
 import { getGpsState } from "../Utils/locationConfig.js";
+import { getTechLastPing } from "../Utils/technicianGeo.js";
 
 const MAX_JOB_DISTANCE_KM = 10;
 const MAX_JOB_DISTANCE_METERS = 10000;
@@ -178,7 +179,7 @@ export const getEffectiveRadiusMeters = (tech) => {
  * Used by BOTH broadcast matching and acceptance validation.
  * Mode parameter controls strictness:
  * - "BROADCAST": 90s GPS freshness, strict zone/district
- * - "ACCEPT": 15min GPS grace, re-validates everything
+ * - "ACCEPT": 6min (360s) GPS grace (aligned with presence sweeper), re-validates everything
  * - "FETCH": Same as BROADCAST but for job feed refresh
  * 
  * @param {Object} params
@@ -352,7 +353,10 @@ export const evaluateTechnicianEligibility = async ({
     details.gpsThresholdSeconds = 0;
     if (!origin) reasons.push("MISSING_LOCATION");
   } else {
-    const gps = getGpsState(tech, mode);
+    const redisPingMs = hasShared("redisPingMs")
+      ? shared.redisPingMs
+      : await getTechLastPing(tech._id);
+    const gps = getGpsState(tech, mode, redisPingMs);
     details.validGps = gps.valid;
     details.gpsFresh = gps.fresh;
     details.gpsReason = gps.reason;
@@ -475,7 +479,8 @@ export const checkTechnicianEligibility = async (params) => {
   const result = await evaluateTechnicianEligibility({
     technician: params.technician,
     booking: params.booking,
-    mode: "ACCEPT",
+    mode: params.mode || "ACCEPT",
+    context: params.context || null,
   });
   // Transform to old format for compatibility
   return {

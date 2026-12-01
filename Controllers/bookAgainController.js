@@ -19,7 +19,7 @@ import {
 } from "../Utils/bookingService.js";
 import { validateScheduledAtUtc } from "../Utils/slots.js";
 import { refreshSlotConfigIfStale } from "../Utils/slotConfig.js";
-import { getGstPercentage, refreshGstConfigIfStale } from "../Utils/gstConfig.js";
+import { getGstConfig, refreshGstConfigIfStale } from "../Utils/gstConfig.js";
 import { getScheduledPoolConfig } from "../Utils/scheduledPoolConfig.js";
 import { prepareScheduledBooking } from "../Services/slotCapacityService.js";
 import { assertCustomerCanBook } from "../Services/strikeService.js";
@@ -349,12 +349,14 @@ export const rebookService = async (req, res) => {
         // 💰 SERVER-SIDE SPLIT — commission on service amount only; GST separate;
     // tip (optional) passes through 100% to the technician.
     await refreshGstConfigIfStale();
-    const gstPercentage = getGstPercentage();
+    const gstConfig = getGstConfig();
+    const gstPercentage = gstConfig.gstPercentage;
     const snapshot = await resolveCommissionSnapshot({
       booking: { baseAmount: latestBaseAmount, itemType: "service" },
       service,
       tipAmountRupees: toFiniteNumber(req.body?.tipAmount) || 0,
       gstPercentage,
+      gstConfig,
     });
     const commissionPct = snapshot.commissionPercentage;
     const commissionAmt = paiseToRupees(snapshot.commissionAmountPaise);
@@ -486,6 +488,7 @@ export const rebookService = async (req, res) => {
       schedule,
       tipAmountRupees: toFiniteNumber(req.body?.tipAmount) || 0,
       gstPercentage,
+      gstConfig,
       customerId,
       faultProblem: faultProblemInput,
       cityZoneId: zoneCheck.zoneId,

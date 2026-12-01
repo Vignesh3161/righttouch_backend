@@ -4,6 +4,15 @@ export const SCHEDULED_POOL_ENABLED_KEY = "scheduling.pool.enabled";
 export const SCHEDULED_POOL_ESCALATION_LEAD_KEY = "scheduling.pool.escalationLeadMinutes";
 export const DEFAULT_SCHEDULED_POOL_ENABLED = false;
 export const DEFAULT_SCHEDULED_POOL_ESCALATION_LEAD_MINUTES = 120;
+export const DEFAULT_SCHEDULED_OVERDUE_CUSTOMER_NOTIFY_MINUTES = 30;
+
+export const getScheduledOverdueCustomerNotifyMinutes = () => {
+  const raw = Number(process.env.SCHEDULED_OVERDUE_CUSTOMER_NOTIFY_MINUTES);
+  if (!Number.isFinite(raw) || raw < 0) {
+    return DEFAULT_SCHEDULED_OVERDUE_CUSTOMER_NOTIFY_MINUTES;
+  }
+  return Math.min(Math.floor(raw), 24 * 60);
+};
 
 const toBoolean = (value, fallback) => {
   if (value === undefined || value === null || value === "") return fallback;

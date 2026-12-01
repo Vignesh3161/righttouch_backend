@@ -3,10 +3,14 @@ import ServiceCommissionRule from "../Schemas/ServiceCommissionRule.js";
 import {
   toPaise,
   rupeesToPaise,
+  percentageOf,
   splitWithCommission,
   splitInclusiveGst,
+  splitExclusiveGst,
   assertSplit,
+  assertV4Split,
   CALCULATION_VERSION,
+  CALCULATION_VERSION_V4,
 } from "./money.js";
 
 /**
@@ -66,6 +70,8 @@ export const getActiveCommissionRule = async (serviceId, findRule = null) => {
  * @param {number} [opts.gstPercentage]   global inclusive GST rate, read once
  *   per checkout and snapshotted onto the booking. NEVER a per-service rate.
  * @param {boolean} [opts.isProduct]
+ * @param {object|null} [opts.gstConfig]  live GST config snapshot
+ *   ({ gstModel, gstPercentage, commissionGstPercentage, tcsPercentage, tcsEnabled })
  * @param {Function} [opts.findRule]  injectable rule finder (tests)
  *
  * @returns {Promise<{
@@ -82,6 +88,7 @@ export const resolveCommissionSnapshot = async ({
   tipAmountRupees = 0,
   tipAmountPaise = null,
   gstPercentage = null,
+  gstConfig = null,
   isProduct = false,
   findRule = null,
 }) => {
@@ -106,14 +113,28 @@ export const resolveCommissionSnapshot = async ({
     booking.discountAmountPaise ?? rupeesToPaise(booking.discountAmount ?? 0)
   );
 
-  // Inclusive split — base + GST always equals the inclusive service price.
   const requestedGst =
-    gstPercentage != null ? Number(gstPercentage) : Number(booking.gstPercentage ?? 0);
+    gstPercentage != null
+      ? Number(gstPercentage)
+      : gstConfig?.gstPercentage != null
+        ? Number(gstConfig.gstPercentage)
+        : Number(booking.gstPercentage ?? 0);
+  const exclusiveGst =
+    !isProduct &&
+    booking?.itemType !== "product" &&
+    (gstConfig?.gstModel === "exclusive_v4" || gstConfig?.gstMode === "exclusive");
+
+  // v3 extracts GST out of the owner-entered total; v4 adds GST on top of the
+  // owner-entered ex-GST base. Products remain on the legacy inclusive path.
+  const split = exclusiveGst
+    ? splitExclusiveGst(servicePricePaise, requestedGst)
+    : splitInclusiveGst(servicePricePaise, requestedGst);
   const {
     baseAmountPaise,
     gstAmountPaise,
     gstPercentage: resolvedGstPercentage,
-  } = splitInclusiveGst(servicePricePaise, requestedGst);
+  } = split;
+  const totalBeforeTip = exclusiveGst ? split.totalAmountPaise : servicePricePaise;
 
   // ── Products: commission hard-zeroed ──
   if (isProduct || booking?.itemType === "product") {
@@ -141,7 +162,6 @@ export const resolveCommissionSnapshot = async ({
   }
 
   // ── Services ──
-  const totalBeforeTip = servicePricePaise;
   const totalAmountPaise = toPaise(totalBeforeTip + tipPaise);
 
   let commissionPercentage = null;
@@ -203,6 +223,64 @@ export const resolveCommissionSnapshot = async ({
     commissionAmountPaise = split.commissionAmountPaise;
   }
 
+  const roundedCommissionPercentage = Math.round(commissionPercentage * 100) / 100;
+
+  if (exclusiveGst) {
+    const commissionGstPercentage = Math.max(
+      Number(gstConfig?.commissionGstPercentage ?? 0) || 0,
+      0
+    );
+    const commissionGstAmountPaise = percentageOf(
+      commissionAmountPaise,
+      commissionGstPercentage
+    );
+    const tcsEnabled = gstConfig?.tcsEnabled !== false;
+    const tcsPercentage = tcsEnabled
+      ? Math.max(Number(gstConfig?.tcsPercentage ?? 0) || 0, 0)
+      : 0;
+    const tcsAmountPaise = percentageOf(baseAmountPaise, tcsPercentage);
+    const technicianAmountPaise = toPaise(
+      totalAmountPaise - commissionAmountPaise - commissionGstAmountPaise - tcsAmountPaise
+    );
+
+    const snapshot = {
+      baseAmountPaise,
+      discountAmountPaise,
+      totalAmountPaise,
+      gstPercentage: resolvedGstPercentage,
+      gstAmountPaise,
+      gstIncluded: false,
+      gstMode: "exclusive_v4",
+      tipAmountPaise: tipPaise,
+      commissionPercentage: roundedCommissionPercentage,
+      commissionAmountPaise,
+      commissionGstPercentage,
+      commissionGstAmountPaise,
+      tcsPercentage,
+      tcsEnabled,
+      tcsAmountPaise,
+      technicianAmountPaise,
+      technicianGstLiabilityPaise: gstAmountPaise,
+      technicianNetPocketPaise: toPaise(baseAmountPaise - commissionAmountPaise + tipPaise),
+      platformNetRevenuePaise: commissionAmountPaise,
+      commissionRuleSource: ruleSource,
+      commissionRuleId: ruleId,
+      calculationVersion: CALCULATION_VERSION_V4,
+      commissionOverridden: overridden,
+      financialSnapshotAt: new Date(),
+    };
+
+    assertV4Split({
+      totalAmountPaise,
+      commissionAmountPaise: snapshot.commissionAmountPaise,
+      commissionGstAmountPaise: snapshot.commissionGstAmountPaise,
+      tcsAmountPaise: snapshot.tcsAmountPaise,
+      technicianAmountPaise: snapshot.technicianAmountPaise,
+    });
+
+    return snapshot;
+  }
+
   const snapshot = {
     baseAmountPaise,
     discountAmountPaise,
@@ -210,9 +288,15 @@ export const resolveCommissionSnapshot = async ({
     gstPercentage: resolvedGstPercentage,
     gstAmountPaise,
     gstIncluded: true,
+    gstMode: "inclusive_v3",
     tipAmountPaise: tipPaise,
-    commissionPercentage: Math.round(commissionPercentage * 100) / 100,
+    commissionPercentage: roundedCommissionPercentage,
     commissionAmountPaise,
+    commissionGstPercentage: 0,
+    commissionGstAmountPaise: 0,
+    tcsPercentage: 0,
+    tcsEnabled: false,
+    tcsAmountPaise: 0,
     technicianAmountPaise: toPaise(baseAmountPaise - commissionAmountPaise + tipPaise),
     commissionRuleSource: ruleSource,
     commissionRuleId: ruleId,

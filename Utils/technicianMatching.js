@@ -14,7 +14,7 @@ import Service from "../Schemas/Service.js";
 import { findNearbyTechnicians } from "./findNearbyTechnicians.js";
 import { emitJobsChanged } from "./sendNotification.js";
 import { canArriveBy, computeLatestArrival, haversineMeters, scheduleChainFeasible } from "./feasibility.js";
-import { geoSearch } from "./technicianGeo.js";
+import { geoSearch, getTechLastPing } from "./technicianGeo.js";
 import { resolveServiceAvailability } from "../Services/serviceAvailabilityService.js";
 import { evaluateTechnicianEligibility, getAllowedDistrictIds, getAllowedZoneIds, hasDistrictPermission, hasZonePermission, checkCurrentDistrictMatch, checkCurrentZoneMatch, calculateDistanceMeters, getEffectiveRadiusMeters, getTechnicianOrigin, MAX_PREFILTER_RADIUS_M } from "../Services/technicianEligibilityService.js";
 import { STALENESS_SECONDS, stalenessCutoff, getGpsState } from "./locationConfig.js";
@@ -510,15 +510,13 @@ export const broadcastPendingJobsToTechnician = async (technicianProfileId, io, 
       return { success: false, message: "Technician not eligible or offline" };
     }
 
-    if (!tech.location || !tech.location.coordinates) {
-      console.log(`⚠️ broadcastPendingJobsToTechnician: Tech ${technicianProfileId} has no location`);
+    const redisPingMs = await getTechLastPing(technicianProfileId);
+    const gps = getGpsState(tech, "BROADCAST", redisPingMs);
+    if (!gps.valid) {
+      console.log(`⚠️ broadcastPendingJobsToTechnician: Tech ${technicianProfileId} has invalid/missing location`);
       return { success: false, message: "Technician has no location" };
     }
-
-    if (
-      STALENESS_SECONDS > 0 &&
-      (!tech.locationUpdatedAt || new Date(tech.locationUpdatedAt) < stalenessCutoff())
-    ) {
+    if (!gps.fresh) {
       return { success: false, message: "Technician location is stale — pings not received" };
     }
 

@@ -207,6 +207,8 @@ const serviceBookingSchema = new mongoose.Schema(
         default: null,
       },
       overdueAt: { type: Date, default: null, index: true },
+      overdueAdminPushSentAt: { type: Date, default: null },
+      overdueCustomerNotifiedAt: { type: Date, default: null },
       reviewedAt: { type: Date, default: null },
       reviewedBy: {
         type: mongoose.Schema.Types.ObjectId,
@@ -282,10 +284,25 @@ const serviceBookingSchema = new mongoose.Schema(
       commissionOverridden: { type: Boolean, default: false },
       financialSnapshotAt: { type: Date, default: null },
       // TAX — GST snapshot (service flow; product flow snapshots its own lines)
-      // v3+: the inclusive customer price = baseAmountPaise + gstAmountPaise.
+      // v3: inclusive customer price = baseAmountPaise + gstAmountPaise.
+      // v4: customer total = baseAmountPaise + gstAmountPaise (+ tip), where
+      // baseAmountPaise is the owner-entered ex-GST price.
       gstPercentage: { type: Number, default: 0, min: 0, max: 100 },
       gstAmountPaise: { type: Number, default: 0, min: 0 },
       gstIncluded: { type: Boolean, default: false },
+      gstMode: {
+        type: String,
+        enum: ["inclusive_v3", "exclusive_v4"],
+        default: "inclusive_v3",
+      },
+      commissionGstPercentage: { type: Number, default: 0, min: 0, max: 100 },
+      commissionGstAmountPaise: { type: Number, default: 0, min: 0 },
+      tcsPercentage: { type: Number, default: 0, min: 0, max: 100 },
+      tcsEnabled: { type: Boolean, default: false },
+      tcsAmountPaise: { type: Number, default: 0, min: 0 },
+      technicianGstLiabilityPaise: { type: Number, default: 0, min: 0 },
+      technicianNetPocketPaise: { type: Number, default: 0, min: 0 },
+      platformNetRevenuePaise: { type: Number, default: 0, min: 0 },
       tipAmountPaise: { type: Number, default: 0, min: 0 },
     },
 
@@ -436,6 +453,7 @@ const serviceBookingSchema = new mongoose.Schema(
         "customer_cancelled",
         "technician_cancelled",
         "system_cancelled",
+        "admin_cancelled",
       ],
       default: "active",
       index: true,
@@ -506,6 +524,13 @@ const serviceBookingSchema = new mongoose.Schema(
         acceptedAt: { type: Date, default: null },
         releasedAt: { type: Date, default: null },
         releaseReason: { type: String, default: null },
+        reason: { type: String, trim: true, default: null },
+        assignedBy: {
+          type: mongoose.Schema.Types.ObjectId,
+          ref: "User",
+          default: null,
+        },
+        assignedByRole: { type: String, default: null },
         penaltyTransactionId: {
           type: mongoose.Schema.Types.ObjectId,
           ref: "WalletTransaction",
@@ -578,6 +603,7 @@ const serviceBookingSchema = new mongoose.Schema(
         "personal_emergency",
         "wrong_service_selected",
         "parts_unavailable",
+        "admin_cancel",
         "other"
       ],
       default: null,
@@ -585,12 +611,32 @@ const serviceBookingSchema = new mongoose.Schema(
 
     cancelledBy: {
       type: String,
-      enum: ["customer", "technician", "system"],
+      enum: ["customer", "technician", "system", "admin"],
       default: null,
     },
 
     cancelledAt: {
       type: Date,
+      default: null,
+    },
+
+    isArchived: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+    archivedAt: {
+      type: Date,
+      default: null,
+    },
+    archivedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+    archiveReason: {
+      type: String,
+      trim: true,
       default: null,
     },
 

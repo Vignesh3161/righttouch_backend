@@ -155,8 +155,10 @@ export const computeAutoCancelAt = (bookingType, scheduledAt, now = new Date()) 
  * @param {Object} args.schedule       — from resolveScheduleInput
  * @param {number} [args.tipAmountRupees] legacy tip in rupees
  * @param {number} [args.tipAmountPaise]  per-line tip in paise (preferred)
- * @param {number} [args.gstPercentage=0] global INCLUSIVE GST rate, read once
- *   per checkout and snapshotted onto the booking
+ * @param {number} [args.gstPercentage=0] global GST rate, read once per
+ *   checkout and snapshotted onto the booking
+ * @param {object|null} [args.gstConfig=null] full GST config snapshot
+ *   (model/version/commission GST/TCS) used by the v4 exclusive engine
  * @param {string} args.customerId
  * @param {string} [args.addressId]
  * @param {string} [args.faultProblem]
@@ -174,6 +176,7 @@ export const buildServiceBookingDoc = async ({
   tipAmountRupees = 0,
   tipAmountPaise = null,
   gstPercentage = 0,
+  gstConfig = null,
   customerId,
   addressId = null,
   faultProblem = null,
@@ -208,6 +211,7 @@ export const buildServiceBookingDoc = async ({
     tipAmountRupees,
     tipAmountPaise,
     gstPercentage,
+    gstConfig,
   });
 
   const bookingType = schedule.bookingType;

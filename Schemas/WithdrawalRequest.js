@@ -164,6 +164,11 @@ const withdrawalRequestSchema = new mongoose.Schema(
       default: null,
     },
 
+    cancelledAt: {
+      type: Date,
+      default: null,
+    },
+
     paidAt: {
       type: Date,
       default: null,

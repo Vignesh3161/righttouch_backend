@@ -1,39 +1,84 @@
 import mongoose from "mongoose";
 import TechnicianProfile from "../Schemas/TechnicianProfile.js";
+import TechnicianKyc from "../Schemas/TechnicianKYC.js";
+import User from "../Schemas/User.js";
 import TechnicianLocationHistory from "../Schemas/TechnicianLocationHistory.js";
 import JobBroadcast from "../Schemas/TechnicianBroadcast.js";
 import ServiceBooking from "../Schemas/ServiceBooking.js";
 import { broadcastPendingJobsToTechnician } from "./technicianMatching.js";
-import { geoAdd } from "./technicianGeo.js";
+import { geoAdd, setTechLastPing } from "./technicianGeo.js";
 import { resolveZoneFromCoordinates } from "./resolveZoneFromCoordinates.js";
 import { getDistrictFromCoordinates } from "../Services/districtService.js";
 import { recordLocationUpdate } from "./socketMetrics.js";
 import { evaluateTechnicianEligibility } from "../Services/technicianEligibilityService.js";
 import { emitJobExpired, emitJobsChanged } from "./sendNotification.js";
 import { STALENESS_SECONDS, normalizeCoordinates } from "./locationConfig.js";
+import { writeAuditLog } from "./audit.js";
+
+const STATIONARY_MONGO_WRITE_INTERVAL_MS = 20 * 1000;
+const STATIONARY_HISTORY_INTERVAL_MS = 60 * 1000;
+const lastHistoryWriteByTech = new Map();
 
 /**
  * Common logic to update technician location from HTTP or Socket.
- * Includes rate limiting and distance threshold checks.
- * 
- * @param {String} technicianProfileId 
- * @param {Number} latitude 
- * @param {Number} longitude 
+ * Includes rate limiting, coordinate/accuracy/mock validation, Redis heartbeat,
+ * throttled Mongo writes, and guarded auto-restore from `gps_stale`.
+ *
+ * @param {String} technicianProfileId
+ * @param {Number} latitude
+ * @param {Number} longitude
  * @param {Object} io - Socket.io instance
  * @param {String} [via] - "socket" (default) | "http" — for metrics
+ * @param {Object} [options] - { accuracy, isMocked }
  * @returns {Object} result
  */
-export const handleLocationUpdate = async (technicianProfileId, latitude, longitude, io, via = "socket") => {
+export const handleLocationUpdate = async (
+    technicianProfileId,
+    latitude,
+    longitude,
+    io,
+    via = "socket",
+    options = {}
+) => {
     recordLocationUpdate(via);
 
-    const coords = normalizeCoordinates(latitude, longitude);
+    const coords = normalizeCoordinates(latitude, longitude, {
+        accuracy: options?.accuracy,
+        isMocked: options?.isMocked,
+    });
     if (!coords.valid) {
-        throw new Error("Invalid coordinates: latitude must be [-90,90] and longitude [-180,180]");
+        if (coords.reason === "MOCK_GPS_DETECTED") {
+            await writeAuditLog({
+                actor: technicianProfileId,
+                actorRole: "Technician",
+                action: "MOCK_GPS_DETECTED",
+                targetType: "TechnicianProfile",
+                targetId: technicianProfileId,
+                reason: "Mock GPS location rejected on live ping",
+                metadata: { via, latitude, longitude, accuracy: options?.accuracy ?? null },
+            }).catch(() => {});
+        }
+        const err = new Error(
+            coords.reason === "GPS_INACCURATE"
+                ? `GPS accuracy (${coords.accuracy ?? "?"}m) exceeds ${coords.maxAccuracyMeters}m threshold`
+                : coords.reason === "MOCK_GPS_DETECTED"
+                    ? "Mock GPS locations are not permitted"
+                    : "Invalid coordinates: latitude must be [-90,90], longitude [-180,180], and not (0,0)"
+        );
+        err.code = coords.reason || "INVALID_COORDINATES";
+        err.statusCode = 400;
+        err.details = {
+            accuracy: coords.accuracy ?? null,
+            maxAccuracyMeters: coords.maxAccuracyMeters ?? null,
+        };
+        throw err;
     }
     latitude = coords.latitude;
     longitude = coords.longitude;
 
-    const profile = await TechnicianProfile.findById(technicianProfileId).select("location lastMatchingAt availability workStatus trainingCompleted");
+    const profile = await TechnicianProfile.findById(technicianProfileId).select(
+        "userId location locationUpdatedAt lastMatchingAt availability workStatus trainingCompleted profileComplete cityZoneId zoneMismatch currentDistrictId currentCityZoneId"
+    );
     if (!profile) throw new Error("Technician profile not found");
 
     // A location/heartbeat ping updates coordinates and freshness ONLY.
@@ -41,12 +86,16 @@ export const handleLocationUpdate = async (technicianProfileId, latitude, longit
     // (go-online / go-offline), so an intentionally-offline technician never
     // flips online just by moving. The ONE exception is recovery from a
     // system-induced gps_stale offline: a fresh ping proves the app is active
-    // again, so the technician is restored online automatically below.
+    // again, so the technician is restored online automatically below ONLY if
+    // all verification and account checks pass.
     let isOnlineNow = profile.availability?.isOnline === true;
+    const nowMs = Date.now();
+    const nowDate = new Date(nowMs);
+    const techIdStr = String(technicianProfileId);
 
     const [oldLng, oldLat] = profile.location?.coordinates || [0, 0];
 
-    // 1. Distance Gate (Moved > 5 meters)
+    // 1. Distance Gate (Moved > 10 meters)
     const toRad = deg => (deg * Math.PI) / 180;
     const R = 6371000; // meters
     const dLat = toRad(latitude - oldLat);
@@ -57,52 +106,102 @@ export const handleLocationUpdate = async (technicianProfileId, latitude, longit
     const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
     const dist = R * c;
 
-    const significantMove = dist > 10; // Increased to 10m for DB efficiency
-    const neverUpdated = !profile.location || !profile.location.coordinates;
-
-    if (significantMove || neverUpdated) {
-        await TechnicianProfile.updateOne(
-            { _id: technicianProfileId },
-            {
-                location: {
-                    type: "Point",
-                    coordinates: [longitude, latitude],
-                },
-                locationUpdatedAt: new Date(),
-            }
-        );
-        console.log(`📍 Tech ${technicianProfileId} moved ${dist.toFixed(1)}m. Location updated (online status unchanged).`);
-    } else {
-        // No movement — still stamp freshness so the staleness gate
-        // (matching excludes pings older than ~90s) keeps working.
-        // Single tiny $set, no matching triggered.
-        await TechnicianProfile.updateOne(
-            { _id: technicianProfileId },
-            { locationUpdatedAt: new Date() }
-        );
-    }
+    const neverUpdated = !profile.location || !Array.isArray(profile.location.coordinates) || profile.location.coordinates.length < 2;
+    const significantMove = neverUpdated || dist > 10;
+    const lastMongoUpdateMs = profile.locationUpdatedAt ? new Date(profile.locationUpdatedAt).getTime() : 0;
+    const shouldWriteMongoFreshness =
+        significantMove ||
+        !lastMongoUpdateMs ||
+        nowMs - lastMongoUpdateMs >= STATIONARY_MONGO_WRITE_INTERVAL_MS;
 
     // ♻️ Recover technicians that were auto-offlined for stale GPS. An
-    // explicit go-offline never sets offlineReason="gps_stale", so manual
-    // offline choices are preserved.
+    // explicit go-offline, logout, KYC revoke, suspension, or training revoke
+    // sets a non-restorable offlineReason, so only `gps_stale` can auto-restore.
+    let restoredOnline = false;
     if (
         !isOnlineNow &&
         profile.availability?.offlineReason === "gps_stale" &&
         profile.workStatus === "approved" &&
         profile.trainingCompleted === true
     ) {
-        await TechnicianProfile.updateOne(
-            { _id: technicianProfileId },
-            {
-                $set: {
-                    "availability.isOnline": true,
-                    "availability.offlineReason": null,
-                    "availability.offlineAt": null,
-                },
-            }
+        const [userDoc, kycDoc] = await Promise.all([
+            profile.userId
+                ? User.findById(profile.userId).select("status").lean()
+                : Promise.resolve(null),
+            TechnicianKyc.findOne({ technicianId: technicianProfileId })
+                .select("verificationStatus kycVerified bankVerified bankVerificationStatus")
+                .lean(),
+        ]);
+
+        const userActive = !profile.userId || userDoc?.status === "Active";
+        const kycApproved = Boolean(
+            kycDoc && (kycDoc.verificationStatus === "approved" || kycDoc.kycVerified === true)
         );
-        isOnlineNow = true;
-        console.log(`♻️ Tech ${technicianProfileId} restored online after fresh GPS ping (was gps_stale)`);
+        const bankApproved = Boolean(
+            kycDoc && (kycDoc.bankVerified === true || kycDoc.bankVerificationStatus === "approved")
+        );
+
+        if (userActive && kycApproved && bankApproved) {
+            await TechnicianProfile.updateOne(
+                { _id: technicianProfileId, "availability.isOnline": false, "availability.offlineReason": "gps_stale" },
+                {
+                    $set: {
+                        "availability.isOnline": true,
+                        "availability.offlineReason": null,
+                        "availability.offlineAt": null,
+                        locationUpdatedAt: nowDate,
+                        ...(significantMove ? { location: { type: "Point", coordinates: [longitude, latitude] } } : {}),
+                    },
+                }
+            );
+            isOnlineNow = true;
+            restoredOnline = true;
+            await writeAuditLog({
+                actor: profile.userId || technicianProfileId,
+                actorRole: "Technician",
+                action: "TECHNICIAN_AUTO_RESTORED_ONLINE",
+                targetType: "TechnicianProfile",
+                targetId: technicianProfileId,
+                before: {
+                    isOnline: false,
+                    offlineReason: profile.availability?.offlineReason || null,
+                    offlineAt: profile.availability?.offlineAt || null,
+                },
+                after: {
+                    isOnline: true,
+                    offlineReason: null,
+                    offlineAt: null,
+                },
+                reason: "Fresh GPS ping recovered technician from gps_stale offline",
+                metadata: { via, latitude, longitude, accuracy: coords.accuracy },
+            }).catch(() => {});
+            console.log(`♻️ Tech ${technicianProfileId} restored online after fresh GPS ping (was gps_stale)`);
+        }
+    }
+
+    // Store fresh ping timestamp in Redis on every ping (best-effort; non-blocking)
+    setTechLastPing(technicianProfileId, nowMs).catch(() => {});
+
+    if (!restoredOnline) {
+        if (significantMove) {
+            await TechnicianProfile.updateOne(
+                { _id: technicianProfileId },
+                {
+                    location: {
+                        type: "Point",
+                        coordinates: [longitude, latitude],
+                    },
+                    locationUpdatedAt: nowDate,
+                }
+            );
+            console.log(`📍 Tech ${technicianProfileId} moved ${dist.toFixed(1)}m. Location updated (online status unchanged).`);
+        } else if (shouldWriteMongoFreshness) {
+            // Throttled stationary freshness stamp (every ~20s) to cut MongoDB write load
+            await TechnicianProfile.updateOne(
+                { _id: technicianProfileId },
+                { locationUpdatedAt: nowDate }
+            );
+        }
     }
 
     // 🗺 Redis GEO hot path — upsert position for sub-ms radius pre-filtering
@@ -128,36 +227,40 @@ export const handleLocationUpdate = async (technicianProfileId, latitude, longit
             resolvedDistrictId = gpsDistrict?._id || null;
         }
 
-        await TechnicianProfile.updateOne(
-            { _id: technicianProfileId },
-            {
-                $set: {
-                    currentDistrictId: resolvedDistrictId,
-                    currentCityZoneId: resolvedZoneId,
+        const districtChanged = String(resolvedDistrictId || "") !== String(profile.currentDistrictId || "");
+        const zoneChanged = String(resolvedZoneId || "") !== String(profile.currentCityZoneId || "");
+        if (districtChanged || zoneChanged) {
+            await TechnicianProfile.updateOne(
+                { _id: technicianProfileId },
+                {
+                    $set: {
+                        currentDistrictId: resolvedDistrictId,
+                        currentCityZoneId: resolvedZoneId,
+                    },
+                }
+            );
+        }
+
+        // Throttle location history inserts when stationary (at most once per 60s; always on >10m move)
+        const lastHistMs = lastHistoryWriteByTech.get(techIdStr) || 0;
+        if (significantMove || nowMs - lastHistMs >= STATIONARY_HISTORY_INTERVAL_MS) {
+            lastHistoryWriteByTech.set(techIdStr, nowMs);
+            TechnicianLocationHistory.create({
+                technicianId: technicianProfileId,
+                location: {
+                    type: "Point",
+                    coordinates: [longitude, latitude],
                 },
-            }
-        );
+                timestamp: nowDate,
+                districtId: resolvedDistrictId || null,
+                cityZoneId: resolvedZoneId || null,
+                source: via,
+            }).catch((histErr) => console.error("Location history record error:", histErr.message));
+        }
 
-        // Asynchronously record location history ping (best-effort, 30-day TTL)
-        TechnicianLocationHistory.create({
-            technicianId: technicianProfileId,
-            location: {
-                type: "Point",
-                coordinates: [longitude, latitude],
-            },
-            timestamp: new Date(),
-            districtId: resolvedDistrictId || null,
-            cityZoneId: resolvedZoneId || null,
-            source: via,
-        }).catch((histErr) => console.error("Location history record error:", histErr.message));
-
-        const profileWithZone = await TechnicianProfile.findById(technicianProfileId)
-            .select("cityZoneId zoneMismatch")
-            .lean();
-
-        if (profileWithZone?.cityZoneId) {
-            const insideZone = resolvedZoneId && String(resolvedZoneId) === String(profileWithZone.cityZoneId);
-            const currentlyMismatched = profileWithZone.zoneMismatch;
+        if (profile.cityZoneId) {
+            const insideZone = resolvedZoneId && String(resolvedZoneId) === String(profile.cityZoneId);
+            const currentlyMismatched = profile.zoneMismatch;
 
             if (!insideZone && !currentlyMismatched) {
                 // Drifted outside → flag mismatch
@@ -165,14 +268,14 @@ export const handleLocationUpdate = async (technicianProfileId, latitude, longit
                     { _id: technicianProfileId },
                     { $set: { zoneMismatch: true, zoneMismatchSince: new Date() } }
                 );
-                console.log(`⚠️ Tech ${technicianProfileId} drifted outside zone ${profileWithZone.cityZoneId}`);
+                console.log(`⚠️ Tech ${technicianProfileId} drifted outside zone ${profile.cityZoneId}`);
             } else if (insideZone && currentlyMismatched) {
                 // Back inside → clear mismatch
                 await TechnicianProfile.updateOne(
                     { _id: technicianProfileId },
                     { $set: { zoneMismatch: false, zoneMismatchSince: null } }
                 );
-                console.log(`✅ Tech ${technicianProfileId} returned to zone ${profileWithZone.cityZoneId}`);
+                console.log(`✅ Tech ${technicianProfileId} returned to zone ${profile.cityZoneId}`);
             }
         }
     } catch (zoneErr) {

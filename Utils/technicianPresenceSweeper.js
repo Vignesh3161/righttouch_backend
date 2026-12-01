@@ -1,17 +1,17 @@
 import TechnicianProfile from "../Schemas/TechnicianProfile.js";
 import ServiceBooking from "../Schemas/ServiceBooking.js";
 import JobBroadcast from "../Schemas/TechnicianBroadcast.js";
-import { geoRemove } from "./technicianGeo.js";
+import { geoRemove, getTechLastPings } from "./technicianGeo.js";
 import { emitJobsChanged } from "./sendNotification.js";
 import { SOCKET_EVENTS, SOCKET_ROOMS } from "./socketConstants.js";
-import { STALENESS_SECONDS } from "./locationConfig.js";
+import { STALENESS_SECONDS, checkGpsValid } from "./locationConfig.js";
 import { METRIC_KEYS, recordMetric } from "./broadcastMetrics.js";
 
 const DEFAULT_OFFLINE_AFTER_SECONDS = 300;
 const POLL_INTERVAL_MS = 60 * 1000;
 const ACTIVE_JOB_STATUSES = ["accepted", "on_the_way", "reached", "in_progress"];
 
-const OFFLINE_AFTER_SECONDS = (() => {
+export const OFFLINE_AFTER_SECONDS = (() => {
   const raw = Number(process.env.TECH_OFFLINE_AFTER_SECONDS);
   if (!Number.isFinite(raw) || raw <= 0) return DEFAULT_OFFLINE_AFTER_SECONDS;
   return Math.max(Math.floor(raw), STALENESS_SECONDS + 30);
@@ -21,11 +21,11 @@ let timer = null;
 let ioRef = null;
 let running = false;
 
-export const runTechnicianPresenceSweep = async (io = ioRef) => {
+export const runTechnicianPresenceSweep = async (io = ioRef, nowOverride = null) => {
   if (running) return { offline: 0, checked: 0, skipped: "running" };
   running = true;
   try {
-    const now = new Date();
+    const now = nowOverride instanceof Date ? nowOverride : new Date();
     const cutoff = new Date(now.getTime() - OFFLINE_AFTER_SECONDS * 1000);
 
     const activeTechIds = await ServiceBooking.distinct("technicianId", {
@@ -45,6 +45,12 @@ export const runTechnicianPresenceSweep = async (io = ioRef) => {
         {
           $expr: {
             $or: [
+              {
+                $and: [
+                  { $eq: [{ $arrayElemAt: ["$location.coordinates", 0] }, 0] },
+                  { $eq: [{ $arrayElemAt: ["$location.coordinates", 1] }, 0] },
+                ],
+              },
               { $lt: [{ $arrayElemAt: ["$location.coordinates", 1] }, -90] },
               { $gt: [{ $arrayElemAt: ["$location.coordinates", 1] }, 90] },
               { $lt: [{ $arrayElemAt: ["$location.coordinates", 0] }, -180] },
@@ -63,7 +69,7 @@ export const runTechnicianPresenceSweep = async (io = ioRef) => {
     }
 
     const staleTechs = await TechnicianProfile.find(filter)
-      .select("_id userId")
+      .select("_id userId location")
       .limit(500)
       .lean();
 
@@ -71,7 +77,28 @@ export const runTechnicianPresenceSweep = async (io = ioRef) => {
       return { offline: 0, checked: 0 };
     }
 
-    const ids = staleTechs.map((tech) => tech._id);
+    // Consult Redis heartbeat store so a tech whose Mongo write was throttled
+    // is never falsely marked offline.
+    const redisPings = await getTechLastPings(staleTechs.map((t) => t._id));
+    const cutoffMs = cutoff.getTime();
+    const toOffline = [];
+    for (const tech of staleTechs) {
+      const redisMs = redisPings.get(String(tech._id));
+      if (redisMs && redisMs >= cutoffMs && checkGpsValid(tech)) {
+        await TechnicianProfile.updateOne(
+          { _id: tech._id },
+          { $set: { locationUpdatedAt: new Date(redisMs) } }
+        ).catch(() => {});
+        continue;
+      }
+      toOffline.push(tech);
+    }
+
+    if (toOffline.length === 0) {
+      return { offline: 0, checked: staleTechs.length };
+    }
+
+    const ids = toOffline.map((tech) => tech._id);
     await TechnicianProfile.updateMany(
       { _id: { $in: ids }, "availability.isOnline": true, ...staleCondition },
       {

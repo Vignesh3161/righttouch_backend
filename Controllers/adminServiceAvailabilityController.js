@@ -460,6 +460,7 @@ export const dispatchDiagnostics = async (req, res) => {
     const eligibility = await checkTechnicianEligibility({
       technician: tech,
       booking,
+      mode: booking?.bookingType === "schedule" ? "ACCEPT" : "BROADCAST",
     });
 
     const diagnostic = {

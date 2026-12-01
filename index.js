@@ -46,6 +46,8 @@ import { startSocketMetricsLogger, recordLocationDrop } from "./Utils/socketMetr
 import TechnicianProfile from "./Schemas/TechnicianProfile.js";
 import { setIo } from "./Utils/ioAccess.js";
 import { getGpsState, normalizeCoordinates } from "./Utils/locationConfig.js";
+import { getTechLastPing } from "./Utils/technicianGeo.js";
+import { writeAuditLog } from "./Utils/audit.js";
 
 /* ================= ROUTE IMPORTS ================= */
 // Admin Route Imports
@@ -257,9 +259,10 @@ io.on(SOCKET_EVENTS.CONNECTION, (socket) => {
     TechnicianProfile.findById(techProfileId)
       .select("availability location locationUpdatedAt")
       .lean()
-      .then((profile) => {
+      .then(async (profile) => {
         if (!profile?.availability?.isOnline) return;
-        const gps = getGpsState(profile, "BROADCAST");
+        const redisPingMs = await getTechLastPing(techProfileId);
+        const gps = getGpsState(profile, "BROADCAST", redisPingMs);
         if (gps.valid && gps.fresh) return;
         socket.emit(SOCKET_EVENTS.TECH_LOCATION_REQUIRED, {
           code: gps.valid ? "GPS_STALE" : "GPS_REQUIRED",
@@ -340,16 +343,43 @@ io.on(SOCKET_EVENTS.CONNECTION, (socket) => {
         return ack?.({ success: false, throttled: true, retryAfterMs: 5000, message: "Too frequent updates" });
       }
 
-      const coords = normalizeCoordinates(data?.latitude, data?.longitude);
+      const coords = normalizeCoordinates(data?.latitude, data?.longitude, {
+        accuracy: data?.accuracy,
+        isMocked: data?.isMocked,
+      });
       if (!coords.valid) {
+        if (coords.reason === "MOCK_GPS_DETECTED") {
+          await writeAuditLog({
+            actor: userId || techProfileId,
+            actorRole: "Technician",
+            action: "MOCK_GPS_DETECTED",
+            targetType: "TechnicianProfile",
+            targetId: techProfileId,
+            reason: "Mock GPS location rejected on socket ping",
+            metadata: { latitude: data?.latitude, longitude: data?.longitude, accuracy: data?.accuracy ?? null },
+          }).catch(() => {});
+        }
         return ack?.({
           success: false,
-          code: "INVALID_COORDINATES",
-          message: "Invalid coordinates",
+          code: coords.reason || "INVALID_COORDINATES",
+          message:
+            coords.reason === "GPS_INACCURATE"
+              ? "GPS accuracy is too low"
+              : coords.reason === "MOCK_GPS_DETECTED"
+                ? "Mock GPS locations are not permitted"
+                : "Invalid coordinates",
+          accuracy: coords.accuracy ?? null,
         });
       }
 
-      const result = await handleLocationUpdate(techProfileId, coords.latitude, coords.longitude, io);
+      const result = await handleLocationUpdate(
+        techProfileId,
+        coords.latitude,
+        coords.longitude,
+        io,
+        "socket",
+        { accuracy: coords.accuracy, isMocked: data?.isMocked }
+      );
 
       // ✅ ACK support back to client
       ack?.({ success: true, ...result });

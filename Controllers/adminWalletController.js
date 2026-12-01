@@ -1,5 +1,6 @@
 import mongoose from "mongoose";
 import TechnicianProfile from "../Schemas/TechnicianProfile.js";
+import User from "../Schemas/User.js";
 import WithdrawalRequest from "../Schemas/WithdrawalRequest.js";
 import WalletTransaction from "../Schemas/WalletTransaction.js";
 import Payment from "../Schemas/Payment.js";
@@ -420,7 +421,7 @@ export const getAdminWalletSummary = async (req, res) => {
   }
 };
 
-const buildWithdrawalFilterQuery = (queryObj) => {
+const buildWithdrawalFilterQuery = (queryObj, extra = {}) => {
   const query = {};
 
   if (queryObj.status) {
@@ -453,7 +454,12 @@ const buildWithdrawalFilterQuery = (queryObj) => {
       searchConditions.push({ _id: searchTerm });
       searchConditions.push({ technicianId: searchTerm });
     }
+    if (Array.isArray(extra.technicianIds) && extra.technicianIds.length > 0) {
+      searchConditions.push({ technicianId: { $in: extra.technicianIds } });
+    }
     query.$or = searchConditions;
+  } else if (Array.isArray(extra.technicianIds) && extra.technicianIds.length > 0) {
+    query.technicianId = { $in: extra.technicianIds };
   }
 
   const payoutType = queryObj.payoutType || queryObj.type || queryObj.origin;
@@ -484,11 +490,23 @@ const buildWithdrawalFilterQuery = (queryObj) => {
     throw err;
   }
 
-  if (Number.isFinite(minAmount) && minAmount > 0) {
-    query.amount = { ...(query.amount || {}), $gte: minAmount };
-  }
-  if (Number.isFinite(maxAmount) && maxAmount > 0) {
-    query.amount = { ...(query.amount || {}), $lte: maxAmount };
+  if ((Number.isFinite(minAmount) && minAmount > 0) || (Number.isFinite(maxAmount) && maxAmount > 0)) {
+    const paiseRange = {};
+    const rupeeRange = {};
+    if (Number.isFinite(minAmount) && minAmount > 0) {
+      paiseRange.$gte = Math.round(minAmount * 100);
+      rupeeRange.$gte = minAmount;
+    }
+    if (Number.isFinite(maxAmount) && maxAmount > 0) {
+      paiseRange.$lte = Math.round(maxAmount * 100);
+      rupeeRange.$lte = maxAmount;
+    }
+    const rangeConditions = [
+      { requestedAmountPaise: paiseRange },
+      { amountPaise: paiseRange },
+      { amount: rupeeRange },
+    ];
+    query.$and = [...(query.$and || []), { $or: rangeConditions }];
   }
 
   if (queryObj.destination && String(queryObj.destination).trim()) {
@@ -525,11 +543,39 @@ const buildWithdrawalFilterQuery = (queryObj) => {
   return query;
 };
 
+const resolveTechnicianSearchIds = async (searchTerm) => {
+  const term = String(searchTerm || "").trim();
+  if (!term) return [];
+  const regex = new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+  const users = await User.find({
+    $or: [
+      { fname: regex },
+      { lname: regex },
+      { mobileNumber: regex },
+      { email: regex },
+    ],
+  })
+    .select("_id")
+    .limit(200)
+    .lean();
+  if (users.length === 0) return [];
+  const technicians = await TechnicianProfile.find({
+    userId: { $in: users.map((u) => u._id) },
+  })
+    .select("_id")
+    .limit(500)
+    .lean();
+  return technicians.map((t) => t._id);
+};
+
 /* ALL WITHDRAWALS (optional ?status= filter, paginated) */
 export const getAllWithdrawalRequests = async (req, res) => {
   try {
     ensureAdmin(req);
-    const query = buildWithdrawalFilterQuery(req.query);
+    const technicianIds = await resolveTechnicianSearchIds(
+      req.query.search || req.query.q || req.query.mobileNumber
+    );
+    const query = buildWithdrawalFilterQuery(req.query, { technicianIds });
 
     const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
     const limit = Math.min(parseInt(req.query.limit, 10) || 25, 100);
@@ -566,7 +612,10 @@ export const getAllWithdrawalRequests = async (req, res) => {
 export const exportWithdrawalRequests = async (req, res) => {
   try {
     ensureAdmin(req);
-    const query = buildWithdrawalFilterQuery(req.query);
+    const technicianIds = await resolveTechnicianSearchIds(
+      req.query.search || req.query.q || req.query.mobileNumber
+    );
+    const query = buildWithdrawalFilterQuery(req.query, { technicianIds });
 
     const withdrawals = await WithdrawalRequest.find(query)
       .populate({
@@ -748,18 +797,39 @@ export const approveWithdrawal = async (req, res) => {
   try {
     ensureAdmin(req);
 
-    const {
-      penaltyAmount,
-      penaltyPaise,
-      penaltyReason,
-      penaltyCaseId,
-      commissionAmount,
-      commissionPaise,
-      otherDeductions,
-      otherDeductionsPaise,
-      otherDeductionsReason,
-      adminNote,
-    } = req.body || {};
+    const body = req.body || {};
+    const adminNote = body.adminNote;
+
+    // Manual penalty / commission / other deductions are retired for the
+    // simplified payout flow. Penalties are recovered automatically at the
+    // source (wallet debit + outstanding dues), and commission is already
+    // deducted at job settlement. Reject any attempt to deduct again.
+    const pPaise =
+      body.penaltyPaise != null
+        ? toPaise(body.penaltyPaise)
+        : body.penaltyAmount != null
+          ? rupeesToPaise(body.penaltyAmount)
+          : 0;
+    const cPaise =
+      body.commissionPaise != null
+        ? toPaise(body.commissionPaise)
+        : body.commissionAmount != null
+          ? rupeesToPaise(body.commissionAmount)
+          : 0;
+    const oPaise =
+      body.otherDeductionsPaise != null
+        ? toPaise(body.otherDeductionsPaise)
+        : body.otherDeductions != null
+          ? rupeesToPaise(body.otherDeductions)
+          : 0;
+
+    if (pPaise > 0 || cPaise > 0 || oPaise > 0) {
+      return res.status(400).json({
+        success: false,
+        message:
+          "Manual deductions are no longer supported. Penalties are recovered automatically and commission is deducted at settlement; approve the full requested amount.",
+      });
+    }
 
     const existing = await WithdrawalRequest.findById(req.params.id)
       .select("technicianId requestedAmountPaise amountPaise amount status origin requiresApproval initiatedBy")
@@ -805,104 +875,16 @@ export const approveWithdrawal = async (req, res) => {
     const requestedAmountPaise = toPaise(
       existing.requestedAmountPaise ?? existing.amountPaise ?? rupeesToPaise(existing.amount)
     );
-
-    let pPaise = penaltyPaise != null ? toPaise(penaltyPaise) : (penaltyAmount != null ? rupeesToPaise(penaltyAmount) : 0);
-    const requestedPenaltyPaise = pPaise;
-    let maxRecoverablePenaltyPaise = 0;
-    let penaltyRecoveryMode = "wallet_debit";
-    const cPaise = commissionPaise != null ? toPaise(commissionPaise) : (commissionAmount != null ? rupeesToPaise(commissionAmount) : 0);
-    const oPaise = otherDeductionsPaise != null ? toPaise(otherDeductionsPaise) : (otherDeductions != null ? rupeesToPaise(otherDeductions) : 0);
-
-    if (pPaise > 0) {
-      if (!penaltyCaseId || !isValidObjectId(penaltyCaseId)) {
-        return res.status(400).json({
-          success: false,
-          message: "Valid penaltyCaseId in applied state is required when applying a penalty deduction.",
-        });
-      }
-      const penaltyCase = await Report.findById(penaltyCaseId)
-        .select(
-          "technicianId penaltyStatus penaltyDuesPaise payoutRecoveryWithdrawalId"
-        )
-        .lean();
-      if (!penaltyCase) {
-        return res.status(404).json({ success: false, message: "Penalty case not found." });
-      }
-      if (penaltyCase.penaltyStatus !== "applied") {
-        return res.status(409).json({
-          success: false,
-          message: `Penalty case must be in 'applied' state (current: '${penaltyCase.penaltyStatus}').`,
-        });
-      }
-      if (String(penaltyCase.technicianId) !== String(existing.technicianId)) {
-        return res.status(403).json({
-          success: false,
-          message: "Penalty case does not belong to this technician.",
-        });
-      }
-      if (!penaltyReason || !String(penaltyReason).trim()) {
-        return res.status(400).json({
-          success: false,
-          message: "Penalty reason is required when applying a penalty reduction.",
-        });
-      }
-      if (
-        penaltyCase.payoutRecoveryWithdrawalId &&
-        String(penaltyCase.payoutRecoveryWithdrawalId) !== String(existing._id)
-      ) {
-        return res.status(409).json({
-          success: false,
-          message:
-            "This penalty case is already linked to another withdrawal recovery.",
-        });
-      }
-      maxRecoverablePenaltyPaise = toPaise(penaltyCase.penaltyDuesPaise || 0) || 0;
-      if (maxRecoverablePenaltyPaise <= 0) {
-        return res.status(409).json({
-          success: false,
-          message:
-            "This penalty has already been fully collected from the wallet. No dues remain to recover from a payout.",
-        });
-      }
-      if (pPaise > maxRecoverablePenaltyPaise) {
-        pPaise = maxRecoverablePenaltyPaise;
-      }
-      penaltyRecoveryMode = "dues_recovery";
-    }
-
-    if (oPaise > 0) {
-      if (!otherDeductionsReason || !String(otherDeductionsReason).trim()) {
-        return res.status(400).json({
-          success: false,
-          message: "A reason (otherDeductionsReason) is required for other deductions.",
-        });
-      }
-      const maxOtherPaise = Math.floor(requestedAmountPaise * 0.5);
-      if (oPaise > maxOtherPaise) {
-        return res.status(400).json({
-          success: false,
-          message: `Other deductions cannot exceed 50% of the requested withdrawal (max ₹${paiseToRupees(maxOtherPaise).toFixed(2)}).`,
-        });
-      }
-    }
-
-    if (pPaise + cPaise + oPaise > requestedAmountPaise) {
-      return res.status(400).json({
+    if (requestedAmountPaise <= 0) {
+      return res.status(422).json({
         success: false,
-        message: "Total deductions cannot exceed requested withdrawal amount.",
-      });
-    }
-
-    const netPaise = requestedAmountPaise - pPaise - cPaise - oPaise;
-    if (netPaise <= 0) {
-      return res.status(400).json({
-        success: false,
-        message: "Net payout must be greater than zero after deductions. Reject the request instead of approving a zero payout.",
+        message: "Withdrawal has no payable amount. Cancel the request instead of approving it.",
       });
     }
 
     const before = existing.status;
-    // Compare-and-set: only pending/requested flip to approved.
+    // Compare-and-set: only pending/requested flip to approved. The full
+    // requested amount is approved; no deductions are recorded here.
     const withdrawal = await WithdrawalRequest.findOneAndUpdate(
       { _id: existing._id, status: { $in: ["pending", "requested"] } },
       {
@@ -914,14 +896,13 @@ export const approveWithdrawal = async (req, res) => {
           decidedBy: req.user.userId,
           adminNote: adminNote || "Approved by Admin",
           requestedAmountPaise,
-          penaltyDeductionPaise: pPaise,
-          penaltyCaseId: pPaise > 0 ? penaltyCaseId : null,
-          penaltyReason: penaltyReason ? String(penaltyReason).trim() : null,
-          penaltyRecoveryMode,
-          commissionDeductionPaise: cPaise,
-          otherDeductionsPaise: oPaise,
-          otherDeductionsReason: oPaise > 0 ? String(otherDeductionsReason).trim() : null,
-          netPayoutAmountPaise: netPaise,
+          commissionDeductionPaise: 0,
+          penaltyDeductionPaise: 0,
+          penaltyCaseId: null,
+          penaltyReason: null,
+          otherDeductionsPaise: 0,
+          otherDeductionsReason: null,
+          netPayoutAmountPaise: requestedAmountPaise,
         },
       },
       { new: true }
@@ -944,37 +925,21 @@ export const approveWithdrawal = async (req, res) => {
       after: {
         status: "approved",
         requestedAmountPaise,
-        penaltyDeductionPaise: pPaise,
-        requestedPenaltyPaise,
-        maxRecoverablePenaltyPaise,
-        penaltyRecoveryMode,
-        penaltyReason,
-        commissionDeductionPaise: cPaise,
-        netPayoutAmountPaise: netPaise,
+        netPayoutAmountPaise: requestedAmountPaise,
+        manualDeductions: false,
       },
       reason: adminNote || null,
     });
 
-    const penaltyCapped =
-      requestedPenaltyPaise > 0 && pPaise !== requestedPenaltyPaise;
     res.json({
       success: true,
-      message: penaltyCapped
-        ? `Withdrawal approved. Penalty deduction capped to outstanding dues of ₹${paiseToRupees(pPaise).toFixed(2)}.`
-        : "Withdrawal approved successfully",
+      message: "Withdrawal approved for the full requested amount",
       result: {
         withdrawalId: withdrawal._id,
         requestedAmount: paiseToRupees(requestedAmountPaise),
-        penaltyDeduction: paiseToRupees(pPaise),
-        penaltyDeductionPaise: pPaise,
-        maxRecoverablePaise: maxRecoverablePenaltyPaise,
-        penaltyRecoveryMode,
-        penaltyReason: withdrawal.penaltyReason,
-        commissionDeduction: paiseToRupees(cPaise),
-        commissionDeductionPaise: cPaise,
-        otherDeductionsPaise: oPaise,
-        netPayoutAmount: paiseToRupees(netPaise),
-        netPayoutAmountPaise: netPaise,
+        requestedAmountPaise,
+        netPayoutAmount: paiseToRupees(requestedAmountPaise),
+        netPayoutAmountPaise: requestedAmountPaise,
       },
     });
   } catch (error) {
@@ -1141,6 +1106,174 @@ export const rejectWithdrawal = async (req, res) => {
     });
   } catch (error) {
     console.error("rejectWithdrawal Error:", error);
+    res.status(error.statusCode || 500).json({ success: false, message: error.message });
+  } finally {
+    session.endSession();
+  }
+};
+
+
+/**
+ * @desc    Cancel Withdrawal — admins can cancel a pending/requested payout
+ *          or an already-approved but not-yet-paid payout. The reserved
+ *          balance is returned to the technician's available balance.
+ *          Compare-and-set; reason required (min 5 chars).
+ */
+export const cancelWithdrawal = async (req, res) => {
+  const session = await mongoose.startSession();
+  try {
+    ensureAdmin(req);
+
+    const reason = String(req.body?.adminNote || req.body?.reason || "").trim();
+    if (reason.length < 5) {
+      return res.status(400).json({
+        success: false,
+        message: "A cancellation reason of at least 5 characters is required.",
+      });
+    }
+
+    const existing = await WithdrawalRequest.findById(req.params.id)
+      .select("status requestedAmountPaise amountPaise amount technicianId")
+      .lean();
+    if (!existing) {
+      return res.status(404).json({ success: false, message: "Withdrawal request not found" });
+    }
+
+    if (existing.status === "processing" || existing.status === "manual_review") {
+      return res.status(400).json({
+        success: false,
+        message: "Withdrawal is a legacy in-flight record under review and cannot be cancelled here. Use resolve-manual-review with verified evidence.",
+      });
+    }
+
+    if (!["pending", "requested", "approved"].includes(existing.status)) {
+      return res.status(400).json({
+        success: false,
+        message: "Only pending, requested or approved withdrawals can be cancelled.",
+      });
+    }
+
+    const before = existing.status;
+    let refundedToWalletPaise = 0;
+    const amountPaiseNum = toPaise(
+      existing.requestedAmountPaise ?? existing.amountPaise ?? rupeesToPaise(existing.amount)
+    );
+    let cancelledId = null;
+
+    await session.withTransaction(async () => {
+      const updated = await WithdrawalRequest.findOneAndUpdate(
+        { _id: existing._id, status: { $in: ["pending", "requested", "approved"] } },
+        {
+          $set: {
+            status: "cancelled",
+            cancelledAt: new Date(),
+            decidedAt: new Date(),
+            decidedBy: req.user.userId,
+            adminNote: reason,
+          },
+        },
+        { session, new: true }
+      );
+      if (!updated) {
+        const err = new Error("Withdrawal is no longer cancellable (concurrent decision). Refresh and retry.");
+        err.statusCode = 409;
+        throw err;
+      }
+      cancelledId = updated._id;
+
+      const reserveDebit = await WalletTransaction.findOne(
+        { withdrawalId: updated._id, type: "debit", source: "withdraw" },
+        null,
+        { session }
+      );
+
+      if (reserveDebit && amountPaiseNum > 0) {
+        const moved = await TechnicianProfile.findOneAndUpdate(
+          { _id: updated.technicianId, inTransitPaise: { $gte: amountPaiseNum } },
+          [
+            {
+              $set: {
+                availableBalancePaise: { $add: ["$availableBalancePaise", amountPaiseNum] },
+                inTransitPaise: { $subtract: ["$inTransitPaise", amountPaiseNum] },
+                walletVersion: { $add: [{ $ifNull: ["$walletVersion", 0] }, 1] },
+              },
+            },
+          ],
+          { session, new: true }
+        );
+
+        if (moved) {
+          try {
+            await WalletTransaction.create(
+              [
+                {
+                  technicianId: updated.technicianId,
+                  amountPaise: amountPaiseNum,
+                  amount: paiseToRupees(amountPaiseNum),
+                  type: "credit",
+                  source: "adjustment",
+                  withdrawalId: updated._id,
+                  idempotencyKey: `withdrawal-cancel-refund:${updated._id}`,
+                  note: `Refund for cancelled withdrawal #${updated._id}`,
+                },
+              ],
+              { session }
+            );
+          } catch (creditErr) {
+            if (creditErr?.code !== 11000) throw creditErr;
+          }
+          refundedToWalletPaise = amountPaiseNum;
+        } else {
+          refundedToWalletPaise = 0;
+          await writeAuditLog({
+            actor: req.user.userId,
+            actorRole: req.user.role,
+            action: "WITHDRAWAL_CANCEL_RESERVE_SHORTFALL",
+            targetType: "WithdrawalRequest",
+            targetId: updated._id,
+            after: { requestedPaise: amountPaiseNum, refundedToWalletPaise: 0 },
+            reason: "Reserved balance insufficient at cancel time — requires human review",
+            session,
+          });
+        }
+      }
+    });
+
+    await writeAuditLog({
+      actor: req.user.userId,
+      actorRole: req.user.role,
+      action: "WITHDRAWAL_CANCELLED",
+      targetType: "WithdrawalRequest",
+      targetId: cancelledId,
+      before: { status: before },
+      after: { status: "cancelled", refundedToWalletPaise },
+      reason,
+    });
+
+    try {
+      await Notification.create({
+        recipientId: existing.technicianId,
+        recipientType: "technician",
+        eventType: "WITHDRAWAL_CANCELLED",
+        title: "Withdrawal request cancelled",
+        body: `Your withdrawal request was cancelled by Admin. Reason: ${reason}. ${refundedToWalletPaise > 0 ? `₹${paiseToRupees(refundedToWalletPaise).toFixed(2)} has been returned to your wallet.` : ""}`,
+        data: { type: "WITHDRAWAL_CANCELLED", withdrawalId: String(cancelledId) },
+        category: "finance",
+      });
+    } catch (notifyErr) {
+      console.warn("[cancelWithdrawal] technician notify failed:", notifyErr.message);
+    }
+
+    res.json({
+      success: true,
+      message: "Withdrawal cancelled and balance refunded",
+      result: {
+        refundedToWallet: paiseToRupees(refundedToWalletPaise),
+        refundedToWalletPaise,
+      },
+    });
+  } catch (error) {
+    console.error("cancelWithdrawal Error:", error);
     res.status(error.statusCode || 500).json({ success: false, message: error.message });
   } finally {
     session.endSession();
@@ -2832,6 +2965,20 @@ export const getWithdrawalDetails = async (req, res) => {
           netPayoutAmount: paiseToRupees(netPayoutPaise),
           netPayoutAmountPaise: netPayoutPaise,
         },
+        // Flat mirrors keep older admin clients working even though the
+        // canonical amounts live under `financials`.
+        requestedAmount: paiseToRupees(requestedPaise),
+        requestedAmountPaise: requestedPaise,
+        netPayoutAmount: paiseToRupees(netPayoutPaise),
+        netPayoutAmountPaise: netPayoutPaise,
+        commissionDeductionPaise: withdrawal.commissionDeductionPaise || 0,
+        penaltyDeductionPaise: withdrawal.penaltyDeductionPaise || 0,
+        otherDeductionsPaise: withdrawal.otherDeductionsPaise || 0,
+        hasLegacyDeductions:
+          (withdrawal.commissionDeductionPaise || 0) +
+            (withdrawal.penaltyDeductionPaise || 0) +
+            (withdrawal.otherDeductionsPaise || 0) >
+          0,
         origin: withdrawal.origin,
         status: withdrawal.status,
         payoutMode: withdrawal.payoutMode || "UPI/IMPS",
@@ -2958,6 +3105,233 @@ export const getTechnicianWalletOverview = async (req, res) => {
         recentTransactions,
       },
     });
+  } catch (error) {
+    res.status(error.statusCode || 500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * @desc    Read-only admin wallet transaction records (ledger).
+ *          Server-side filters + pagination; no bank details are exposed.
+ */
+export const getWalletTransactions = async (req, res) => {
+  try {
+    ensureAdmin(req);
+
+    const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+    const limit = Math.min(parseInt(req.query.limit, 10) || 25, 100);
+    const skip = (page - 1) * limit;
+
+    const query = {};
+    if (req.query.technicianId && isValidObjectId(req.query.technicianId)) {
+      query.technicianId = new mongoose.Types.ObjectId(req.query.technicianId);
+    }
+    if (req.query.type && ["credit", "debit"].includes(String(req.query.type).toLowerCase())) {
+      query.type = String(req.query.type).toLowerCase();
+    }
+    if (req.query.source) {
+      query.source = String(req.query.source).toLowerCase();
+    }
+    if (req.query.withdrawalId && isValidObjectId(req.query.withdrawalId)) {
+      query.withdrawalId = new mongoose.Types.ObjectId(req.query.withdrawalId);
+    }
+    if (req.query.bookingId && isValidObjectId(req.query.bookingId)) {
+      query.bookingId = new mongoose.Types.ObjectId(req.query.bookingId);
+    }
+
+    const minAmount = Number(req.query.minAmount);
+    const maxAmount = Number(req.query.maxAmount);
+    if (Number.isFinite(minAmount) && Number.isFinite(maxAmount) && minAmount > maxAmount) {
+      return res.status(400).json({ success: false, message: "minAmount cannot be greater than maxAmount" });
+    }
+    if (Number.isFinite(minAmount) && minAmount > 0) {
+      query.amountPaise = { ...(query.amountPaise || {}), $gte: Math.round(minAmount * 100) };
+    }
+    if (Number.isFinite(maxAmount) && maxAmount > 0) {
+      query.amountPaise = { ...(query.amountPaise || {}), $lte: Math.round(maxAmount * 100) };
+    }
+
+    const range = buildRangeFromQuery(req.query);
+    if (range) {
+      query.createdAt = { $gte: range.start, $lte: range.end };
+    }
+
+    const search = String(req.query.search || "").trim();
+    if (search) {
+      const regex = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+      query.$or = [
+        { idempotencyKey: regex },
+        { note: regex },
+        { reason: regex },
+      ];
+      if (isValidObjectId(search)) {
+        const oid = new mongoose.Types.ObjectId(search);
+        query.$or.push({ _id: oid }, { withdrawalId: oid }, { bookingId: oid });
+      }
+    }
+
+    const [rows, total, aggregate] = await Promise.all([
+      WalletTransaction.find(query)
+        .populate({
+          path: "technicianId",
+          select: "userId",
+          populate: { path: "userId", select: "fname lname mobileNumber" },
+        })
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .lean(),
+      WalletTransaction.countDocuments(query),
+      WalletTransaction.aggregate([
+        { $match: query },
+        {
+          $group: {
+            _id: "$type",
+            totalPaise: { $sum: "$amountPaise" },
+            count: { $sum: 1 },
+          },
+        },
+      ]),
+    ]);
+
+    const totals = { creditPaise: 0, debitPaise: 0, creditCount: 0, debitCount: 0 };
+    for (const row of aggregate) {
+      if (row._id === "credit") {
+        totals.creditPaise = row.totalPaise || 0;
+        totals.creditCount = row.count || 0;
+      } else if (row._id === "debit") {
+        totals.debitPaise = row.totalPaise || 0;
+        totals.debitCount = row.count || 0;
+      }
+    }
+
+    const result = rows.map((row) => {
+      const techUser = row.technicianId?.userId || {};
+      return {
+        _id: row._id,
+        technicianId: row.technicianId?._id || row.technicianId || null,
+        technicianName: `${techUser.fname || ""} ${techUser.lname || ""}`.trim() || "Technician",
+        technicianPhone: techUser.mobileNumber || null,
+        bookingId: row.bookingId || null,
+        paymentId: row.paymentId || null,
+        withdrawalId: row.withdrawalId || null,
+        amountPaise: row.amountPaise,
+        amount: paiseToRupees(row.amountPaise),
+        type: row.type,
+        source: row.source,
+        idempotencyKey: row.idempotencyKey || null,
+        note: row.note || null,
+        reason: row.reason || null,
+        createdAt: row.createdAt,
+      };
+    });
+
+    res.json({
+      success: true,
+      result,
+      total,
+      page,
+      totalPages: Math.ceil(total / limit) || 1,
+      limit,
+      totals,
+    });
+  } catch (error) {
+    res.status(error.statusCode || 500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * @desc    CSV export of admin wallet transaction records. Sanitized cells,
+ *          read-only, and audited.
+ */
+export const exportWalletTransactions = async (req, res) => {
+  try {
+    ensureAdmin(req);
+
+    const query = {};
+    if (req.query.technicianId && isValidObjectId(req.query.technicianId)) {
+      query.technicianId = req.query.technicianId;
+    }
+    if (req.query.type && ["credit", "debit"].includes(String(req.query.type).toLowerCase())) {
+      query.type = String(req.query.type).toLowerCase();
+    }
+    if (req.query.source) {
+      query.source = String(req.query.source).toLowerCase();
+    }
+    if (req.query.withdrawalId && isValidObjectId(req.query.withdrawalId)) {
+      query.withdrawalId = req.query.withdrawalId;
+    }
+
+    const range = buildRangeFromQuery(req.query);
+    if (range) {
+      query.createdAt = { $gte: range.start, $lte: range.end };
+    }
+
+    const rows = await WalletTransaction.find(query)
+      .populate({
+        path: "technicianId",
+        select: "userId",
+        populate: { path: "userId", select: "fname lname mobileNumber" },
+      })
+      .sort({ createdAt: -1 })
+      .limit(5000)
+      .lean();
+
+    const sanitizeCsvCell = (val) => {
+      if (val == null) return "N/A";
+      let str = String(val).trim();
+      if (!str) return "N/A";
+      if (/^[=+@\-\t\r|]/.test(str)) str = "'" + str;
+      return '"' + str.replace(/"/g, '""') + '"';
+    };
+
+    const headers = [
+      "Transaction ID",
+      "Date",
+      "Technician",
+      "Phone",
+      "Type",
+      "Source",
+      "Amount (INR)",
+      "Withdrawal ID",
+      "Booking ID",
+      "Payment ID",
+      "Idempotency Key",
+      "Note",
+    ];
+
+    const lines = rows.map((row) => {
+      const user = row.technicianId?.userId || {};
+      return [
+        sanitizeCsvCell(row._id),
+        row.createdAt ? new Date(row.createdAt).toISOString() : "N/A",
+        sanitizeCsvCell(`${user.fname || ""} ${user.lname || ""}`.trim()),
+        sanitizeCsvCell(user.mobileNumber),
+        sanitizeCsvCell(row.type),
+        sanitizeCsvCell(row.source),
+        paiseToRupees(row.amountPaise).toFixed(2),
+        sanitizeCsvCell(row.withdrawalId),
+        sanitizeCsvCell(row.bookingId),
+        sanitizeCsvCell(row.paymentId),
+        sanitizeCsvCell(row.idempotencyKey),
+        sanitizeCsvCell(row.note || row.reason),
+      ].join(",");
+    });
+
+    await writeAuditLog({
+      actor: req.user.userId,
+      actorRole: req.user.role,
+      action: "WALLET_TRANSACTIONS_EXPORTED",
+      targetType: "WalletTransaction",
+      targetId: null,
+      after: { count: rows.length, filters: query },
+    });
+
+    const csvContent = [headers.join(","), ...lines].join("\n");
+    const filename = `RightTouch_WalletTransactions_${new Date().toISOString().slice(0, 10)}.csv`;
+    res.setHeader("Content-Type", "text/csv");
+    res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+    return res.status(200).send(csvContent);
   } catch (error) {
     res.status(error.statusCode || 500).json({ success: false, message: error.message });
   }

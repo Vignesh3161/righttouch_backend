@@ -1,7 +1,9 @@
 import jwt from "jsonwebtoken";
 import User from "../Schemas/User.js";
 import TechnicianProfile from "../Schemas/TechnicianProfile.js";
+import RefreshToken from "../Schemas/RefreshToken.js";
 import {
+  hashRefreshToken,
   rotateRefreshToken,
   revokeAllForUser,
   revokeFamilyBySid,
@@ -20,6 +22,27 @@ import {
 import { getIo } from "../Utils/ioAccess.js";
 import { replaceSocketSession } from "../Utils/socketSessionControl.js";
 import { ok, failFromError } from "../Utils/apiResponse.js";
+import { geoRemove } from "../Utils/technicianGeo.js";
+
+const markTechnicianOfflineOnLogout = async (userId) => {
+  if (!userId) return;
+  try {
+    const tech = await TechnicianProfile.findOneAndUpdate(
+      { userId, "availability.isOnline": true },
+      {
+        $set: {
+          "availability.isOnline": false,
+          "availability.offlineReason": "logout",
+          "availability.offlineAt": new Date(),
+        },
+      },
+      { new: false, projection: { _id: 1 } }
+    ).lean();
+    if (tech?._id) {
+      geoRemove(tech._id).catch(() => {});
+    }
+  } catch (_) {}
+};
 
 const sessionResponse = ({ token, refreshToken, expiresInSeconds, role, userId }) => ({
   token,
@@ -169,7 +192,14 @@ export const logoutSession = async (req, res) => {
   try {
     const rawToken = readBodyToken(req);
     if (rawToken) {
+      const tokenDoc = await RefreshToken.findOne({
+        tokenHash: hashRefreshToken(rawToken),
+      })
+        .select("userId")
+        .lean()
+        .catch(() => null);
       await revokeRefreshTokenFamily(rawToken, "logout");
+      if (tokenDoc?.userId) await markTechnicianOfflineOnLogout(tokenDoc.userId);
       return ok(res, 200, "Logged out successfully");
     }
 
@@ -187,6 +217,9 @@ export const logoutSession = async (req, res) => {
             sid: decoded.sid,
             reason: "logout",
           });
+        }
+        if (decoded.userId) {
+          await markTechnicianOfflineOnLogout(decoded.userId);
         }
       } catch (e) {
         // Expired/legacy access token: there is nothing safe to revoke here.
@@ -218,6 +251,7 @@ export const logoutAllSessions = async (req, res) => {
 
     await revokeAllForUser(userId, "logout_all");
     await bumpTokenVersion(userId);
+    await markTechnicianOfflineOnLogout(userId);
     replaceSocketSession(
       getIo(),
       userId,

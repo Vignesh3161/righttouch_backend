@@ -76,7 +76,13 @@ const maskKycPii = async (kycDoc) => {
 const enforceOffline = async (technicianProfileId) => {
   await TechnicianProfile.updateOne(
     { _id: technicianProfileId, "availability.isOnline": true },
-    { $set: { "availability.isOnline": false } }
+    {
+      $set: {
+        "availability.isOnline": false,
+        "availability.offlineReason": "kyc_ineligible",
+        "availability.offlineAt": new Date(),
+      },
+    }
   );
 };
 
@@ -135,6 +141,27 @@ const titleCase = (str) => {
     .split(" ")
     .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
     .join(" ");
+};
+
+
+/* ================= GSTIN VALIDATION ================= */
+const GSTIN_REGEX = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;
+
+const normalizeGstin = (value) => String(value || "").trim().toUpperCase();
+
+const validateGstin = (value) => {
+  const gstin = normalizeGstin(value);
+  if (!gstin) {
+    return { valid: false, gstin, errors: ["GSTIN is required"] };
+  }
+  if (gstin.length !== 15 || !GSTIN_REGEX.test(gstin)) {
+    return {
+      valid: false,
+      gstin,
+      errors: ["GSTIN must be a valid 15-character GST number (e.g. 33ABCDE1234F1Z5)"],
+    };
+  }
+  return { valid: true, gstin, errors: [] };
 };
 
 /* ================= SUBMIT / UPDATE TECHNICIAN KYC DETAILS ================= */
@@ -512,7 +539,13 @@ export const getAllTechnicianKyc = async (req, res) => {
           _id: { $in: ineligibleTechnicianIds },
           "availability.isOnline": true,
         },
-        { $set: { "availability.isOnline": false } }
+        {
+          $set: {
+            "availability.isOnline": false,
+            "availability.offlineReason": "kyc_ineligible",
+            "availability.offlineAt": new Date(),
+          },
+        }
       );
     }
 
@@ -925,7 +958,14 @@ export const verifyTechnicianKyc = async (req, res) => {
     } else {
       const suspension = await TechnicianProfile.updateOne(
         { _id: technicianId, workStatus: "approved" },
-        { $set: { workStatus: "suspended", "availability.isOnline": false } }
+        {
+          $set: {
+            workStatus: "suspended",
+            "availability.isOnline": false,
+            "availability.offlineReason": status === "rejected" ? "kyc_rejected" : "kyc_ineligible",
+            "availability.offlineAt": new Date(),
+          },
+        }
       );
       if (suspension.modifiedCount > 0 && technicianProfile) {
         technicianProfile = { ...technicianProfile, workStatus: "suspended" };
@@ -1238,6 +1278,217 @@ export const deleteAllOrphanedKyc = async (req, res) => {
 };
 
 /* ================= ADMIN UPDATE TECHNICIAN KYC DETAILS ================= */
+
+
+/* ================= TECHNICIAN SELF: SUBMIT GSTIN ================= */
+export const submitTechnicianGstin = async (req, res) => {
+  try {
+    const technicianProfileId = req.user?.technicianProfileId;
+    if (!technicianProfileId) {
+      return res.status(401).json({ success: false, message: "Unauthorized", result: {} });
+    }
+
+    const validation = validateGstin(req.body?.gstin);
+    if (!validation.valid) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid GSTIN",
+        result: { errors: validation.errors },
+      });
+    }
+
+    const kyc = await TechnicianKyc.findOne({ technicianId: technicianProfileId });
+    if (!kyc) {
+      return res.status(404).json({
+        success: false,
+        message: "KYC record not found. Complete KYC first.",
+        result: {},
+      });
+    }
+
+    const previousGstin = kyc.gstin || null;
+    const sameGstin = previousGstin === validation.gstin;
+    kyc.gstin = validation.gstin;
+    if (req.body?.gstinLegalName !== undefined || req.body?.legalName !== undefined) {
+      kyc.gstinLegalName = String(req.body.gstinLegalName ?? req.body.legalName ?? "").trim() || null;
+    }
+    if (req.body?.gstinAddress !== undefined || req.body?.address !== undefined) {
+      kyc.gstinAddress = String(req.body.gstinAddress ?? req.body.address ?? "").trim() || null;
+    }
+    if (!sameGstin) {
+      kyc.gstinVerified = false;
+      kyc.gstinVerificationStatus = "pending";
+      kyc.gstinRejectionReason = null;
+      kyc.gstinVerifiedBy = null;
+      kyc.gstinVerifiedAt = null;
+    } else if (!kyc.gstinVerificationStatus || kyc.gstinVerificationStatus === "not_submitted") {
+      kyc.gstinVerificationStatus = kyc.gstinVerified ? "approved" : "pending";
+    }
+    await kyc.save();
+
+    await writeAuditLog({
+      actor: req.user?.userId || null,
+      actorRole: req.user?.role || null,
+      action: "TECHNICIAN_GSTIN_SUBMITTED",
+      targetType: "TechnicianKyc",
+      targetId: kyc._id,
+      before: { gstin: previousGstin },
+      after: { gstin: kyc.gstin, gstinVerificationStatus: kyc.gstinVerificationStatus },
+      metadata: { technicianId: technicianProfileId },
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "GSTIN saved and queued for admin verification",
+      result: {
+        gstin: kyc.gstin,
+        gstinVerified: kyc.gstinVerified,
+        gstinVerificationStatus: kyc.gstinVerificationStatus,
+      },
+    });
+  } catch (error) {
+    console.error("submitTechnicianGstin error:", error);
+    return res.status(500).json({ success: false, message: error.message || "Server error", result: {} });
+  }
+};
+
+/* ================= ADMIN: UPDATE GSTIN ================= */
+export const adminUpdateTechnicianGstin = async (req, res) => {
+  try {
+    const { technicianId } = req.params;
+    if (!isOwnerOrAdmin(req)) {
+      return res.status(403).json({ success: false, message: "Owner/Admin access only", result: {} });
+    }
+    if (!technicianId || !isValidObjectId(technicianId)) {
+      return res.status(400).json({ success: false, message: "Valid technicianId is required", result: {} });
+    }
+
+    const validation = validateGstin(req.body?.gstin);
+    if (!validation.valid) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid GSTIN",
+        result: { errors: validation.errors },
+      });
+    }
+
+    const kyc = await TechnicianKyc.findOne({ technicianId });
+    if (!kyc) {
+      return res.status(404).json({ success: false, message: "KYC record not found", result: {} });
+    }
+
+    const previousGstin = kyc.gstin || null;
+    const sameGstin = previousGstin === validation.gstin;
+    kyc.gstin = validation.gstin;
+    if (req.body?.gstinLegalName !== undefined || req.body?.legalName !== undefined) {
+      kyc.gstinLegalName = String(req.body.gstinLegalName ?? req.body.legalName ?? "").trim() || null;
+    }
+    if (req.body?.gstinAddress !== undefined || req.body?.address !== undefined) {
+      kyc.gstinAddress = String(req.body.gstinAddress ?? req.body.address ?? "").trim() || null;
+    }
+    if (!sameGstin) {
+      kyc.gstinVerified = false;
+      kyc.gstinVerificationStatus = "pending";
+      kyc.gstinRejectionReason = null;
+      kyc.gstinVerifiedBy = null;
+      kyc.gstinVerifiedAt = null;
+    }
+    await kyc.save();
+
+    await writeAuditLog({
+      actor: req.user.userId,
+      actorRole: req.user.role,
+      action: "ADMIN_UPDATED_TECHNICIAN_GSTIN",
+      targetType: "TechnicianKyc",
+      targetId: kyc._id,
+      before: { gstin: previousGstin },
+      after: { gstin: kyc.gstin, gstinVerificationStatus: kyc.gstinVerificationStatus },
+      metadata: { technicianId },
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "GSTIN updated. Verification is pending.",
+      result: {
+        gstin: kyc.gstin,
+        gstinVerified: kyc.gstinVerified,
+        gstinVerificationStatus: kyc.gstinVerificationStatus,
+      },
+    });
+  } catch (error) {
+    console.error("adminUpdateTechnicianGstin error:", error);
+    return res.status(500).json({ success: false, message: error.message || "Server error", result: {} });
+  }
+};
+
+/* ================= ADMIN: VERIFY / REJECT GSTIN ================= */
+export const verifyTechnicianGstin = async (req, res) => {
+  try {
+    const technicianId = req.body?.technicianId || req.params?.technicianId;
+    const { verified, gstinRejectionReason } = req.body || {};
+    if (!isOwnerOrAdmin(req)) {
+      return res.status(403).json({ success: false, message: "Owner/Admin access only", result: {} });
+    }
+    if (!technicianId || !isValidObjectId(technicianId) || typeof verified !== "boolean") {
+      return res.status(400).json({
+        success: false,
+        message: "Technician ID and 'verified' boolean are required",
+        result: {},
+      });
+    }
+
+    const kyc = await TechnicianKyc.findOne({ technicianId });
+    if (!kyc) {
+      return res.status(404).json({ success: false, message: "KYC record not found", result: {} });
+    }
+
+    const validation = validateGstin(kyc.gstin);
+    if (verified && !validation.valid) {
+      return res.status(400).json({
+        success: false,
+        message: "Cannot verify: technician has no valid GSTIN on file",
+        result: { errors: validation.errors },
+      });
+    }
+
+    const previousStatus = kyc.gstinVerificationStatus;
+    kyc.gstinVerified = verified;
+    kyc.gstinVerificationStatus = verified ? "approved" : "rejected";
+    kyc.gstinRejectionReason = verified ? null : String(gstinRejectionReason || "").trim() || null;
+    kyc.gstinVerifiedBy = req.user.userId;
+    kyc.gstinVerifiedAt = new Date();
+    await kyc.save();
+
+    await writeAuditLog({
+      actor: req.user.userId,
+      actorRole: req.user.role,
+      action: verified ? "TECHNICIAN_GSTIN_VERIFIED" : "TECHNICIAN_GSTIN_REJECTED",
+      targetType: "TechnicianKyc",
+      targetId: kyc._id,
+      before: { gstinVerificationStatus: previousStatus },
+      after: {
+        gstinVerificationStatus: kyc.gstinVerificationStatus,
+        gstin: kyc.gstin || null,
+      },
+      reason: verified ? null : kyc.gstinRejectionReason,
+      metadata: { technicianId },
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: `GSTIN ${verified ? "verified" : "rejected"} successfully`,
+      result: {
+        gstin: kyc.gstin,
+        gstinVerified: kyc.gstinVerified,
+        gstinVerificationStatus: kyc.gstinVerificationStatus,
+      },
+    });
+  } catch (error) {
+    console.error("verifyTechnicianGstin error:", error);
+    return res.status(500).json({ success: false, message: error.message || "Server error", result: {} });
+  }
+};
+
 // Admin/Owner can correct a technician's identity KYC fields (Aadhaar/PAN/DL).
 // Any change resets the KYC verification to pending so it is re-approved.
 export const adminUpdateTechnicianKycDetails = async (req, res) => {

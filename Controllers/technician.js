@@ -7,7 +7,7 @@ import ServiceBooking from "../Schemas/ServiceBooking.js";
 import JobBroadcast from "../Schemas/TechnicianBroadcast.js";
 import WithdrawalRequest from "../Schemas/WithdrawalRequest.js";
 import { broadcastPendingJobsToTechnician } from "../Utils/technicianMatching.js";
-import { geoAdd, geoRemove } from "../Utils/technicianGeo.js";
+import { geoAdd, geoRemove, setTechLastPing, getTechLastPing } from "../Utils/technicianGeo.js";
 import { handleLocationUpdate, revalidateActiveBroadcasts } from "../Utils/technicianLocation.js";
 import { getGpsState, normalizeCoordinates } from "../Utils/locationConfig.js";
 import { revokeSocketSession } from "../Utils/socketSessionControl.js";
@@ -103,22 +103,48 @@ import { assertTechnicianActivationPrerequisites } from "../Services/technicianA
 export const updateTechnicianLocation = async (req, res) => {
   try {
     const technicianProfileId = req.user?.technicianProfileId;
-    const { latitude, longitude } = req.body;
+    const { latitude, longitude, accuracy, isMocked } = req.body;
 
     if (!technicianProfileId || !mongoose.Types.ObjectId.isValid(technicianProfileId)) {
       return res.status(401).json({ success: false, message: "Unauthorized", result: {} });
     }
-    const coords = normalizeCoordinates(latitude, longitude);
+    const coords = normalizeCoordinates(latitude, longitude, { accuracy, isMocked });
     if (!coords.valid) {
+      if (coords.reason === "MOCK_GPS_DETECTED") {
+        await writeAuditLog({
+          actor: req.user?.userId || technicianProfileId,
+          actorRole: req.user?.role || "Technician",
+          action: "MOCK_GPS_DETECTED",
+          targetType: "TechnicianProfile",
+          targetId: technicianProfileId,
+          reason: "Mock GPS location rejected on REST /location",
+          metadata: { latitude, longitude, accuracy: accuracy ?? null },
+        }).catch(() => {});
+      }
       return res.status(400).json({
         success: false,
-        code: "INVALID_COORDINATES",
-        message: "Invalid coordinates",
-        result: {},
+        code: coords.reason || "INVALID_COORDINATES",
+        message:
+          coords.reason === "GPS_INACCURATE"
+            ? "GPS accuracy is too low. Move to an open area and try again."
+            : coords.reason === "MOCK_GPS_DETECTED"
+              ? "Mock GPS locations are not permitted"
+              : "Invalid coordinates",
+        result: {
+          accuracy: coords.accuracy ?? null,
+          maxAccuracyMeters: coords.maxAccuracyMeters ?? null,
+        },
       });
     }
 
-    const result = await handleLocationUpdate(technicianProfileId, coords.latitude, coords.longitude, req.io, "http");
+    const result = await handleLocationUpdate(
+      technicianProfileId,
+      coords.latitude,
+      coords.longitude,
+      req.io,
+      "http",
+      { accuracy: coords.accuracy, isMocked }
+    );
 
     const message = result.matchCalculation
       ? result.success === false
@@ -1610,18 +1636,43 @@ export const updateTechnician = async (req, res) => {
     }
 
     const locationInput = req.body?.location;
-    const latitudeInput = req.body?.latitude ?? locationInput?.latitude;
-    const longitudeInput = req.body?.longitude ?? locationInput?.longitude;
+    const rawCoords = Array.isArray(locationInput?.coordinates) ? locationInput.coordinates : null;
+    const latitudeInput = req.body?.latitude ?? locationInput?.latitude ?? (rawCoords?.length === 2 ? rawCoords[1] : undefined);
+    const longitudeInput = req.body?.longitude ?? locationInput?.longitude ?? (rawCoords?.length === 2 ? rawCoords[0] : undefined);
+    const accuracyInput = req.body?.accuracy ?? locationInput?.accuracy;
+    const isMockedInput = req.body?.isMocked ?? locationInput?.isMocked;
     const hasGpsInput = latitudeInput !== undefined || longitudeInput !== undefined;
     const gpsCoords = hasGpsInput
-      ? normalizeCoordinates(latitudeInput, longitudeInput)
+      ? normalizeCoordinates(latitudeInput, longitudeInput, {
+          accuracy: accuracyInput,
+          isMocked: isMockedInput,
+        })
       : null;
     if (hasGpsInput && !gpsCoords.valid) {
+      if (gpsCoords.reason === "MOCK_GPS_DETECTED") {
+        await writeAuditLog({
+          actor: userId || technicianProfileId,
+          actorRole: req.user?.role || "Technician",
+          action: "MOCK_GPS_DETECTED",
+          targetType: "TechnicianProfile",
+          targetId: technicianProfileId,
+          reason: "Mock GPS location rejected on updateTechnician",
+          metadata: { latitude: latitudeInput, longitude: longitudeInput, accuracy: accuracyInput ?? null },
+        }).catch(() => {});
+      }
       return res.status(400).json({
         success: false,
-        code: "INVALID_COORDINATES",
-        message: "Invalid coordinates",
-        result: {},
+        code: gpsCoords.reason || "INVALID_COORDINATES",
+        message:
+          gpsCoords.reason === "GPS_INACCURATE"
+            ? "GPS accuracy is too low. Move to an open area and try again."
+            : gpsCoords.reason === "MOCK_GPS_DETECTED"
+              ? "Mock GPS locations are not permitted"
+              : "Invalid coordinates",
+        result: {
+          accuracy: gpsCoords.accuracy ?? null,
+          maxAccuracyMeters: gpsCoords.maxAccuracyMeters ?? null,
+        },
       });
     }
 
@@ -1718,7 +1769,8 @@ export const updateTechnician = async (req, res) => {
           }
 
           if (technician.availability.isOnline !== true) {
-            const gps = getGpsState(technician, "BROADCAST");
+            const redisPingMs = gpsCoords?.valid ? null : await getTechLastPing(technicianProfileId);
+            const gps = getGpsState(technician, "BROADCAST", redisPingMs);
             if (!gps.valid || !gps.fresh) {
               const error = new Error("A fresh GPS location is required before going online");
               error.statusCode = 409;
@@ -1815,6 +1867,9 @@ export const updateTechnician = async (req, res) => {
       const coords = technician.location?.coordinates;
       if (Array.isArray(coords) && coords.length === 2) {
         geoAdd(technicianProfileId, coords[0], coords[1]).catch(() => {});
+      }
+      if (gpsCoords?.valid) {
+        setTechLastPing(technicianProfileId, Date.now()).catch(() => {});
       }
 
       broadcastResult = await broadcastPendingJobsToTechnician(technicianProfileId, req.io).catch((err) => ({
@@ -1994,6 +2049,8 @@ export const updateTechnicianStatus = async (req, res) => {
         if (workStatus === "suspended") {
           technician.availability = technician.availability || {};
           technician.availability.isOnline = false;
+          technician.availability.offlineReason = "suspended";
+          technician.availability.offlineAt = new Date();
         }
       }
     }
@@ -2257,6 +2314,8 @@ export const updateTechnicianTraining = async (req, res) => {
     // If training is being set to false, force offline
     if (!trainingCompleted && technician.availability?.isOnline) {
       technician.availability.isOnline = false;
+      technician.availability.offlineReason = "training_incomplete";
+      technician.availability.offlineAt = new Date();
       console.log(`⚠️ Technician ${technicianId} forced offline due to incomplete training`);
     }
 
@@ -2576,7 +2635,9 @@ export const listTechniciansMissingServiceBaseLocation = async (req, res) => {
 
     const [technicians, total] = await Promise.all([
       TechnicianProfile.find(filter)
-        .select("_id userId serviceBaseLocation serviceBaseLocationSource serviceBaseLocationUpdatedAt serviceBaseLocationVerified location enabledDistrictIds allowedCityIds")
+        .select("_id userId technicianName serviceBaseLocation serviceBaseLocationSource serviceBaseLocationUpdatedAt serviceBaseLocationVerified location enabledDistrictIds allowedCityIds")
+        .populate("userId", "fname lname mobileNumber email")
+        .populate("enabledDistrictIds", "name districtName")
         .sort({ serviceBaseLocationVerified: 1, _id: 1 })
         .skip(skip)
         .limit(limit)
@@ -2591,13 +2652,32 @@ export const listTechniciansMissingServiceBaseLocation = async (req, res) => {
         page,
         limit,
         total,
-        pages: Math.ceil(total / limit),
-        technicians: technicians.map((technician) => ({
-          technicianId: technician._id,
-          userId: technician.userId,
-          ...describeBaseLocation(technician),
-          allowedDistrictIds: getAllowedDistrictIds(technician),
-        })),
+        pages: Math.ceil(total / limit) || 1,
+        technicians: technicians.map((technician) => {
+          const user = technician.userId || {};
+          const name =
+            `${user.fname || ""} ${user.lname || ""}`.trim() ||
+            technician.technicianName ||
+            "Technician";
+          const districtDocs = Array.isArray(technician.enabledDistrictIds)
+            ? technician.enabledDistrictIds
+            : [];
+          const districtName = districtDocs
+            .map((d) => d?.name || d?.districtName)
+            .filter(Boolean)
+            .join(", ") || null;
+          return {
+            technicianId: technician._id,
+            userId: user._id || technician.userId,
+            name,
+            phone: user.mobileNumber || null,
+            mobileNumber: user.mobileNumber || null,
+            email: user.email || null,
+            districtName,
+            ...describeBaseLocation(technician),
+            allowedDistrictIds: getAllowedDistrictIds(technician),
+          };
+        }),
       },
     });
   } catch (error) {

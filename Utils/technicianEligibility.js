@@ -1,6 +1,7 @@
 import mongoose from "mongoose";
 import TechnicianProfile from "../Schemas/TechnicianProfile.js";
 import TechnicianKyc from "../Schemas/TechnicianKYC.js";
+import { getGstConfig, GST_MODEL_EXCLUSIVE_V4 } from "./gstConfig.js";
 
 export const getTechnicianJobEligibility = async ({ technicianProfileId, session } = {}) => {
   if (!technicianProfileId || !mongoose.Types.ObjectId.isValid(technicianProfileId)) {
@@ -36,7 +37,7 @@ export const getTechnicianJobEligibility = async ({ technicianProfileId, session
   }
 
   let kycQuery = TechnicianKyc.findOne({ technicianId: technicianProfileId }).select(
-    "verificationStatus"
+    "verificationStatus gstin gstinVerified gstinVerificationStatus"
   );
   if (session) kycQuery = kycQuery.session(session);
   const kyc = await kycQuery;
@@ -46,6 +47,8 @@ export const getTechnicianJobEligibility = async ({ technicianProfileId, session
     workStatus: tech.workStatus || null,
     isOnline: Boolean(tech.availability?.isOnline),
     kycStatus: kyc?.verificationStatus || "not_submitted",
+    gstinStatus: kyc?.gstinVerificationStatus || "not_submitted",
+    gstinVerified: Boolean(kyc?.gstinVerified),
   };
 
   const reasons = [];
@@ -53,6 +56,10 @@ export const getTechnicianJobEligibility = async ({ technicianProfileId, session
   if (status.kycStatus !== "approved") reasons.push("kyc_not_approved");
   if (status.workStatus !== "approved") reasons.push("workStatus_not_approved");
   if (!status.isOnline) reasons.push("offline");
+  const gstConfig = getGstConfig();
+  if (gstConfig.gstModel === GST_MODEL_EXCLUSIVE_V4 && !status.gstinVerified) {
+    reasons.push("gstin_not_verified");
+  }
 
   return {
     eligible: reasons.length === 0,

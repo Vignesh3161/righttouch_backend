@@ -12,6 +12,8 @@ import {
   deleteAllOrphanedKyc,
   adminUpdateTechnicianKycDetails,
   adminUpdateTechnicianBankDetails,
+  adminUpdateTechnicianGstin,
+  verifyTechnicianGstin,
 } from "../Controllers/technicianKycController.js";
 
 const router = express.Router();
@@ -33,6 +35,8 @@ router.get("/kyc/:technicianId", getTechnicianKyc);
 // Admin edits technician KYC identity + bank details directly
 router.put("/kyc/:technicianId", adminUpdateTechnicianKycDetails);
 router.put("/bank/:technicianId", adminUpdateTechnicianBankDetails);
+router.put("/kyc/:technicianId/gstin", adminUpdateTechnicianGstin);
+router.put("/gstin/:technicianId/verify", verifyTechnicianGstin);
 
 // Admin verify / reject KYC + bank details
 router.put("/kyc/:technicianId/verify", verifyTechnicianKyc);

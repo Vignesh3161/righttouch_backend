@@ -1,9 +1,14 @@
 import express from "express";
+import mongoose from "mongoose";
 import { Auth, authorizeRoles } from "../Middleware/Auth.js";
 import DispatchOutbox from "../Schemas/DispatchOutbox.js";
 import BookingOutbox from "../Schemas/BookingOutbox.js";
+import ServiceBooking from "../Schemas/ServiceBooking.js";
+import { adminAssignInstantBooking } from "../Services/scheduledPoolService.js";
+import { matchAndBroadcastBooking } from "../Utils/technicianMatching.js";
 import { startDispatchWorker, stopDispatchWorker } from "../Utils/dispatchQueue.js";
 import { getBroadcastMetrics } from "../Utils/broadcastMetrics.js";
+import { writeAuditLog } from "../Utils/audit.js";
 
 const router = express.Router();
 const adminOnly = authorizeRoles("Admin", "Owner");
@@ -93,20 +98,29 @@ router.get("/failed", Auth, adminOnly, async (req, res) => {
 
     const [items, total] = await Promise.all([
       DispatchOutbox.find({ status: "failed" })
-        .populate("bookingId", "status serviceId customerId")
-        .sort({ lastError: -1 })
+        .populate("bookingId", "status serviceId customerId bookingType scheduledAt")
+        .populate({
+          path: "technicianId",
+          select: "userId technicianName",
+          populate: { path: "userId", select: "fname lname mobileNumber" },
+        })
+        .sort({ updatedAt: -1, createdAt: -1 })
         .skip(skip)
         .limit(limit)
         .lean(),
       DispatchOutbox.countDocuments({ status: "failed" }),
     ]);
 
+    const totalPages = Math.ceil(total / limit) || 1;
     res.json({
       success: true,
-      result: items,
+      result: {
+        items,
+        pagination: { total, page, totalPages, limit },
+      },
       total,
       page,
-      totalPages: Math.ceil(total / limit) || 1,
+      totalPages,
       limit,
     });
   } catch (err) {
@@ -128,20 +142,29 @@ router.get("/pending", Auth, adminOnly, async (req, res) => {
 
     const [items, total] = await Promise.all([
       DispatchOutbox.find(query)
-        .populate("bookingId", "status serviceId customerId")
-        .sort({ nextAttemptAt: 1 })
+        .populate("bookingId", "status serviceId customerId bookingType scheduledAt")
+        .populate({
+          path: "technicianId",
+          select: "userId technicianName",
+          populate: { path: "userId", select: "fname lname mobileNumber" },
+        })
+        .sort({ nextAttemptAt: 1, createdAt: -1 })
         .skip(skip)
         .limit(limit)
         .lean(),
       DispatchOutbox.countDocuments(query),
     ]);
 
+    const totalPages = Math.ceil(total / limit) || 1;
     res.json({
       success: true,
-      result: items,
+      result: {
+        items,
+        pagination: { total, page, totalPages, limit },
+      },
       total,
       page,
-      totalPages: Math.ceil(total / limit) || 1,
+      totalPages,
       limit,
     });
   } catch (err) {
@@ -201,13 +224,179 @@ router.post("/:id/retry", Auth, adminOnly, async (req, res) => {
     const { wakeDispatchWorker } = await import("../Utils/dispatchQueue.js");
     wakeDispatchWorker();
 
-    res.json({ 
-      success: true, 
+    res.json({
+      success: true,
       message: "Dispatch item queued for retry",
-      result: { id: item._id, status: "pending" },
+      result: { id: item._id, status: "pending", actionTaken: "outbox_row_requeued" },
     });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// POST /api/admin/dispatch/booking/:bookingId/requeue-outbox — Requeue failed/pending outbox rows for a booking
+router.post("/booking/:bookingId/requeue-outbox", Auth, adminOnly, async (req, res) => {
+  try {
+    const { bookingId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(bookingId)) {
+      return res.status(400).json({ success: false, message: "Invalid booking ID", code: "INVALID_ID", result: {} });
+    }
+    const rows = await DispatchOutbox.find({
+      bookingId,
+      status: { $in: ["failed", "pending", "inflight"] },
+    })
+      .select("_id technicianId kind status")
+      .lean();
+
+    let requeuedCount = 0;
+    let skippedCount = 0;
+    const now = new Date();
+    for (const row of rows) {
+      if (row.status === "pending") {
+        await DispatchOutbox.updateOne({ _id: row._id }, { $set: { nextAttemptAt: now } });
+        requeuedCount += 1;
+        continue;
+      }
+      const duplicate = await DispatchOutbox.exists({
+        bookingId: new mongoose.Types.ObjectId(bookingId),
+        technicianId: row.technicianId,
+        kind: row.kind,
+        status: "pending",
+        _id: { $ne: row._id },
+      });
+      if (duplicate) {
+        skippedCount += 1;
+        continue;
+      }
+      try {
+        await DispatchOutbox.updateOne(
+          { _id: row._id },
+          { $set: { status: "pending", nextAttemptAt: now, attempts: 0, lastError: null, claimedAt: null, completedAt: null } }
+        );
+        requeuedCount += 1;
+      } catch (dupErr) {
+        if (dupErr?.code === 11000) skippedCount += 1;
+        else throw dupErr;
+      }
+    }
+
+    const { wakeDispatchWorker } = await import("../Utils/dispatchQueue.js");
+    wakeDispatchWorker();
+
+    await writeAuditLog({
+      actor: req.user?.userId || null,
+      actorRole: req.user?.role || "Admin",
+      action: "ADMIN_DISPATCH_REQUEUE_BOOKING",
+      targetType: "ServiceBooking",
+      targetId: bookingId,
+      after: { requeuedCount, skippedCount },
+      reason: "Admin requeued dispatch outbox rows for booking",
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: requeuedCount > 0 ? `Requeued ${requeuedCount} delivery item(s)` : "No queued or failed deliveries found for this booking",
+      result: {
+        actionTaken: "outbox_booking_requeued",
+        bookingId,
+        requeuedCount,
+        skippedCount,
+      },
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message, result: {} });
+  }
+});
+
+// POST /api/admin/dispatch/booking/:bookingId/rebroadcast — Trigger fresh dispatch broadcast for an unassigned active booking
+router.post("/booking/:bookingId/rebroadcast", Auth, adminOnly, async (req, res) => {
+  try {
+    const { bookingId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(bookingId)) {
+      return res.status(400).json({ success: false, message: "Invalid booking ID", code: "INVALID_ID", result: {} });
+    }
+    const booking = await ServiceBooking.findById(bookingId).lean();
+    if (!booking) {
+      return res.status(404).json({ success: false, message: "Booking not found", code: "BOOKING_NOT_FOUND", result: {} });
+    }
+    if (booking.technicianId || !["pending", "broadcasted"].includes(booking.status)) {
+      return res.status(409).json({
+        success: false,
+        message: "Booking is already assigned or closed and cannot be rebroadcasted",
+        code: "BOOKING_NOT_AVAILABLE",
+        result: {},
+      });
+    }
+
+    const io = req.io || req.app?.get?.("io") || null;
+    const matchResult = await matchAndBroadcastBooking(bookingId, io);
+
+    await writeAuditLog({
+      actor: req.user?.userId || null,
+      actorRole: req.user?.role || "Admin",
+      action: "ADMIN_BOOKING_REBROADCAST",
+      targetType: "ServiceBooking",
+      targetId: bookingId,
+      after: { matchResult },
+      reason: req.body?.reason || "Admin manually triggered booking rebroadcast",
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "Booking rebroadcast triggered",
+      result: {
+        actionTaken: "booking_rebroadcasted",
+        bookingId,
+        matchResult,
+      },
+    });
+  } catch (err) {
+    return res.status(err?.statusCode || 500).json({
+      success: false,
+      message: err.message || "Failed to rebroadcast booking",
+      code: err?.code,
+      result: {},
+    });
+  }
+});
+
+// POST /api/admin/dispatch/booking/:bookingId/assign — Admin manual assignment for an unassigned instant booking
+router.post("/booking/:bookingId/assign", Auth, adminOnly, async (req, res) => {
+  try {
+    const { bookingId } = req.params;
+    const { technicianProfileId, reason } = req.body || {};
+    if (!mongoose.Types.ObjectId.isValid(bookingId)) {
+      return res.status(400).json({ success: false, message: "Invalid booking ID", code: "INVALID_ID", result: {} });
+    }
+    if (!technicianProfileId || !mongoose.Types.ObjectId.isValid(technicianProfileId)) {
+      return res.status(400).json({ success: false, message: "Valid technicianProfileId is required", code: "INVALID_ID", result: {} });
+    }
+
+    const io = req.io || req.app?.get?.("io") || null;
+    const booking = await adminAssignInstantBooking({
+      bookingId,
+      technicianProfileId,
+      reason,
+      adminUser: req.user,
+      io,
+    });
+
+    const bookingData = booking.toObject ? booking.toObject() : booking;
+    return res.status(200).json({
+      success: true,
+      message: "Instant booking assigned to technician",
+      result: {
+        ...bookingData,
+        actionTaken: "instant_booking_assigned",
+      },
+    });
+  } catch (err) {
+    return res.status(err?.statusCode || 500).json({
+      success: false,
+      message: err.message || "Failed to assign instant booking",
+      code: err?.code,
+      result: {},
+    });
   }
 });
 

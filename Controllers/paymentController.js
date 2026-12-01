@@ -131,8 +131,18 @@ const createPaymentFromSnapshot = async ({ bookingId, itemType, snapshot, snapsh
       rewardCoinsRedeemed: 0,
       commissionPercentage: snapshot.commissionPercentage ?? 0,
       commissionAmountPaise: snapshot.commissionAmountPaise ?? 0,
+      commissionGstPercentage: snapshot.commissionGstPercentage ?? 0,
+      commissionGstAmountPaise: snapshot.commissionGstAmountPaise ?? 0,
       technicianAmountPaise: snapshot.technicianAmountPaise ?? 0,
       gstAmountPaise: snapshot.gstAmountPaise ?? 0,
+      gstIncluded: snapshot.gstIncluded !== false,
+      gstMode: snapshot.gstMode ?? "inclusive_v3",
+      tcsPercentage: snapshot.tcsPercentage ?? 0,
+      tcsEnabled: snapshot.tcsEnabled === true,
+      tcsAmountPaise: snapshot.tcsAmountPaise ?? 0,
+      technicianGstLiabilityPaise: snapshot.technicianGstLiabilityPaise ?? 0,
+      technicianNetPocketPaise: snapshot.technicianNetPocketPaise ?? 0,
+      platformNetRevenuePaise: snapshot.platformNetRevenuePaise ?? 0,
       tipAmountPaise: snapshot.tipAmountPaise ?? 0,
       commissionRuleSource: snapshot.commissionRuleSource ?? null,
       commissionRuleId: snapshot.commissionRuleId ?? null,
@@ -595,8 +605,18 @@ export const createPaymentOrder = async (req, res) => {
         payment.rewardRedemptionId = null;
         payment.commissionPercentage = snapshot.commissionPercentage ?? 0;
         payment.commissionAmountPaise = toPaise(snapshot.commissionAmountPaise);
+        payment.commissionGstPercentage = snapshot.commissionGstPercentage ?? 0;
+        payment.commissionGstAmountPaise = toPaise(snapshot.commissionGstAmountPaise);
         payment.technicianAmountPaise = toPaise(snapshot.technicianAmountPaise);
         payment.gstAmountPaise = toPaise(snapshot.gstAmountPaise);
+        payment.gstIncluded = snapshot.gstIncluded !== false;
+        payment.gstMode = snapshot.gstMode ?? "inclusive_v3";
+        payment.tcsPercentage = snapshot.tcsPercentage ?? 0;
+        payment.tcsEnabled = snapshot.tcsEnabled === true;
+        payment.tcsAmountPaise = toPaise(snapshot.tcsAmountPaise);
+        payment.technicianGstLiabilityPaise = toPaise(snapshot.technicianGstLiabilityPaise);
+        payment.technicianNetPocketPaise = toPaise(snapshot.technicianNetPocketPaise);
+        payment.platformNetRevenuePaise = toPaise(snapshot.platformNetRevenuePaise);
         payment.tipAmountPaise = toPaise(snapshot.tipAmountPaise);
         payment.commissionRuleSource = snapshot.commissionRuleSource ?? null;
         payment.commissionRuleId = snapshot.commissionRuleId ?? null;
@@ -1465,8 +1485,18 @@ export const recordAdminOfflinePayment = async (req, res) => {
         totalAmountPaise: targetPaise,
         commissionPercentage: snapshot.commissionPercentage ?? 0,
         commissionAmountPaise: snapshot.commissionAmountPaise ?? 0,
+        commissionGstPercentage: snapshot.commissionGstPercentage ?? 0,
+        commissionGstAmountPaise: snapshot.commissionGstAmountPaise ?? 0,
         technicianAmountPaise: snapshot.technicianAmountPaise ?? targetPaise,
         gstAmountPaise: snapshot.gstAmountPaise ?? 0,
+        gstIncluded: snapshot.gstIncluded !== false,
+        gstMode: snapshot.gstMode ?? "inclusive_v3",
+        tcsPercentage: snapshot.tcsPercentage ?? 0,
+        tcsEnabled: snapshot.tcsEnabled === true,
+        tcsAmountPaise: snapshot.tcsAmountPaise ?? 0,
+        technicianGstLiabilityPaise: snapshot.technicianGstLiabilityPaise ?? 0,
+        technicianNetPocketPaise: snapshot.technicianNetPocketPaise ?? 0,
+        platformNetRevenuePaise: snapshot.platformNetRevenuePaise ?? 0,
         tipAmountPaise: snapshot.tipAmountPaise ?? 0,
         serviceAmount: (snapshot.baseAmountPaise ?? targetPaise) / 100,
         baseAmount: (snapshot.baseAmountPaise ?? targetPaise) / 100,

@@ -24,6 +24,22 @@ export const NOTIFICATION_EVENTS = {
     socketEvent: SOCKET_EVENTS.BOOKING_AT_RISK,
     recipientTypes: ["admin"],
   },
+  SCHEDULED_POOL_OVERDUE: {
+    defaultChannels: ["socket", "push"],
+    priority: "critical",
+    category: "booking",
+    dndAllowed: false,
+    socketEvent: SOCKET_EVENTS.SCHEDULED_POOL_OVERDUE,
+    recipientTypes: ["admin"],
+  },
+  BOOKING_OVERDUE_RESCHEDULE_OFFER: {
+    defaultChannels: ["socket", "push"],
+    priority: "high",
+    category: "booking",
+    dndAllowed: false,
+    socketEvent: SOCKET_EVENTS.BOOKING_OVERDUE_RESCHEDULE_OFFER,
+    recipientTypes: ["customer"],
+  },
   COMPLAINT_SLA_BREACH: {
     defaultChannels: ["socket"],
     priority: "high",

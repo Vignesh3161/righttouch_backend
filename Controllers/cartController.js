@@ -35,7 +35,7 @@ import {
 import { refreshSlotConfigIfStale } from "../Utils/slotConfig.js";
 import { getScheduledPoolConfig } from "../Utils/scheduledPoolConfig.js";
 import { coerceTipAmountPaise, sanitizeTipPaise } from "../Utils/tip.js";
-import { getGstPercentage, refreshGstConfigIfStale } from "../Utils/gstConfig.js";
+import { getGstConfig, getGstPercentage, refreshGstConfigIfStale } from "../Utils/gstConfig.js";
 import {
     aggregatePriceBreakdowns,
     buildCartLinePriceBreakdown,
@@ -904,7 +904,8 @@ export const checkout = async (req, res) => {
         // Read the global inclusive GST rate ONCE for the whole checkout and
         // snapshot it onto every booking created in this transaction.
         await refreshGstConfigIfStale();
-        const gstPercentage = getGstPercentage();
+        const gstConfig = getGstConfig();
+        const gstPercentage = gstConfig.gstPercentage;
         const customerId = req.user.userId;
 
         // Optional safety: ensure user still exists
@@ -1355,6 +1356,7 @@ export const checkout = async (req, res) => {
                 schedule,
                 tipAmountPaise: sanitizeTipPaise(cartItem?.tipAmountPaise),
                 gstPercentage,
+                gstConfig,
                 customerId,
                 quantity: cartItem.quantity || 1,
                 cityZoneId: resolvedZoneId,

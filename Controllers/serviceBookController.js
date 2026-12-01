@@ -48,9 +48,11 @@ import {
   getBookingSchedulePayload,
   getScheduleDaysCount,
   getSlotForTime,
+  startOfBusinessDayUtc,
 } from "../Utils/slots.js";
+import { notify } from "../Services/notificationService.js";
 import { refreshSlotConfigIfStale } from "../Utils/slotConfig.js";
-import { getGstPercentage, refreshGstConfigIfStale } from "../Utils/gstConfig.js";
+import { getGstConfig, refreshGstConfigIfStale } from "../Utils/gstConfig.js";
 import { getScheduledPoolConfig, buildScheduledPoolState } from "../Utils/scheduledPoolConfig.js";
 import { buildPriceBreakdownFromSnapshot, resolveServiceSellingPricePaise } from "../Utils/priceBreakdown.js";
 import { buildScheduledJobCalendar, resolveCalendarRange } from "../Utils/jobScheduleView.js";
@@ -309,7 +311,8 @@ export const createBooking = async (req, res) => {
     // The client can NEVER influence money fields: authoritative selling price
     // (after catalog discount) is derived server-side from the Service document.
     await refreshGstConfigIfStale();
-    const gstPercentage = getGstPercentage();
+    const gstConfig = getGstConfig();
+    const gstPercentage = gstConfig.gstPercentage;
     const unitPricePaise = resolveServiceSellingPricePaise(service);
     const mrpPaise = Math.max(0, Math.round((Number(service.serviceCost) || 0) * 100));
     const discountPaise = Math.max(mrpPaise - unitPricePaise, 0);
@@ -323,6 +326,7 @@ export const createBooking = async (req, res) => {
       service,
       tipAmountRupees: toFiniteNumber(req.body?.tipAmount) || 0,
       gstPercentage,
+      gstConfig,
     });
     const commissionPct = snapshot.commissionPercentage;
     const commissionAmt = paiseToRupees(snapshot.commissionAmountPaise);
@@ -568,12 +572,14 @@ export const storeBookingSchedule = async (req, res) => {
       ? await getScheduledPoolConfig()
       : null;
     await refreshGstConfigIfStale();
+    const gstConfig = getGstConfig();
     const doc = await buildServiceBookingDoc({
       service,
       resolvedLocation,
       schedule,
       tipAmountRupees: toFiniteNumber(req.body?.tipAmount) || 0,
-      gstPercentage: getGstPercentage(),
+      gstPercentage: gstConfig.gstPercentage,
+      gstConfig,
       customerId: req.user.userId,
       faultProblem: faultProblem || null,
       cityZoneId: zoneCheck.zoneId,
@@ -3592,74 +3598,126 @@ export const getAdminJobHistory = async (req, res) => {
 ===================================================== */
 export const getOwnerAllBookings = async (req, res) => {
   try {
-    const { status, customerMobile, technicianMobile, limit = 50, skip = 0 } = req.query;
+    const {
+      status,
+      bookingType,
+      search,
+      customerMobile,
+      technicianMobile,
+      archived,
+      includeArchived,
+      page,
+      limit = 50,
+      skip = 0,
+    } = req.query;
 
-    // 1. Build Query
-    let query = {};
+    const safeLimit = Math.min(200, Math.max(1, parseInt(limit, 10) || 50));
+    const safePage = page !== undefined ? Math.max(1, parseInt(page, 10) || 1) : Math.floor((parseInt(skip, 10) || 0) / safeLimit) + 1;
+    const safeSkip = page !== undefined ? (safePage - 1) * safeLimit : Math.max(0, parseInt(skip, 10) || 0);
+
+    // 1. Build Query (archived excluded by default)
+    const query = {};
+    if (String(archived).toLowerCase() === "true") {
+      query.isArchived = true;
+    } else if (String(includeArchived).toLowerCase() !== "true") {
+      query.isArchived = { $ne: true };
+    }
+
+    if (bookingType && String(bookingType).toLowerCase() !== "all") {
+      const normalizedType = String(bookingType).toLowerCase() === "scheduled" ? "schedule" : String(bookingType).toLowerCase();
+      query.bookingType = normalizedType;
+    }
 
     // 🔗 Filter by Customer Mobile
     const User = mongoose.model("User");
     if (customerMobile) {
-      const customer = await User.findOne({ mobileNumber: customerMobile, role: "Customer" });
-      if (customer) {
-        query.customerId = customer._id;
-      } else {
-        // If mobile provided but not found, return empty (or continue with search that will yield empty)
-        query.customerId = new mongoose.Types.ObjectId(); // Non-existent ID
-      }
+      const customer = await User.findOne({ mobileNumber: customerMobile, role: "Customer" }).select("_id").lean();
+      query.customerId = customer ? customer._id : new mongoose.Types.ObjectId();
     }
 
     // 🔗 Filter by Technician Mobile
     if (technicianMobile) {
-      const techUser = await User.findOne({ mobileNumber: technicianMobile, role: "Technician" });
+      const techUser = await User.findOne({ mobileNumber: technicianMobile, role: "Technician" }).select("_id").lean();
       if (techUser) {
         const TechnicianProfile = mongoose.model("TechnicianProfile");
-        const profile = await TechnicianProfile.findOne({ userId: techUser._id });
-        if (profile) {
-          query.technicianId = profile._id;
-        } else {
-          query.technicianId = new mongoose.Types.ObjectId();
-        }
+        const profile = await TechnicianProfile.findOne({ userId: techUser._id }).select("_id").lean();
+        query.technicianId = profile ? profile._id : new mongoose.Types.ObjectId();
       } else {
         query.technicianId = new mongoose.Types.ObjectId();
       }
     }
 
-    // 📌 Filter by Status — always the booking's own terminal status. Expired
-    // broadcast rows are historical and must not surface active/cancelled
-    // bookings under the "expired" filter.
-    if (status) {
-      query.status = status;
+    // 📌 Filter by Status
+    if (status && String(status).toLowerCase() !== "all") {
+      const statuses = String(status).split(",").map((s) => s.trim()).filter(Boolean);
+      query.status = statuses.length > 1 ? { $in: statuses } : statuses[0];
     }
 
-    const bookings = await ServiceBooking.find(query)
-      .populate("customerId", "fname lname mobileNumber email")
-      .populate("serviceId", "serviceName serviceType serviceCost")
-      .populate({
-        path: "technicianId",
-        select: "userId profileImage",
-        populate: {
-          path: "userId",
-          select: "mobileNumber fname lname"
-        }
-      })
-      .sort({ createdAt: -1 })
-      .limit(parseInt(limit))
-      .skip(parseInt(skip));
+    // 🔎 Text search across booking id, customer name/phone, service name
+    if (search && String(search).trim()) {
+      const s = String(search).trim();
+      const escaped = s.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, "\\$&");
+      const regex = new RegExp(escaped, "i");
+      const [matchedUsers, matchedServices] = await Promise.all([
+        User.find({ $or: [{ fname: regex }, { lname: regex }, { mobileNumber: regex }] })
+          .select("_id")
+          .limit(50)
+          .lean(),
+        Service.find({ serviceName: regex }).select("_id").limit(50).lean(),
+      ]);
+      const orClauses = [{ slotLabel: regex }, { cancelReason: regex }, { customerStatusLabel: regex }];
+      if (mongoose.Types.ObjectId.isValid(s)) {
+        orClauses.push({ _id: new mongoose.Types.ObjectId(s) });
+      }
+      if (matchedUsers.length > 0) {
+        orClauses.push({ customerId: { $in: matchedUsers.map((u) => u._id) } });
+      }
+      if (matchedServices.length > 0) {
+        orClauses.push({ serviceId: { $in: matchedServices.map((svc) => svc._id) } });
+      }
+      query.$and = query.$and || [];
+      query.$and.push({ $or: orClauses });
+    }
 
-    // 2. Fetch All Customers as requested
-    const customers = await User.find({ role: "Customer" })
-      .select("fname lname mobileNumber email status profileComplete")
-      .sort({ createdAt: -1 });
+    const [bookings, total] = await Promise.all([
+      ServiceBooking.find(query)
+        .populate("customerId", "fname lname mobileNumber email")
+        .populate("serviceId", "serviceName serviceType serviceCost durationMinutes")
+        .populate("districtId", "name districtName")
+        .populate({
+          path: "technicianId",
+          select: "userId profileImage technicianName",
+          populate: {
+            path: "userId",
+            select: "mobileNumber fname lname",
+          },
+        })
+        .sort({ createdAt: -1 })
+        .skip(safeSkip)
+        .limit(safeLimit)
+        .lean(),
+      ServiceBooking.countDocuments(query),
+    ]);
 
+    const totalPages = Math.ceil(total / safeLimit) || 1;
     return res.status(200).json({
       success: true,
-      message: "Bookings and Customers fetched successfully",
+      message: "Bookings fetched successfully",
+      total,
+      page: safePage,
+      limit: safeLimit,
+      totalPages,
       result: {
         bookings,
-        customers,
-        totalBookings: bookings.length,
-        totalCustomers: customers.length
+        customers: [],
+        totalBookings: total,
+        totalCustomers: 0,
+        pagination: {
+          total,
+          page: safePage,
+          limit: safeLimit,
+          totalPages,
+        },
       },
     });
   } catch (error) {
@@ -3856,45 +3914,692 @@ export const deleteServiceBooking = async (req, res) => {
 };
 
 /* =====================================================
-   DELETE A SERVICE BOOKING (ADMIN / OWNER)
-   - Privileged hard delete of ANY booking by id, with full
-     cascade cleanup. Use with care — this erases the record.
+   HARD DELETE DISABLED — SOFT ARCHIVE ONLY
    ===================================================== */
 export const deleteBookingAsAdmin = async (req, res) => {
+  return res.status(410).json({
+    success: false,
+    code: "HARD_DELETE_DISABLED",
+    message: "Hard deleting bookings is disabled to preserve GST, payout, and audit records. Use archive instead.",
+    result: {},
+  });
+};
+
+/* =====================================================
+   ADMIN CANCEL BOOKING (TRANSACTIONAL & IDEMPOTENT)
+   PUT /api/user/booking/admin/:id/cancel
+   ===================================================== */
+export const adminCancelBooking = async (req, res) => {
+  const session = await mongoose.startSession();
   try {
     const { id } = req.params;
-    if (!id) {
-      return res.status(400).json({ success: false, message: "Booking id is required", result: {} });
+    const rawReason = req.body?.reason;
+    const cleanReason = String(rawReason || "").trim();
+
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ success: false, code: "INVALID_ID", message: "Invalid booking ID", result: {} });
+    }
+    if (!cleanReason) {
+      return res.status(400).json({
+        success: false,
+        code: "REASON_REQUIRED",
+        message: "A cancellation reason is required.",
+        result: {},
+      });
+    }
+
+    const now = new Date();
+    let idempotentBooking = null;
+    let cancelledBooking = null;
+    let releasedTechId = null;
+
+    await session.withTransaction(async () => {
+      const live = await ServiceBooking.findById(id).session(session);
+      if (!live) {
+        const err = new Error("Booking not found");
+        err.statusCode = 404;
+        err.code = "BOOKING_NOT_FOUND";
+        throw err;
+      }
+
+      if (
+        ["cancelled", "canceled"].includes(live.status) &&
+        live.cancellationStatus === "admin_cancelled"
+      ) {
+        idempotentBooking = live;
+        return;
+      }
+
+      if (["completed", "expired", "cancelled", "canceled"].includes(live.status)) {
+        const err = new Error(`Booking is already ${live.status} and cannot be cancelled.`);
+        err.statusCode = 409;
+        err.code = "BOOKING_CLOSED";
+        throw err;
+      }
+
+      releasedTechId = live.technicianId || null;
+      const attemptCount = Array.isArray(live.assignmentAttempts) ? live.assignmentAttempts.length : 0;
+
+      const updateDoc = {
+        $set: {
+          status: "cancelled",
+          cancelledBy: "admin",
+          cancelledAt: now,
+          cancelReason: "admin_cancel",
+          cancellationStatus: "admin_cancelled",
+          cancellationFee: 0,
+          cancellationFeePaise: 0,
+          cancellationFeeStatus: "waived",
+          reacceptEligible: false,
+          assignmentStatus: "released",
+          autoCancelAt: null,
+          "scheduledPool.adminReviewStatus": "closed",
+          "scheduledPool.reviewNote": cleanReason,
+          completionPinnedAt: null,
+          completionOtpRequestedAt: null,
+        },
+        $inc: { version: 1 },
+      };
+
+      if (releasedTechId) {
+        updateDoc.$push = {
+          assignmentAttempts: {
+            technicianId: releasedTechId,
+            attemptNumber: attemptCount + 1,
+            status: "released",
+            acceptedAt: live.assignedAt || null,
+            releasedAt: now,
+            releaseReason: `admin_cancel: ${cleanReason}`,
+            reason: cleanReason,
+            assignedBy: req.user?.userId || null,
+            assignedByRole: req.user?.role || "Admin",
+          },
+        };
+      }
+
+      cancelledBooking = await ServiceBooking.findOneAndUpdate(
+        { _id: id, status: live.status },
+        updateDoc,
+        { new: true, session }
+      );
+      if (!cancelledBooking) {
+        const err = new Error("Booking state changed concurrently. Please refresh and retry.");
+        err.statusCode = 409;
+        err.code = "BOOKING_ASSIGNMENT_CONFLICT";
+        throw err;
+      }
+
+      await releaseScheduledSlot({ bookingId: id, reason: "admin_cancel", session });
+
+      await JobBroadcast.updateMany(
+        { bookingId: id, status: "sent" },
+        { $set: { status: "expired", expiredAt: now, expiredReason: "admin_cancel" } },
+        { session }
+      );
+      await TechnicianBookingOffer.updateMany(
+        { bookingId: id, decision: "offered" },
+        { $set: { decision: "superseded", respondedAt: now } },
+        { session }
+      );
+      await DispatchOutbox.updateMany(
+        { bookingId: id, status: { $in: ["pending", "inflight"] } },
+        { $set: { status: "done", completedAt: now, lastError: "admin_cancel" } },
+        { session }
+      );
+
+      await writeAuditLog({
+        actor: req.user?.userId || null,
+        actorRole: req.user?.role || "Admin",
+        action: "ADMIN_BOOKING_CANCEL",
+        targetType: "ServiceBooking",
+        targetId: id,
+        before: { status: live.status, technicianId: releasedTechId ? String(releasedTechId) : null },
+        after: { status: "cancelled", cancellationStatus: "admin_cancelled" },
+        reason: cleanReason,
+        session,
+      });
+    });
+
+    if (idempotentBooking) {
+      return res.status(200).json({
+        success: true,
+        message: "Booking already cancelled by admin",
+        result: {
+          bookingId: idempotentBooking._id,
+          status: idempotentBooking.status,
+          cancellationStatus: idempotentBooking.cancellationStatus,
+          idempotent: true,
+          actionTaken: "admin_booking_cancelled",
+        },
+      });
+    }
+
+    await closeActiveChallengesForBooking(id, { to: "cancelled" }).catch(() => {});
+
+    const io = req.io || req.app?.get?.("io") || null;
+    const customerId = cancelledBooking?.customerId?._id || cancelledBooking?.customerId;
+    if (customerId) {
+      await notify({
+        eventType: "BOOKING_CANCELLED",
+        recipientId: customerId,
+        recipientType: "customer",
+        data: { bookingCode: String(id).slice(-6).toUpperCase(), reason: cleanReason },
+        source: { type: "booking", id: String(id) },
+        idempotencyKey: `admin_cancel:${id}:customer:${customerId}`,
+      }).catch(() => {});
+    }
+    if (releasedTechId) {
+      emitJobsChanged(io, releasedTechId, { action: "booking_cancelled_by_admin", bookingId: id });
+      await notify({
+        eventType: "BOOKING_CANCELLED",
+        recipientId: releasedTechId,
+        recipientType: "technician",
+        data: { bookingCode: String(id).slice(-6).toUpperCase(), reason: cleanReason },
+        source: { type: "booking", id: String(id) },
+        idempotencyKey: `admin_cancel:${id}:tech:${releasedTechId}`,
+      }).catch(() => {});
+    }
+    if (io) {
+      io.to("admin_dashboard").emit("booking_cancelled", {
+        bookingId: String(id),
+        cancelledBy: "admin",
+        reason: cleanReason,
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Booking cancelled by admin",
+      result: {
+        bookingId: cancelledBooking._id,
+        status: cancelledBooking.status,
+        cancellationStatus: cancelledBooking.cancellationStatus,
+        idempotent: false,
+        actionTaken: "admin_booking_cancelled",
+      },
+    });
+  } catch (error) {
+    return res.status(error?.statusCode || 500).json({
+      success: false,
+      code: error?.code,
+      message: error?.message || "Failed to cancel booking",
+      result: {},
+    });
+  } finally {
+    session.endSession();
+  }
+};
+
+/* =====================================================
+   ADMIN RESCHEDULE BOOKING (TRANSACTIONAL & IDEMPOTENT)
+   PUT /api/user/booking/admin/:id/reschedule
+   ===================================================== */
+export const adminRescheduleBooking = async (req, res) => {
+  const session = await mongoose.startSession();
+  let newCapacity = null;
+  let oldHold = null;
+  let transactionCommitted = false;
+  try {
+    await refreshSlotConfigIfStale();
+
+    const { id } = req.params;
+    const { scheduledDate, scheduledTime, reason, releaseTechnician = false } = req.body || {};
+    const cleanReason = String(reason || "").trim();
+
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ success: false, code: "INVALID_ID", message: "Invalid booking ID", result: {} });
+    }
+    if (!cleanReason) {
+      return res.status(400).json({
+        success: false,
+        code: "REASON_REQUIRED",
+        message: "A reschedule reason is required.",
+        result: {},
+      });
+    }
+
+    const booking = await ServiceBooking.findById(id).lean();
+    if (!booking) {
+      return res.status(404).json({ success: false, code: "BOOKING_NOT_FOUND", message: "Booking not found", result: {} });
+    }
+    if (booking.bookingType !== "schedule") {
+      return res.status(400).json({
+        success: false,
+        code: "INVALID_BOOKING_TYPE",
+        message: "Only scheduled bookings can be rescheduled.",
+        result: {},
+      });
+    }
+    if (["completed", "cancelled", "canceled", "expired"].includes(booking.status)) {
+      return res.status(409).json({
+        success: false,
+        code: "BOOKING_CLOSED",
+        message: `Cannot reschedule a booking that is already ${booking.status}.`,
+        result: {},
+      });
+    }
+    if (["on_the_way", "reached", "in_progress"].includes(booking.status)) {
+      return res.status(409).json({
+        success: false,
+        code: "BOOKING_IN_PROGRESS",
+        message: "Cannot reschedule a booking once technician travel or work has started.",
+        result: {},
+      });
+    }
+
+    const now = new Date();
+    const schedule = resolveScheduleInput({ bookingType: "scheduled", scheduledDate, scheduledTime }, { now });
+    if (schedule.error) {
+      return res.status(400).json({
+        success: false,
+        code: schedule.errorCode || "INVALID_SCHEDULE",
+        message: schedule.error,
+        result: {},
+      });
+    }
+
+    const newScheduledAt = schedule.scheduledAt;
+    const oldScheduledAt = booking.scheduledAt ? new Date(booking.scheduledAt) : null;
+    if (
+      oldScheduledAt &&
+      oldScheduledAt.getTime() === newScheduledAt.getTime() &&
+      (!releaseTechnician || !booking.technicianId)
+    ) {
+      return res.status(200).json({
+        success: true,
+        message: "Booking is already scheduled for that slot",
+        result: {
+          bookingId: booking._id,
+          scheduledAt: booking.scheduledAt,
+          slotKey: booking.slotKey,
+          slotLabel: booking.slotLabel,
+          idempotent: true,
+          actionTaken: "admin_booking_rescheduled",
+        },
+      });
+    }
+
+    oldHold = await getActiveHoldForBooking(booking._id);
+    newCapacity = await acquireSlotCapacity({
+      slotKey: schedule.slotKey,
+      serviceId: booking.serviceId,
+      districtId: booking.districtId,
+      cityZoneId: booking.cityZoneId,
+      latitude: null,
+      longitude: null,
+    });
+    if (!newCapacity.ok) {
+      return res.status(409).json({
+        success: false,
+        code: newCapacity.code || "SLOT_BUSY",
+        message:
+          newCapacity.code === "NO_ELIGIBLE_TECHNICIAN"
+            ? "No technician is available for the requested slot."
+            : "The requested slot has no remaining capacity.",
+        result: {},
+      });
+    }
+
+    const pooled = booking.scheduledPool?.enabled === true;
+    const poolConfig = pooled ? await getScheduledPoolConfig() : null;
+    let updatedBooking = null;
+    let releasedTechId = null;
+    let keptTechId = null;
+
+    await session.withTransaction(async () => {
+      const live = await ServiceBooking.findById(id).session(session);
+      if (!live) {
+        const err = new Error("Booking not found");
+        err.statusCode = 404;
+        err.code = "BOOKING_NOT_FOUND";
+        throw err;
+      }
+
+      const willReleaseTech = Boolean(live.technicianId && releaseTechnician === true);
+      if (live.technicianId && !willReleaseTech) {
+        // Verify assigned technician has no conflict at the requested slot
+        const conflictingSlot = await TechnicianSlot.findOne({
+          technicianId: live.technicianId,
+          slotKey: schedule.slotKey,
+          active: true,
+          bookingId: { $ne: live._id },
+        })
+          .session(session)
+          .lean();
+        if (conflictingSlot) {
+          const err = new Error("Assigned technician already has another booking in this slot. Choose another slot or release technician.");
+          err.statusCode = 409;
+          err.code = "TECHNICIAN_SLOT_CONFLICT";
+          throw err;
+        }
+
+        const techProfile = await TechnicianProfile.findById(live.technicianId)
+          .select("location serviceBaseLocation availability notificationPreferences")
+          .lean();
+        const queueMap = await loadCommittedQueues([live.technicianId]);
+        const queue = queueMap.get(String(live.technicianId));
+        if (queue) {
+          const filteredQueue = {
+            ...queue,
+            slots: (queue.slots || []).filter((s) => String(s.bookingId) !== String(live._id)),
+            schedules: (queue.schedules || []).filter((s) => String(s._id || s.bookingId) !== String(live._id)),
+          };
+          const dayStart = startOfBusinessDayUtc(newScheduledAt);
+          const dayEnd = new Date(dayStart.getTime() + 24 * 60 * 60 * 1000);
+          const countDay = filteredQueue.slots.filter((s) => {
+            const st = new Date(s.slotStartAt).getTime();
+            return st >= dayStart.getTime() && st < dayEnd.getTime();
+          }).length;
+          const maxDaily = techProfile?.notificationPreferences?.maxScheduledJobsPerDay ?? 3;
+          if (countDay >= maxDaily) {
+            const err = new Error(`Assigned technician already reached their ${maxDaily}-job daily limit on this date.`);
+            err.statusCode = 409;
+            err.code = "TECHNICIAN_SLOT_CONFLICT";
+            throw err;
+          }
+          const techLoc = getTechnicianOrigin(techProfile, "schedule")?.location || null;
+          const feasibility = evaluateJobFeasibility({
+            techLocation: techLoc,
+            candidateJob: { ...live.toObject(), scheduledAt: newScheduledAt, slotStartAt: schedule.slotStartAt, slotEndAt: schedule.slotEndAt },
+            queue: filteredQueue,
+          });
+          if (!feasibility.feasible) {
+            const err = new Error("Assigned technician has a schedule overlap for the selected time.");
+            err.statusCode = 409;
+            err.code = "TECHNICIAN_SLOT_CONFLICT";
+            throw err;
+          }
+        }
+
+        keptTechId = live.technicianId;
+        await TechnicianSlot.updateMany(
+          { bookingId: live._id, technicianId: keptTechId, active: true },
+          { $set: { active: false, releasedAt: now, releaseReason: "admin_reschedule_slot_moved" } },
+          { session }
+        );
+        await TechnicianSlot.create(
+          [
+            {
+              technicianId: keptTechId,
+              bookingId: live._id,
+              slotKey: schedule.slotKey,
+              slotStartAt: schedule.slotStartAt,
+              slotEndAt: schedule.slotEndAt,
+              role: "primary",
+              active: true,
+              source: "booking",
+              assignedAt: now,
+              metadata: { rescheduledBy: req.user?.userId || null, reason: cleanReason },
+            },
+          ],
+          { session }
+        );
+      } else if (willReleaseTech) {
+        releasedTechId = live.technicianId;
+        await TechnicianSlot.updateMany(
+          { bookingId: live._id, technicianId: releasedTechId, active: true },
+          { $set: { active: false, releasedAt: now, releaseReason: "admin_reschedule_released" } },
+          { session }
+        );
+      }
+
+      const poolState = pooled
+        ? buildScheduledPoolState({
+            enabled: true,
+            scheduledAt: newScheduledAt,
+            escalationLeadMinutes: poolConfig?.escalationLeadMinutes,
+            now,
+          })
+        : null;
+      const autoCancelAt = pooled ? null : computeAutoCancelAt("schedule", newScheduledAt, now);
+      const dispatchEligibleAt = pooled ? null : computeDispatchEligibleAt("schedule", newScheduledAt, now);
+
+      const $set = {
+        scheduledAt: newScheduledAt,
+        slotKey: schedule.slotKey,
+        slotValue: schedule.slotValue,
+        slotLabel: schedule.slotLabel,
+        slotStartAt: schedule.slotStartAt,
+        slotEndAt: schedule.slotEndAt,
+        timezone: schedule.timezone,
+        scheduledDateLocal: schedule.scheduledDateLocal,
+        scheduledTimeLocal: schedule.scheduledTimeLocal,
+        originalScheduledAt: live.originalScheduledAt || oldScheduledAt,
+        rescheduleStatus: "accepted",
+        rescheduleRequestedAt: now,
+        rescheduleRequestedBy: "admin",
+        rescheduleReason: cleanReason,
+        rescheduleRespondBy: null,
+        "remindersSent.h24": false,
+        "remindersSent.h1": false,
+        "remindersSent.min15": false,
+        "remindersSent.enforceOTW": false,
+        "remindersSent.escalate25": false,
+        "remindersSent.escalate15": false,
+        "remindersSent.escalate10": false,
+      };
+
+      const attemptCount = Array.isArray(live.assignmentAttempts) ? live.assignmentAttempts.length : 0;
+      const updateOp = { $set, $inc: { rescheduleCount: 1, version: 1 } };
+
+      if (willReleaseTech || !live.technicianId) {
+        $set.status = "pending";
+        $set.technicianId = null;
+        $set.assignmentStatus = "unassigned";
+        $set.assignedAt = null;
+        $set.customerStatusLabel = "Awaiting technician";
+        $set.autoCancelAt = autoCancelAt;
+        $set.dispatchEligibleAt = dispatchEligibleAt;
+        $set.broadcastedAt = null;
+        $set.broadcastStartedAt = pooled ? null : now;
+        if (poolState) $set.scheduledPool = poolState;
+        if (willReleaseTech) {
+          $set.technicianSnapshot = { name: null, mobile: null, deleted: false };
+          updateOp.$push = {
+            assignmentAttempts: {
+              technicianId: releasedTechId,
+              attemptNumber: attemptCount + 1,
+              status: "released",
+              acceptedAt: live.assignedAt || null,
+              releasedAt: now,
+              releaseReason: `admin_reschedule: ${cleanReason}`,
+              reason: cleanReason,
+              assignedBy: req.user?.userId || null,
+              assignedByRole: req.user?.role || "Admin",
+            },
+          };
+        }
+        await JobBroadcast.updateMany(
+          { bookingId: live._id, status: { $in: ["sent", "expired", "rejected"] } },
+          { $set: { status: "expired", expiredAt: now, expiredReason: "admin_rescheduled" } },
+          { session }
+        );
+        await TechnicianBookingOffer.updateMany(
+          { bookingId: live._id, decision: "offered" },
+          { $set: { decision: "superseded", respondedAt: now } },
+          { session }
+        );
+        await DispatchOutbox.updateMany(
+          { bookingId: live._id, status: { $in: ["pending", "inflight"] } },
+          { $set: { status: "done", completedAt: now, lastError: "admin_rescheduled" } },
+          { session }
+        );
+      } else if (keptTechId && pooled) {
+        $set["scheduledPool.overdueAt"] = null;
+      }
+
+      updatedBooking = await ServiceBooking.findOneAndUpdate(
+        { _id: live._id },
+        updateOp,
+        { new: true, session }
+      );
+
+      await SlotHold.updateOne(
+        { bookingId: live._id, active: true },
+        {
+          $set: {
+            slotKey: schedule.slotKey,
+            slotStartAt: schedule.slotStartAt,
+            slotEndAt: schedule.slotEndAt,
+            capacityKeys: newCapacity.capacityKeys,
+            expiresAt: pooled ? newScheduledAt : autoCancelAt || newScheduledAt,
+          },
+        },
+        { session }
+      );
+
+      await writeAuditLog({
+        actor: req.user?.userId || null,
+        actorRole: req.user?.role || "Admin",
+        action: "ADMIN_BOOKING_RESCHEDULED",
+        targetType: "ServiceBooking",
+        targetId: live._id,
+        before: {
+          scheduledAt: oldScheduledAt,
+          slotKey: live.slotKey,
+          technicianId: live.technicianId ? String(live.technicianId) : null,
+        },
+        after: {
+          scheduledAt: newScheduledAt,
+          slotKey: schedule.slotKey,
+          technicianId: updatedBooking.technicianId ? String(updatedBooking.technicianId) : null,
+          releasedTechnician: willReleaseTech,
+        },
+        reason: cleanReason,
+        session,
+      });
+    });
+
+    transactionCommitted = true;
+
+    if (oldHold?.capacityKeys?.length) {
+      await releaseSlotCapacity(oldHold.capacityKeys, { confirmed: oldHold.status === "confirmed" }).catch(() => {});
+    }
+
+    const io = req.io || req.app?.get?.("io") || null;
+    if (io) {
+      if (releasedTechId) {
+        emitJobsChanged(io, releasedTechId, { action: "job_rescheduled_released", bookingId: id });
+      }
+      if (keptTechId) {
+        emitJobsChanged(io, keptTechId, { action: "job_rescheduled", bookingId: id });
+      }
+      io.to("admin_dashboard").emit("booking_rescheduled", {
+        bookingId: String(id),
+        scheduledAt: newScheduledAt.toISOString(),
+        slotLabel: schedule.slotLabel,
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: releasedTechId
+        ? "Booking rescheduled and technician released back to the pool"
+        : "Booking rescheduled successfully",
+      result: {
+        bookingId: updatedBooking._id,
+        scheduledAt: updatedBooking.scheduledAt,
+        slotKey: updatedBooking.slotKey,
+        slotLabel: updatedBooking.slotLabel,
+        technicianReleased: Boolean(releasedTechId),
+        idempotent: false,
+        actionTaken: "admin_booking_rescheduled",
+      },
+    });
+  } catch (error) {
+    if (!transactionCommitted && newCapacity?.capacityKeys?.length) {
+      await releaseSlotCapacity(newCapacity.capacityKeys, { confirmed: false }).catch(() => {});
+    }
+    return res.status(error?.statusCode || (error?.code === 11000 ? 409 : 500)).json({
+      success: false,
+      code: error?.code || (error?.code === 11000 ? "TECHNICIAN_SLOT_CONFLICT" : undefined),
+      message: error?.message || "Failed to reschedule booking",
+      result: {},
+    });
+  } finally {
+    session.endSession();
+  }
+};
+
+/* =====================================================
+   ADMIN SOFT-ARCHIVE BOOKING (IDEMPOTENT, TERMINAL ONLY)
+   PUT /api/user/booking/admin/:id/archive
+   ===================================================== */
+export const adminArchiveBooking = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const reason = String(req.body?.reason || "Archived by admin").trim();
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ success: false, code: "INVALID_ID", message: "Invalid booking ID", result: {} });
     }
 
     const booking = await ServiceBooking.findById(id);
     if (!booking) {
-      return res.status(404).json({ success: false, message: "Booking not found", result: {} });
+      return res.status(404).json({ success: false, code: "BOOKING_NOT_FOUND", message: "Booking not found", result: {} });
+    }
+    if (booking.isArchived) {
+      return res.status(200).json({
+        success: true,
+        message: "Booking already archived",
+        result: {
+          bookingId: booking._id,
+          isArchived: true,
+          idempotent: true,
+          actionTaken: "admin_booking_archived",
+        },
+      });
+    }
+    if (!["completed", "cancelled", "canceled", "expired"].includes(booking.status)) {
+      return res.status(409).json({
+        success: false,
+        code: "BOOKING_NOT_TERMINAL",
+        message: "Only completed, cancelled, or expired bookings can be archived.",
+        result: {},
+      });
     }
 
-    const session = await mongoose.startSession();
-    await session.withTransaction(async () => {
-      await ServiceBooking.deleteOne({ _id: booking._id }).session(session);
-      await JobBroadcast.deleteMany({ bookingId: booking._id }).session(session);
-      await TechnicianBookingOffer.deleteMany({ bookingId: booking._id }).session(session);
-      await BookingOutbox.deleteMany({ bookingId: booking._id }).session(session);
-      await DispatchOutbox.deleteMany({ bookingId: booking._id }).session(session);
-    });
-    session.endSession();
+    const now = new Date();
+    const updated = await ServiceBooking.findByIdAndUpdate(
+      id,
+      {
+        $set: {
+          isArchived: true,
+          archivedAt: now,
+          archivedBy: req.user?.userId || null,
+          archiveReason: reason,
+        },
+        $inc: { version: 1 },
+      },
+      { new: true }
+    );
 
-    console.log(`🗑️ Admin ${req.user?.userId} deleted booking ${booking._id}`);
+    await writeAuditLog({
+      actor: req.user?.userId || null,
+      actorRole: req.user?.role || "Admin",
+      action: "ADMIN_BOOKING_ARCHIVE",
+      targetType: "ServiceBooking",
+      targetId: id,
+      before: { isArchived: false },
+      after: { isArchived: true, archivedAt: now },
+      reason,
+    });
 
     return res.status(200).json({
       success: true,
-      message: "Booking deleted successfully (admin)",
-      result: { deletedBookingId: String(booking._id) },
+      message: "Booking archived",
+      result: {
+        bookingId: updated._id,
+        isArchived: true,
+        archivedAt: updated.archivedAt,
+        idempotent: false,
+        actionTaken: "admin_booking_archived",
+      },
     });
   } catch (error) {
-    console.error("deleteBookingAsAdmin Error:", error);
     return res.status(500).json({
       success: false,
-      message: "Server error while deleting booking",
-      result: { error: error.message },
+      message: error?.message || "Failed to archive booking",
+      result: {},
     });
   }
 };

@@ -9,6 +9,7 @@ import {
   getWithdrawalDetails,
   approveWithdrawal,
   rejectWithdrawal,
+  cancelWithdrawal,
   markWithdrawalPaid,
   revertPaidWithdrawal,
   rePayFailedWithdrawal,
@@ -21,6 +22,8 @@ import {
   approveAdminManualPayout,
   resolveManualReviewPayout,
   getTechnicianWalletOverview,
+  getWalletTransactions,
+  exportWalletTransactions,
 } from "../Controllers/adminWalletController.js";
 import { getWithdrawalReceipt } from "../Controllers/technicianWalletController.js";
 
@@ -65,6 +68,7 @@ router.put("/settings/auto-payout", Auth, authorizeRoles("Owner"), updateAutoPay
 // Decide withdrawal
 router.put("/wallet/withdrawal/:id/approve", Auth, authorizeRoles("Owner", "Finance_Approver"), approveWithdrawal);
 router.put("/wallet/withdrawal/:id/reject", Auth, authorizeRoles("Owner", "Finance_Approver"), rejectWithdrawal);
+router.put("/wallet/withdrawal/:id/cancel", Auth, authorizeRoles("Owner", "Finance_Approver"), cancelWithdrawal);
 
 // 💰 Manual bank-transfer flow: record an offline transfer (approved->paid),
 // revert a wrongly-recorded payment (paid->failed), re-pay or release-to-available (2nd approval).
@@ -76,6 +80,8 @@ router.post("/wallet/withdrawal/:id/release-to-available", Auth, authorizeRoles(
 // 🔍 Admin technician wallet overview — inspect balances, blocks, KYC
 // summary and payout history before selecting a technician for payout.
 router.get("/wallet/technician/:technicianId", Auth, authorizeRoles("Admin", "Owner"), getTechnicianWalletOverview);
+router.get("/wallet/transactions", Auth, authorizeRoles("Admin", "Owner", "Finance_Approver"), getWalletTransactions);
+router.get("/wallet/transactions/export", Auth, authorizeRoles("Admin", "Owner", "Finance_Approver"), exportWalletTransactions);
 
 // 🔒 Admin Freeze/Unfreeze technician payouts
 router.put("/wallet/technician/:technicianId/freeze", Auth, authorizeRoles("Owner"), toggleTechnicianPayoutFreeze);

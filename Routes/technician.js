@@ -38,6 +38,7 @@ import { initiateBookingCall } from "../Controllers/callLogController.js";
 import {
   submitTechnicianKyc,
   submitTechnicianBankDetails,
+  submitTechnicianGstin,
   uploadTechnicianKycDocuments,
   getTechnicianKyc,
   getTechnicianKycFull,
@@ -175,6 +176,8 @@ router.post("/banks", Auth, isTechnician, submitTechnicianBankDetails);
 router.post("/technician/banks", Auth, isTechnician, submitTechnicianBankDetails);
 router.post("/kyc/bank-details", Auth, isTechnician, submitTechnicianBankDetails);
 router.post("/technician/kyc/bank-details", Auth, isTechnician, submitTechnicianBankDetails);
+router.put("/kyc/gstin", Auth, isTechnician, submitTechnicianGstin);
+router.put("/technician/kyc/gstin", Auth, isTechnician, submitTechnicianGstin);
 
 router.post(
   "/kyc/upload",

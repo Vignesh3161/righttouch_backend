@@ -68,6 +68,61 @@ const technicianKycSchema = new mongoose.Schema(
       type: Date,
     },
 
+ 
+    /* ==========================
+       🧾 GST REGISTRATION
+       Required for the v4 exclusive-GST payout model. GSTIN is a public
+       business identifier (not encrypted). Verification is a separate
+       admin decision so payouts can be gated on a valid GSTIN.
+    ========================== */
+    gstin: {
+      type: String,
+      trim: true,
+      uppercase: true,
+      sparse: true,
+      index: true,
+    },
+
+    gstinLegalName: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+
+    gstinAddress: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+
+    gstinVerified: {
+      type: Boolean,
+      default: false,
+    },
+
+    gstinVerificationStatus: {
+      type: String,
+      enum: ["not_submitted", "pending", "approved", "rejected"],
+      default: "not_submitted",
+      index: true,
+    },
+
+    gstinRejectionReason: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+
+    gstinVerifiedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+
+    gstinVerifiedAt: {
+      type: Date,
+      default: null,
+    },
     /* ==========================
        💳 BANK & SALARY PAYOUT DETAILS
        accountHolderName / accountNumber / ifscCode / upiId are encrypted

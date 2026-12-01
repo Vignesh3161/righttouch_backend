@@ -3,7 +3,9 @@ import {
   declineScheduledPoolJob,
   getAdminEligibleTechniciansForBooking,
   getScheduledPoolJobDetails,
+  getScheduledPoolMetrics,
   adminAssignScheduledPoolBooking,
+  adminNotifyScheduledPoolBooking,
   adminReassignScheduledPoolBooking,
   adminReopenScheduledPoolBooking,
   listAdminScheduledPool,
@@ -252,7 +254,7 @@ export const adminGetEligibleTechnicians = async (req, res) => {
 export const adminAssignBooking = async (req, res) => {
   try {
     const { id } = req.params;
-    const { technicianProfileId } = req.body || {};
+    const { technicianProfileId, reason } = req.body || {};
     if (!technicianProfileId) {
       return res.status(400).json({
         success: false,
@@ -264,6 +266,7 @@ export const adminAssignBooking = async (req, res) => {
     const booking = await adminAssignScheduledPoolBooking({
       bookingId: id,
       technicianProfileId,
+      reason,
       adminUser: req.user,
       io: req.io,
     });
@@ -276,6 +279,37 @@ export const adminAssignBooking = async (req, res) => {
     });
   } catch (error) {
     return sendError(res, error, "Failed to assign technician");
+  }
+};
+
+export const adminGetScheduledPoolMetrics = async (req, res) => {
+  try {
+    const metrics = await getScheduledPoolMetrics();
+    return res.status(200).json({
+      success: true,
+      message: "Scheduled pool metrics fetched",
+      result: metrics,
+    });
+  } catch (error) {
+    return sendError(res, error, "Failed to fetch scheduled pool metrics");
+  }
+};
+
+export const adminNotifyPoolBooking = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const outcome = await adminNotifyScheduledPoolBooking({
+      bookingId: id,
+      adminUser: req.user,
+      io: req.io,
+    });
+    return res.status(200).json({
+      success: true,
+      message: `Notified ${outcome.notifiedCount} eligible technician(s)`,
+      result: outcome,
+    });
+  } catch (error) {
+    return sendError(res, error, "Failed to notify pool technicians");
   }
 };
 

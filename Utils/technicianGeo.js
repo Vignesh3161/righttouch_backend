@@ -130,10 +130,65 @@ export const geoRemove = async (technicianId) => {
 
 export const geoAvailable = async () => isGeoAvailable;
 
+const PING_KEY_PREFIX = "tech_last_ping:";
+
+/** Store technician's last ping epoch ms in Redis (best-effort; falls back to Mongo). */
+export const setTechLastPing = async (technicianId, timestampMs = Date.now(), ttlSeconds = 360) => {
+  try {
+    const client = await getRedisClient();
+    if (!client) return { ok: true, skipped: true };
+
+    const key = `${PING_KEY_PREFIX}${technicianId}`;
+    await client.set(key, String(Math.floor(timestampMs)), {
+      EX: Math.max(60, Math.floor(ttlSeconds)),
+    });
+    return { ok: true };
+  } catch (err) {
+    console.warn('[Redis GEO] setTechLastPing failed:', err.message);
+    return { ok: false, error: err.message };
+  }
+};
+
+/** Read technician's last ping epoch ms from Redis; returns null if unavailable/missing. */
+export const getTechLastPing = async (technicianId) => {
+  try {
+    const client = await getRedisClient();
+    if (!client || !technicianId) return null;
+    const raw = await client.get(`${PING_KEY_PREFIX}${technicianId}`);
+    if (!raw) return null;
+    const ms = Number(raw);
+    return Number.isFinite(ms) && ms > 0 ? ms : null;
+  } catch (err) {
+    return null;
+  }
+};
+
+/** Batch-read last ping epoch ms for multiple technicians from Redis. */
+export const getTechLastPings = async (technicianIds = []) => {
+  const result = new Map();
+  if (!technicianIds.length) return result;
+  try {
+    const client = await getRedisClient();
+    if (!client) return result;
+    const keys = technicianIds.map((id) => `${PING_KEY_PREFIX}${id}`);
+    const values = await client.mGet(keys);
+    technicianIds.forEach((id, idx) => {
+      const ms = Number(values?.[idx]);
+      if (Number.isFinite(ms) && ms > 0) result.set(String(id), ms);
+    });
+    return result;
+  } catch (err) {
+    return result;
+  }
+};
+
 export default {
   ensureConnected,
   geoAdd,
   geoSearch,
   geoRemove,
   geoAvailable,
+  setTechLastPing,
+  getTechLastPing,
+  getTechLastPings,
 };

@@ -1,4 +1,5 @@
-import { toPaise, splitInclusiveGst } from "./money.js";
+import { toPaise, splitInclusiveGst, splitExclusiveGst, percentageOf } from "./money.js";
+import { getGstConfig, GST_MODEL_EXCLUSIVE_V4 } from "./gstConfig.js";
 
 /**
  * 🧾 CANONICAL PRICE BREAKDOWN DTO
@@ -159,6 +160,12 @@ export const serializeServiceForRole = (service, role = null) => {
         ? Math.round((discountAmount / mrp) * 100)
         : 0;
 
+  const gstConfig = getGstConfig();
+  const exclusiveGst = gstConfig.gstModel === GST_MODEL_EXCLUSIVE_V4;
+  const exclusiveSplit = exclusiveGst
+    ? splitExclusiveGst(sellingPricePaise, gstConfig.gstPercentage)
+    : null;
+
   const baseResult = {
     price: displayPrice,
     exactPriceWithGst: displayPrice,
@@ -169,10 +176,46 @@ export const serializeServiceForRole = (service, role = null) => {
     mrp,
     mrpPrice: mrp,
     mrpPricePaise,
+    mrpWithGst: mrp,
+    mrpWithGstPaise: mrpPricePaise,
+    cardPrice: displayPrice,
+    cardPricePaise: sellingPricePaise,
+    cardMrp: mrp,
+    cardMrpPaise: mrpPricePaise,
     discountAmount,
     discountPercentage,
     gstIncluded: true,
   };
+
+  if (exclusiveGst && exclusiveSplit) {
+    const basePricePaise = exclusiveSplit.baseAmountPaise;
+    const priceWithGstPaise = exclusiveSplit.totalAmountPaise;
+    const mrpWithGstSplit = splitExclusiveGst(
+      mrpPricePaise,
+      gstConfig.gstPercentage
+    );
+    baseResult.price = basePricePaise / 100;
+    baseResult.exactPriceWithGst = priceWithGstPaise / 100;
+    baseResult.discountedPrice = basePricePaise / 100;
+    baseResult.sellingPricePaise = priceWithGstPaise;
+    baseResult.displayPrice = basePricePaise / 100;
+    baseResult.displayPricePaise = basePricePaise;
+    baseResult.basePrice = basePricePaise / 100;
+    baseResult.basePricePaise = basePricePaise;
+    baseResult.priceWithGst = priceWithGstPaise / 100;
+    baseResult.priceWithGstPaise = priceWithGstPaise;
+    baseResult.gstPercentage = gstConfig.gstPercentage;
+    baseResult.gstAmount = exclusiveSplit.gstAmountPaise / 100;
+    baseResult.gstAmountPaise = exclusiveSplit.gstAmountPaise;
+    baseResult.mrpWithGst = mrpWithGstSplit.totalAmountPaise / 100;
+    baseResult.mrpWithGstPaise = mrpWithGstSplit.totalAmountPaise;
+    baseResult.cardPrice = priceWithGstPaise / 100;
+    baseResult.cardPricePaise = priceWithGstPaise;
+    baseResult.cardMrp = mrpWithGstSplit.totalAmountPaise / 100;
+    baseResult.cardMrpPaise = mrpWithGstSplit.totalAmountPaise;
+    baseResult.gstIncluded = false;
+    baseResult.gstMode = "exclusive_v4";
+  }
 
   if (role === "Admin" || role === "Owner") {
     return {
@@ -195,7 +238,7 @@ export const buildPriceBreakdownFromSnapshot = (snapshot = {}, { variant = "cust
   const totalAmountPaise = toPaise(snapshot.totalAmountPaise);
   const gstPercentage = finiteNumber(snapshot.gstPercentage, 0);
   const calculationVersion = finiteNumber(snapshot.calculationVersion, 1);
-  const gstIncluded = snapshot.gstIncluded === true || calculationVersion >= 3;
+  const gstIncluded = snapshot.gstIncluded === true || calculationVersion === 3;
 
   const baseAmount = baseAmountPaise / 100;
   const gstAmount = gstAmountPaise / 100;
@@ -248,9 +291,19 @@ export const buildPriceBreakdownFromSnapshot = (snapshot = {}, { variant = "cust
     gstPercentage,
     gstAmountPaise,
     gstAmount,
-    // v1/v2 snapshots used EXCLUSIVE GST; only v3+ (or an explicit flag on the
-    // snapshot) is inclusive. Historical snapshots render exactly as before.
+    // v1/v2 snapshots used EXCLUSIVE GST; only v3 (or an explicit flag on
+    // the snapshot) is inclusive. v4 is explicit exclusive GST.
     gstIncluded,
+    gstMode: snapshot.gstMode ?? (gstIncluded ? "inclusive_v3" : "exclusive_v4"),
+    pricingVersion: calculationVersion,
+    commissionGstPercentage: finiteNumber(snapshot.commissionGstPercentage, 0),
+    commissionGstAmountPaise: toPaise(snapshot.commissionGstAmountPaise),
+    tcsPercentage: finiteNumber(snapshot.tcsPercentage, 0),
+    tcsEnabled: snapshot.tcsEnabled === true,
+    tcsAmountPaise: toPaise(snapshot.tcsAmountPaise),
+    technicianGstLiabilityPaise: toPaise(snapshot.technicianGstLiabilityPaise),
+    technicianNetPocketPaise: toPaise(snapshot.technicianNetPocketPaise),
+    platformNetRevenuePaise: toPaise(snapshot.platformNetRevenuePaise),
     tipAmountPaise,
     tipAmount,
     totalAmountPaise,
@@ -280,6 +333,7 @@ export const buildCartLinePriceBreakdown = ({
   quantity = 1,
   tipAmountPaise = 0,
   gstPercentage = 0,
+  gstConfig = null,
 } = {}) => {
   const qty = Math.max(Math.floor(Number(quantity) || 1), 1);
   const serviceCost = Math.max(finiteNumber(service?.serviceCost, 0), 0);
@@ -288,18 +342,28 @@ export const buildCartLinePriceBreakdown = ({
   const inclusivePricePaise = unitPricePaise * qty;
   const discountAmountPaise = Math.max(mrpAmountPaise - inclusivePricePaise, 0);
 
+  const liveConfig = gstConfig || getGstConfig();
+  const exclusiveGst = liveConfig.gstModel === GST_MODEL_EXCLUSIVE_V4;
+  const resolvedGstRate =
+    gstPercentage != null && gstPercentage !== 0
+      ? gstPercentage
+      : liveConfig.gstPercentage;
   const {
     baseAmountPaise,
     gstAmountPaise,
     gstPercentage: resolvedRate,
-  } = splitInclusiveGst(inclusivePricePaise, gstPercentage);
+  } = exclusiveGst
+    ? splitExclusiveGst(inclusivePricePaise, resolvedGstRate)
+    : splitInclusiveGst(inclusivePricePaise, resolvedGstRate);
   const tipPaise = Math.max(toPaise(tipAmountPaise), 0);
-  const totalAmountPaise = baseAmountPaise + gstAmountPaise + tipPaise;
+  const totalAmountPaise =
+    (exclusiveGst ? baseAmountPaise + gstAmountPaise : baseAmountPaise + gstAmountPaise) + tipPaise;
+  const customerPricePaise = baseAmountPaise + gstAmountPaise;
 
-  const unitPrice = unitPricePaise / 100;
+  const unitPrice = (exclusiveGst ? baseAmountPaise / qty : unitPricePaise) / 100;
   const mrp = serviceCost;
   const mrpAmount = mrpAmountPaise / 100;
-  const serviceSellingPrice = inclusivePricePaise / 100;
+  const serviceSellingPrice = customerPricePaise / 100;
   const itemTotal = serviceSellingPrice;
   const discountAmount = discountAmountPaise / 100;
   const baseAmount = baseAmountPaise / 100;
@@ -322,9 +386,11 @@ export const buildCartLinePriceBreakdown = ({
     gstAmount,
     tipAmount,
     totalAmount,
-    gstIncluded: true,
+    gstIncluded: !exclusiveGst,
+    gstMode: exclusiveGst ? "exclusive_v4" : "inclusive_v3",
+    pricingVersion: exclusiveGst ? 4 : 3,
     mrpAmountPaise,
-    serviceSellingPricePaise: inclusivePricePaise,
+    serviceSellingPricePaise: customerPricePaise,
     baseAmountPaise,
     discountAmountPaise,
     taxableAmountPaise: baseAmountPaise,
@@ -341,7 +407,7 @@ export const buildCartLinePriceBreakdown = ({
     mrpAmount,
     mrpAmountPaise,
     serviceSellingPrice,
-    serviceSellingPricePaise: inclusivePricePaise,
+    serviceSellingPricePaise: customerPricePaise,
     itemTotal,
     subtotal: serviceSellingPrice,
     baseAmount,
@@ -353,7 +419,9 @@ export const buildCartLinePriceBreakdown = ({
     gstPercentage: resolvedRate,
     gstAmount,
     gstAmountPaise,
-    gstIncluded: true,
+    gstIncluded: !exclusiveGst,
+    gstMode: exclusiveGst ? "exclusive_v4" : "inclusive_v3",
+    pricingVersion: exclusiveGst ? 4 : 3,
     tipAmount,
     tipAmountPaise: tipPaise,
     totalAmount,
@@ -377,6 +445,8 @@ export const aggregatePriceBreakdowns = (breakdowns = []) => {
 
   let rate = null;
   let uniformRate = true;
+  let gstIncluded = true;
+  let gstMode = "inclusive_v3";
 
   for (const item of breakdowns) {
     const base = toPaise(item?.baseAmountPaise);
@@ -401,6 +471,8 @@ export const aggregatePriceBreakdowns = (breakdowns = []) => {
     const itemRate = finiteNumber(item?.gstPercentage, 0);
     if (rate === null) rate = itemRate;
     else if (rate !== itemRate) uniformRate = false;
+    if (item?.gstIncluded === false) gstIncluded = false;
+    if (item?.gstMode) gstMode = item.gstMode;
   }
 
   const gstPercentage = uniformRate ? (rate ?? 0) : null;
@@ -453,7 +525,8 @@ export const aggregatePriceBreakdowns = (breakdowns = []) => {
     tipAmount,
     totalAmount,
     gstPercentage,
-    gstIncluded: true,
+    gstIncluded,
+    gstMode,
     split,
   };
 };
