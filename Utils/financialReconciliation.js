@@ -83,7 +83,8 @@ const grossOf = (w) =>
 const deductionsOf = (w) =>
   toPaise(w.penaltyDeductionPaise || 0) +
   toPaise(w.commissionDeductionPaise || 0) +
-  toPaise(w.otherDeductionsPaise || 0);
+  toPaise(w.otherDeductionsPaise || 0) +
+  toPaise(w.tdsDeductedPaise || 0);
 
 const id = (v) => (v == null ? null : String(v));
 
@@ -414,7 +415,7 @@ export const runFinancialReconciliation = async ({ limit = 10000 } = {}) => {
   const allW = await scanAll(
     WithdrawalRequest,
     {},
-    "_id technicianId status requestedAmountPaise amountPaise amount penaltyDeductionPaise commissionDeductionPaise otherDeductionsPaise netPayoutAmountPaise",
+    "_id technicianId status requestedAmountPaise amountPaise amount penaltyDeductionPaise commissionDeductionPaise otherDeductionsPaise tdsDeductedPaise netPayoutAmountPaise",
     { cap }
   );
   report.scanned.withdrawals = allW.scanned;
@@ -485,7 +486,7 @@ export const runFinancialReconciliation = async ({ limit = 10000 } = {}) => {
   const paid = await scanAll(
     WithdrawalRequest,
     { status: "paid" },
-    "_id technicianId requestedAmountPaise amountPaise amount penaltyDeductionPaise commissionDeductionPaise otherDeductionsPaise netPayoutAmountPaise utr payoutMode paidAt paidBy payoutProvider",
+    "_id technicianId requestedAmountPaise amountPaise amount penaltyDeductionPaise commissionDeductionPaise otherDeductionsPaise tdsDeductedPaise netPayoutAmountPaise utr payoutMode paidAt paidBy payoutProvider",
     { cap }
   );
   report.scanned.paidWithdrawals = paid.scanned;

@@ -581,6 +581,18 @@ export const listAdminScheduledPool = async ({
   };
 
   // Compute KPI counts across all scheduled bookings
+  const PRE_START_ACTIVE_STATUSES = ["pending", "broadcasted", "accepted", "open"];
+  const ACTIVE_UNCLOSED_STATUSES = [
+    "pending",
+    "broadcasted",
+    "open",
+    "accepted",
+    "on_the_way",
+    "reached",
+    "in_progress",
+    "started",
+  ];
+
   const [
     countInReview,
     countUnassigned,
@@ -590,10 +602,11 @@ export const listAdminScheduledPool = async ({
   ] = await Promise.all([
     ServiceBooking.countDocuments({
       ...baseScheduled,
+      status: { $in: ACTIVE_UNCLOSED_STATUSES },
       $or: [
         { "scheduledPool.adminReviewStatus": "open" },
         {
-          status: "pending",
+          status: { $in: ["pending", "broadcasted", "open"] },
           technicianId: null,
           scheduledAt: { $lt: new Date(Date.now() + 2 * 60 * 60 * 1000) },
         },
@@ -607,12 +620,12 @@ export const listAdminScheduledPool = async ({
     ServiceBooking.countDocuments({
       ...baseScheduled,
       technicianId: { $ne: null },
-      status: { $in: ["accepted", "on_the_way", "reached", "in_progress", "started", "completed"] },
+      status: { $in: ["accepted", "on_the_way", "reached", "in_progress", "started"] },
     }),
     ServiceBooking.countDocuments({
       ...baseScheduled,
       scheduledAt: { $lt: now },
-      status: { $nin: ["completed", "cancelled", "canceled"] },
+      status: { $in: PRE_START_ACTIVE_STATUSES },
     }),
     ServiceBooking.countDocuments(baseScheduled),
   ]);
@@ -630,10 +643,11 @@ export const listAdminScheduledPool = async ({
 
   const normStatus = String(status || "").trim().toLowerCase();
   if (normStatus === "in_review") {
+    query.status = { $in: ACTIVE_UNCLOSED_STATUSES };
     query.$or = [
       { "scheduledPool.adminReviewStatus": "open" },
       {
-        status: "pending",
+        status: { $in: ["pending", "broadcasted", "open"] },
         technicianId: null,
         scheduledAt: { $lt: new Date(Date.now() + 2 * 60 * 60 * 1000) },
       },
@@ -643,10 +657,10 @@ export const listAdminScheduledPool = async ({
     query.status = { $in: ["pending", "broadcasted", "open"] };
   } else if (normStatus === "assigned") {
     query.technicianId = { $ne: null };
-    query.status = { $in: ["accepted", "on_the_way", "reached", "in_progress", "started", "completed"] };
+    query.status = { $in: ["accepted", "on_the_way", "reached", "in_progress", "started"] };
   } else if (normStatus === "overdue") {
     query.scheduledAt = { $lt: now };
-    query.status = { $nin: ["completed", "cancelled", "canceled"] };
+    query.status = { $in: PRE_START_ACTIVE_STATUSES };
   } else if (normStatus && normStatus !== "all") {
     query.status = normStatus;
   }

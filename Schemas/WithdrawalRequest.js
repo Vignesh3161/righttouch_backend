@@ -63,6 +63,26 @@ const withdrawalRequestSchema = new mongoose.Schema(
       default: null,
       trim: true,
     },
+    payoutCode: {
+      type: String,
+      default: undefined,
+      trim: true,
+    },
+    tdsDeductedPaise: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    tdsRateBps: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    tdsSection: {
+      type: String,
+      enum: ["194O", "194C", "194J", "MANUAL", null],
+      default: null,
+    },
     netPayoutAmountPaise: {
       type: Number,
       default: null,
@@ -372,6 +392,15 @@ withdrawalRequestSchema.index(
       utr: { $type: "string" },
     },
     name: "uniq_withdrawal_utr",
+  }
+);
+
+withdrawalRequestSchema.index(
+  { payoutCode: 1 },
+  {
+    unique: true,
+    sparse: true,
+    name: "uniq_withdrawal_payout_code",
   }
 );
 

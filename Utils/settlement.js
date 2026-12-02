@@ -19,6 +19,7 @@ const creditEarningsRecoverDues = async ({ technicianId, credit, session = null,
   const opts = session ? { session } : {};
   const tech = await TechnicianProfile.findById(technicianId)
     .select("outstandingDuesPaise")
+    .session(session || null)
     .lean();
   const dues = tech?.outstandingDuesPaise || 0;
   const recovery = Math.min(dues, credit);
@@ -28,7 +29,7 @@ const creditEarningsRecoverDues = async ({ technicianId, credit, session = null,
   // and this write must never drive outstandingDuesPaise negative (the
   // schema declares min: 0). The split imprecision on such a race is bounded
   // and reconcilable; negative dues are not.
-  await TechnicianProfile.updateOne(
+  const updatedTech = await TechnicianProfile.findOneAndUpdate(
     { _id: technicianId },
     [
       {
@@ -41,8 +42,14 @@ const creditEarningsRecoverDues = async ({ technicianId, credit, session = null,
         },
       },
     ],
-    opts
-  );
+    { ...opts, new: true }
+  )
+    .select("availableBalancePaise outstandingDuesPaise")
+    .lean();
+
+  const netAfterPaise =
+    (toPaise(updatedTech?.availableBalancePaise) || 0) -
+    (toPaise(updatedTech?.outstandingDuesPaise) || 0);
 
   if (recovery > 0) {
     // H11: deterministic idempotency key per booking so retried settlements
@@ -50,7 +57,7 @@ const creditEarningsRecoverDues = async ({ technicianId, credit, session = null,
     // missing bookingId skips the row (balance change remains in-txn).
     if (!bookingId) {
       console.warn(`[Settlement] due recovery of ${recovery}paise without bookingId — ledger row skipped`);
-      return { recovery, credited: credit };
+      return { recovery, credited: credit, netAfterPaise };
     }
     const recoveryRow = {
       technicianId,
@@ -59,8 +66,18 @@ const creditEarningsRecoverDues = async ({ technicianId, credit, session = null,
       amount: paiseToRupees(recovery),
       type: "debit",
       source: "penalty",
+      entryType: "DUE_RECOVERY",
+      direction: "DEBIT",
+      grossAmountPaise: recovery,
+      commissionAmountPaise: 0,
+      gstAmountPaise: 0,
+      netAmountPaise: -recovery,
+      balanceAfterPaise: netAfterPaise,
+      referenceId: String(bookingId),
       idempotencyKey: `due-recovery:${bookingId}`,
       note: "Outstanding penalty/due recovered from job earnings",
+      reasonNote: "Outstanding penalty/due recovered from job earnings",
+      createdBy: { actorType: "SYSTEM", actorId: null, label: "SYSTEM" },
     };
     try {
       if (session) {
@@ -73,7 +90,7 @@ const creditEarningsRecoverDues = async ({ technicianId, credit, session = null,
     }
   }
 
-  return { recovery, credited: credit };
+  return { recovery, credited: credit, netAfterPaise };
 };
 
 /**
@@ -189,7 +206,24 @@ const runSettlementTxn = async (session, fn, { maxAttempts = 20 } = {}) => {
   throw err;
 };
 
-const settlementEntries = ({ booking, payment, jobAmountPaise, tipAmountPaise }) => {
+const settlementEntries = ({ booking, payment, jobAmountPaise, tipAmountPaise, netBalanceBeforePaise = null }) => {
+  const snapshot = booking?.financialSnapshot || {};
+  const grossAmountPaise = Math.max(
+    toPaise(snapshot.baseAmountPaise ?? (Number(booking?.baseAmount || 0) * 100)) || 0,
+    jobAmountPaise
+  );
+  const commissionAmountPaise = Math.max(
+    toPaise(snapshot.commissionAmountPaise ?? (Number(booking?.commissionAmount || 0) * 100)) || 0,
+    0
+  );
+  const gstAmountPaise =
+    snapshot.gstMode === "exclusive_v4"
+      ? Math.max(toPaise(snapshot.commissionGstAmountPaise || 0) || 0, 0)
+      : 0;
+  const refId = String(booking._id);
+  const jobBalanceAfterPaise =
+    netBalanceBeforePaise != null ? netBalanceBeforePaise + jobAmountPaise : null;
+
   const rows = [
     {
       technicianId: booking.technicianId,
@@ -199,8 +233,18 @@ const settlementEntries = ({ booking, payment, jobAmountPaise, tipAmountPaise })
       amount: null,
       type: "credit",
       source: "job",
+      entryType: "JOB_EARNING",
+      direction: "CREDIT",
+      grossAmountPaise,
+      commissionAmountPaise,
+      gstAmountPaise,
+      netAmountPaise: jobAmountPaise,
+      balanceAfterPaise: jobBalanceAfterPaise,
+      referenceId: refId,
       idempotencyKey: `job:${booking._id}`,
       note: "Job earning credited after verified payment",
+      reasonNote: "Job earning credited after verified payment",
+      createdBy: { actorType: "SYSTEM", actorId: null, label: "SYSTEM" },
     },
   ];
   if (tipAmountPaise > 0) {
@@ -212,8 +256,19 @@ const settlementEntries = ({ booking, payment, jobAmountPaise, tipAmountPaise })
       amount: null,
       type: "credit",
       source: "tip",
+      entryType: "TIP",
+      direction: "CREDIT",
+      grossAmountPaise: tipAmountPaise,
+      commissionAmountPaise: 0,
+      gstAmountPaise: 0,
+      netAmountPaise: tipAmountPaise,
+      balanceAfterPaise:
+        jobBalanceAfterPaise != null ? jobBalanceAfterPaise + tipAmountPaise : null,
+      referenceId: refId,
       idempotencyKey: `tip:${booking._id}`,
       note: "Customer tip credited to technician (100% pass-through)",
+      reasonNote: "Customer tip credited to technician (100% pass-through)",
+      createdBy: { actorType: "SYSTEM", actorId: null, label: "SYSTEM" },
     });
   }
   return rows;
@@ -283,7 +338,8 @@ export const verifySettlementComplete = async ({ booking, payment }) => {
 
 const performSettlement = async ({ booking, payment, session = null }) => {
   const techProfile = await TechnicianProfile.findById(booking.technicianId)
-    .select("workStatus")
+    .select("workStatus availableBalancePaise outstandingDuesPaise")
+    .session(session || null)
     .lean();
   if (!techProfile) return { settled: false, reason: "technician_not_found" };
   if (techProfile.workStatus === "deleted") {
@@ -308,7 +364,16 @@ const performSettlement = async ({ booking, payment, session = null }) => {
   }
 
   const opts = session ? { session } : {};
-  const entries = settlementEntries({ booking, payment, jobAmountPaise, tipAmountPaise });
+  const netBalanceBeforePaise =
+    (toPaise(techProfile.availableBalancePaise) || 0) -
+    (toPaise(techProfile.outstandingDuesPaise) || 0);
+  const entries = settlementEntries({
+    booking,
+    payment,
+    jobAmountPaise,
+    tipAmountPaise,
+    netBalanceBeforePaise,
+  });
 
   // 🔁 Standalone-Mongo fallback (no replica set). Wallet is credited ONLY for
   // ledger rows this run actually created (11000 = someone else already did).
@@ -547,11 +612,19 @@ export const repairIncompleteSettlement = async ({ booking, payment, verificatio
       }
       // Partial: create the missing tip row (amount tripwire), then credit
       // the FULL expected total — the credit provably never ran.
+      const techBalances = await TechnicianProfile.findById(booking.technicianId)
+        .select("availableBalancePaise outstandingDuesPaise")
+        .session(session)
+        .lean();
+      const netBalanceBeforePaise =
+        (toPaise(techBalances?.availableBalancePaise) || 0) -
+        (toPaise(techBalances?.outstandingDuesPaise) || 0);
       const entries = settlementEntries({
         booking,
         payment,
         jobAmountPaise: check.jobAmountPaise,
         tipAmountPaise: check.tipAmountPaise,
+        netBalanceBeforePaise,
       });
       for (const row of entries) {
         const existing = await WalletTransaction.findOne({ idempotencyKey: row.idempotencyKey }, null, { session });

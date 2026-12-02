@@ -142,6 +142,20 @@ export const kycUpload = multer({
   },
 });
 
+/* ======================================================
+   PAYOUT TRANSFER RECEIPT UPLOAD (Admin manual bank/UPI/cash proof)
+====================================================== */
+export const payoutReceiptUpload = multer({
+  storage: new BunnyStorageEngine({
+    folder: "payouts/receipts",
+    allowedFormats: ["jpg", "jpeg", "png", "webp", "jfif"],
+  }),
+  fileFilter: imageFileFilter,
+  limits: {
+    fileSize: 10 * 1024 * 1024, // 10MB
+  },
+});
+
 /**
  * Generate a signed URL for private resources (KYC documents) using Bunny URL Token Authentication.
  * Backward compatible: if passed an existing Cloudinary URL, passes through safely.

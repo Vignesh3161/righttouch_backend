@@ -24,8 +24,12 @@ import {
   getTechnicianWalletOverview,
   getWalletTransactions,
   exportWalletTransactions,
+  createTechnicianPenaltyHandler,
+  getTechnicianPenaltiesHandler,
+  uploadWithdrawalReceiptHandler,
 } from "../Controllers/adminWalletController.js";
 import { getWithdrawalReceipt } from "../Controllers/technicianWalletController.js";
+import { payoutReceiptUpload } from "../Utils/bunnyUpload.js";
 
 import {
   setServiceCommission,
@@ -72,6 +76,13 @@ router.put("/wallet/withdrawal/:id/cancel", Auth, authorizeRoles("Owner", "Finan
 
 // 💰 Manual bank-transfer flow: record an offline transfer (approved->paid),
 // revert a wrongly-recorded payment (paid->failed), re-pay or release-to-available (2nd approval).
+router.post(
+  "/wallet/withdrawal/upload-receipt",
+  Auth,
+  authorizeRoles("Owner", "Finance_Approver"),
+  payoutReceiptUpload.single("receipt"),
+  uploadWithdrawalReceiptHandler
+);
 router.post("/wallet/withdrawal/:id/mark-paid", Auth, authorizeRoles("Owner", "Finance_Approver"), markWithdrawalPaid);
 router.post("/wallet/withdrawal/:id/revert-paid", Auth, authorizeRoles("Owner"), revertPaidWithdrawal);
 router.post("/wallet/withdrawal/:id/re-pay", Auth, authorizeRoles("Owner", "Finance_Approver"), rePayFailedWithdrawal);
@@ -80,6 +91,8 @@ router.post("/wallet/withdrawal/:id/release-to-available", Auth, authorizeRoles(
 // 🔍 Admin technician wallet overview — inspect balances, blocks, KYC
 // summary and payout history before selecting a technician for payout.
 router.get("/wallet/technician/:technicianId", Auth, authorizeRoles("Admin", "Owner"), getTechnicianWalletOverview);
+router.post("/wallet/technician/:technicianId/penalties", Auth, authorizeRoles("Admin", "Owner"), createTechnicianPenaltyHandler);
+router.get("/wallet/technician/:technicianId/penalties", Auth, authorizeRoles("Admin", "Owner", "Finance_Approver"), getTechnicianPenaltiesHandler);
 router.get("/wallet/transactions", Auth, authorizeRoles("Admin", "Owner", "Finance_Approver"), getWalletTransactions);
 router.get("/wallet/transactions/export", Auth, authorizeRoles("Admin", "Owner", "Finance_Approver"), exportWalletTransactions);
 

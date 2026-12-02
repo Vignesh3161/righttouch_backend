@@ -1,0 +1,102 @@
+import mongoose from "mongoose";
+
+export const PENALTY_CATEGORIES = [
+  "LATE_ARRIVAL",
+  "NO_SHOW",
+  "DAMAGE_CLAIM",
+  "UNIFORM_KIT",
+  "ADVANCE_RECOVERY",
+  "OTHER",
+];
+
+const technicianPenaltyDeductionSchema = new mongoose.Schema(
+  {
+    referenceCode: {
+      type: String,
+      required: true,
+      unique: true,
+      trim: true,
+      index: true,
+    },
+    technicianId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "TechnicianProfile",
+      required: true,
+      index: true,
+    },
+    bookingId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "ServiceBooking",
+      default: null,
+      index: true,
+    },
+    category: {
+      type: String,
+      enum: PENALTY_CATEGORIES,
+      required: true,
+      index: true,
+    },
+    baseAmountPaise: {
+      type: Number,
+      required: true,
+      min: 1,
+      validate: {
+        validator: Number.isInteger,
+        message: "baseAmountPaise must be an integer",
+      },
+    },
+    gstApplicable: {
+      type: Boolean,
+      default: false,
+    },
+    gstRateBps: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    gstAmountPaise: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    totalAmountPaise: {
+      type: Number,
+      required: true,
+      min: 1,
+      validate: {
+        validator: Number.isInteger,
+        message: "totalAmountPaise must be an integer",
+      },
+    },
+    description: {
+      type: String,
+      required: true,
+      trim: true,
+      minlength: 5,
+      maxlength: 1000,
+    },
+    ledgerTransactionIds: [
+      {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "WalletTransaction",
+      },
+    ],
+    createdBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      required: true,
+    },
+    status: {
+      type: String,
+      enum: ["applied", "reversed"],
+      default: "applied",
+      index: true,
+    },
+  },
+  { timestamps: true }
+);
+
+technicianPenaltyDeductionSchema.index({ technicianId: 1, createdAt: -1 });
+
+export default mongoose.models.TechnicianPenaltyDeduction ||
+  mongoose.model("TechnicianPenaltyDeduction", technicianPenaltyDeductionSchema);

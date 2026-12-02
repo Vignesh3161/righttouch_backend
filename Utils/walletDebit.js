@@ -55,6 +55,14 @@ const claimBucket = async (technicianId, field, need, opts) => {
   return slow.modifiedCount > 0 ? take : 0;
 };
 
+const resolveDebitEntryType = (source, explicitEntryType) => {
+  if (explicitEntryType) return explicitEntryType;
+  if (source === "penalty") return "PENALTY";
+  if (source === "refund") return "REFUND";
+  if (source === "withdraw") return "PAYOUT_HOLD";
+  return "ADMIN_ADJUSTMENT";
+};
+
 export const atomicWalletDebit = async ({
   technicianId,
   amountPaise,
@@ -64,6 +72,13 @@ export const atomicWalletDebit = async ({
   bookingId = null,
   session = null,
   allowDues = true,
+  entryType = null,
+  grossAmountPaise = null,
+  gstAmountPaise = 0,
+  referenceId = null,
+  penaltyDeductionId = null,
+  reasonNote = null,
+  createdBy = null,
 }) => {
   const total = Math.max(Math.round(amountPaise || 0), 0);
   if (total === 0) return { reserve: 0, available: 0, dues: 0, transactionIds: [] };
@@ -93,13 +108,74 @@ export const atomicWalletDebit = async ({
     remaining = 0;
   }
 
+  const postTech = await TechnicianProfile.findById(technicianId)
+    .select("availableBalancePaise outstandingDuesPaise")
+    .session(session || null)
+    .lean();
+  const finalNetBalancePaise =
+    (Math.round(postTech?.availableBalancePaise) || 0) -
+    (Math.round(postTech?.outstandingDuesPaise) || 0);
+
+  const resolvedEntryType = resolveDebitEntryType(source, entryType);
+  const resolvedNote = reasonNote || reason;
+  const resolvedActor = createdBy || { actorType: "SYSTEM", actorId: null, label: "SYSTEM" };
+  const resolvedRef = referenceId || (bookingId ? String(bookingId) : null);
+
+  const baseLedgerFields = {
+    direction: "DEBIT",
+    entryType: resolvedEntryType,
+    grossAmountPaise: grossAmountPaise != null ? Math.max(Math.round(grossAmountPaise), 0) : total,
+    commissionAmountPaise: 0,
+    gstAmountPaise: Math.max(Math.round(gstAmountPaise || 0), 0),
+    referenceId: resolvedRef,
+    penaltyDeductionId: penaltyDeductionId || null,
+    reasonNote: resolvedNote,
+    createdBy: resolvedActor,
+  };
+
   const rows = [];
-  if (reserveTaken > 0)
-    rows.push({ technicianId, bookingId, amountPaise: reserveTaken, type: "debit", source, idempotencyKey: `${idempotencyKey}:reserve`, note: `${reason} (reserve)` });
-  if (availableTaken > 0)
-    rows.push({ technicianId, bookingId, amountPaise: availableTaken, type: "debit", source, idempotencyKey: `${idempotencyKey}:available`, note: `${reason} (available)` });
-  if (duesTaken > 0)
-    rows.push({ technicianId, bookingId, amountPaise: duesTaken, type: "debit", source, idempotencyKey: `${idempotencyKey}:dues`, note: `${reason} (dues)` });
+  if (reserveTaken > 0) {
+    rows.push({
+      ...baseLedgerFields,
+      technicianId,
+      bookingId,
+      amountPaise: reserveTaken,
+      netAmountPaise: -reserveTaken,
+      balanceAfterPaise: finalNetBalancePaise + availableTaken + duesTaken,
+      type: "debit",
+      source,
+      idempotencyKey: `${idempotencyKey}:reserve`,
+      note: `${reason} (reserve)`,
+    });
+  }
+  if (availableTaken > 0) {
+    rows.push({
+      ...baseLedgerFields,
+      technicianId,
+      bookingId,
+      amountPaise: availableTaken,
+      netAmountPaise: -availableTaken,
+      balanceAfterPaise: finalNetBalancePaise + duesTaken,
+      type: "debit",
+      source,
+      idempotencyKey: `${idempotencyKey}:available`,
+      note: `${reason} (available)`,
+    });
+  }
+  if (duesTaken > 0) {
+    rows.push({
+      ...baseLedgerFields,
+      technicianId,
+      bookingId,
+      amountPaise: duesTaken,
+      netAmountPaise: -duesTaken,
+      balanceAfterPaise: finalNetBalancePaise,
+      type: "debit",
+      source,
+      idempotencyKey: `${idempotencyKey}:dues`,
+      note: `${reason} (dues)`,
+    });
+  }
 
   const transactionIds = [];
   for (const r of rows) {
@@ -112,7 +188,13 @@ export const atomicWalletDebit = async ({
     }
   }
 
-  return { reserve: reserveTaken, available: availableTaken, dues: duesTaken, transactionIds };
+  return {
+    reserve: reserveTaken,
+    available: availableTaken,
+    dues: duesTaken,
+    netBalancePaise: finalNetBalancePaise,
+    transactionIds,
+  };
 };
 
 /**

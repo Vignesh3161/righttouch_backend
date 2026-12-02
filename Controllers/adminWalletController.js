@@ -1,9 +1,13 @@
+import crypto from "node:crypto";
 import mongoose from "mongoose";
 import TechnicianProfile from "../Schemas/TechnicianProfile.js";
 import User from "../Schemas/User.js";
 import WithdrawalRequest from "../Schemas/WithdrawalRequest.js";
 import WalletTransaction from "../Schemas/WalletTransaction.js";
 import Payment from "../Schemas/Payment.js";
+import ServiceBooking from "../Schemas/ServiceBooking.js";
+import TechnicianPenaltyDeduction from "../Schemas/TechnicianPenaltyDeduction.js";
+import { createStructuredPenalty, listTechnicianPenalties } from "../Services/adminPenaltyService.js";
 import { writeAuditLog } from "../Utils/audit.js";
 import { toPaise, rupeesToPaise, paiseToRupees } from "../Utils/money.js";
 import { getIo } from "../Utils/ioAccess.js";
@@ -29,6 +33,149 @@ import { hasActivePayoutBlock, getTechnicianWithdrawableSummary } from "../Utils
 import { assertDistinctActors } from "../Middleware/separationOfDuties.js";
 
 const isValidObjectId = (v) => mongoose.Types.ObjectId.isValid(v);
+
+const FY_TDS_THRESHOLD_PAISE = 50_000_000; // ₹5,00,000
+const TDS_SECTIONS = ["194O", "194C", "194J", "MANUAL"];
+
+const generatePayoutCode = () =>
+  `PAY-${new Date().toISOString().slice(0, 10).replace(/-/g, "")}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
+
+const getFyRangeIst = (now = new Date()) => {
+  // Compute current Indian Financial Year (Apr 1 – Mar 31 IST)
+  const istOffsetMs = 330 * 60 * 1000;
+  const istNow = new Date(now.getTime() + istOffsetMs);
+  const year = istNow.getUTCMonth() >= 3 ? istNow.getUTCFullYear() : istNow.getUTCFullYear() - 1;
+  const start = new Date(Date.UTC(year, 3, 1, 0, 0, 0, 0) - istOffsetMs);
+  const end = new Date(Date.UTC(year + 1, 2, 31, 23, 59, 59, 999) - istOffsetMs);
+  return { start, end, fyLabel: `FY ${year}-${String(year + 1).slice(-2)}` };
+};
+
+const parseTdsInputs = (body = {}, grossPaise = 0) => {
+  const hasPaise = body.tdsDeductedPaise != null && body.tdsDeductedPaise !== "";
+  const hasRupees = body.tdsDeducted != null && body.tdsDeducted !== "";
+  const tdsDeductedPaise = hasPaise
+    ? toPaise(body.tdsDeductedPaise)
+    : hasRupees
+      ? rupeesToPaise(body.tdsDeducted)
+      : 0;
+
+  if (!Number.isFinite(tdsDeductedPaise) || tdsDeductedPaise < 0) {
+    const err = new Error("tdsDeductedPaise must be a non-negative integer");
+    err.statusCode = 400;
+    throw err;
+  }
+  if (grossPaise > 0 && tdsDeductedPaise >= grossPaise) {
+    const err = new Error("TDS deducted cannot equal or exceed gross payout amount");
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const tdsRateBps =
+    body.tdsRateBps != null && body.tdsRateBps !== ""
+      ? Math.max(0, Math.round(Number(body.tdsRateBps) || 0))
+      : grossPaise > 0 && tdsDeductedPaise > 0
+        ? Math.round((tdsDeductedPaise * 10000) / grossPaise)
+        : 0;
+
+  let tdsSection = null;
+  if (body.tdsSection != null && String(body.tdsSection).trim() !== "") {
+    const sec = String(body.tdsSection).trim().toUpperCase();
+    if (!TDS_SECTIONS.includes(sec)) {
+      const err = new Error(`tdsSection must be one of ${TDS_SECTIONS.join(", ")}`);
+      err.statusCode = 400;
+      throw err;
+    }
+    tdsSection = sec;
+  } else if (tdsDeductedPaise > 0) {
+    tdsSection = "194O";
+  }
+
+  return {
+    provided: hasPaise || hasRupees,
+    tdsDeductedPaise: Math.round(tdsDeductedPaise),
+    tdsRateBps,
+    tdsSection,
+  };
+};
+
+const getTechnicianPrePayoutContext = async (technicianId) => {
+  const { start, end, fyLabel } = getFyRangeIst();
+  const techOid = new mongoose.Types.ObjectId(technicianId);
+
+  const [fyAgg, structuredPenalties, legacyPenaltyTxns, recentJobs] = await Promise.all([
+    WalletTransaction.aggregate([
+      {
+        $match: {
+          technicianId: techOid,
+          type: "credit",
+          source: { $in: ["job", "bonus", "tip"] },
+          createdAt: { $gte: start, $lte: end },
+        },
+      },
+      { $group: { _id: null, totalPaise: { $sum: "$amountPaise" } } },
+    ]),
+    TechnicianPenaltyDeduction.find({ technicianId })
+      .sort({ createdAt: -1 })
+      .limit(5)
+      .select("referenceCode category baseAmountPaise gstAmountPaise totalAmountPaise description bookingId createdAt status")
+      .lean(),
+    WalletTransaction.find({ technicianId, source: "penalty", penaltyDeductionId: null })
+      .sort({ createdAt: -1 })
+      .limit(5)
+      .select("amountPaise note reason referenceId bookingId createdAt")
+      .lean(),
+    ServiceBooking.find({ technicianId, status: "completed" })
+      .sort({ completedAt: -1, updatedAt: -1 })
+      .limit(5)
+      .populate("serviceId", "serviceName")
+      .select("_id completedAt technicianAmount financialSnapshot paymentStatus serviceId")
+      .lean(),
+  ]);
+
+  const fyCumulativeEarningsPaise = toPaise(fyAgg?.[0]?.totalPaise || 0) || 0;
+  const recentPenalties = [
+    ...structuredPenalties.map((p) => ({
+      _id: p._id,
+      referenceCode: p.referenceCode,
+      category: p.category,
+      amountPaise: p.totalAmountPaise,
+      gstAmountPaise: p.gstAmountPaise || 0,
+      description: p.description,
+      bookingId: p.bookingId || null,
+      createdAt: p.createdAt,
+      source: "structured",
+    })),
+    ...legacyPenaltyTxns.map((t) => ({
+      _id: t._id,
+      referenceCode: t.referenceId || null,
+      category: "OTHER",
+      amountPaise: t.amountPaise,
+      gstAmountPaise: 0,
+      description: t.reason || t.note || "Penalty deduction",
+      bookingId: t.bookingId || null,
+      createdAt: t.createdAt,
+      source: "ledger",
+    })),
+  ]
+    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
+    .slice(0, 5);
+
+  return {
+    fyLabel,
+    fyCumulativeEarningsPaise,
+    fyTdsThresholdPaise: FY_TDS_THRESHOLD_PAISE,
+    fyTdsThresholdCrossed: fyCumulativeEarningsPaise >= FY_TDS_THRESHOLD_PAISE,
+    recentPenalties,
+    recentJobs: recentJobs.map((j) => ({
+      bookingId: j._id,
+      serviceName: j.serviceId?.serviceName || "Service",
+      technicianAmountPaise:
+        j.financialSnapshot?.technicianAmountPaise ?? rupeesToPaise(j.technicianAmount || 0),
+      paymentStatus: j.paymentStatus,
+      completedAt: j.completedAt,
+    })),
+  };
+};
 
 const getStartOfDay = (date) => {
   const d = new Date(date);
@@ -718,11 +865,13 @@ export const exportApprovedBulkPayments = async (req, res) => {
 
     const headers = [
       "Withdrawal ID",
+      "Payout Code",
       "Technician Name",
       "Technician Phone",
       "Account Holder",
       "Account (masked)",
       "IFSC",
+      "TDS (INR)",
       "Net Amount (INR)",
       "Net Amount (paise)",
       "Requested Date",
@@ -751,14 +900,17 @@ export const exportApprovedBulkPayments = async (req, res) => {
         console.warn(`[bulkExport] bank decrypt failed for withdrawal ${w._id}:`, decErr.message);
       }
       const netPaise = toPaise(w.netPayoutAmountPaise ?? w.requestedAmountPaise ?? w.amountPaise ?? 0);
+      const tdsPaise = toPaise(w.tdsDeductedPaise || 0);
       rows.push(
         [
           String(w._id),
+          `"${w.payoutCode || ""}"`,
           `"${(`${user.fname || ""} ${user.lname || ""}`).trim() || "N/A"}"`,
           `"${user.mobileNumber || "N/A"}"`,
           `"${String(holder).replace(/"/g, "") || "N/A"}"`,
           `"${masked || "N/A"}"`,
           `"${ifsc || "N/A"}"`,
+          paiseToRupees(tdsPaise).toFixed(2),
           paiseToRupees(netPaise).toFixed(2),
           netPaise,
           w.createdAt ? new Date(w.createdAt).toISOString() : "N/A",
@@ -882,9 +1034,11 @@ export const approveWithdrawal = async (req, res) => {
       });
     }
 
+    const tds = parseTdsInputs(body, requestedAmountPaise);
+    const netPayoutAmountPaise = requestedAmountPaise - tds.tdsDeductedPaise;
+
     const before = existing.status;
-    // Compare-and-set: only pending/requested flip to approved. The full
-    // requested amount is approved; no deductions are recorded here.
+    // Compare-and-set: only pending/requested flip to approved.
     const withdrawal = await WithdrawalRequest.findOneAndUpdate(
       { _id: existing._id, status: { $in: ["pending", "requested"] } },
       {
@@ -902,7 +1056,10 @@ export const approveWithdrawal = async (req, res) => {
           penaltyReason: null,
           otherDeductionsPaise: 0,
           otherDeductionsReason: null,
-          netPayoutAmountPaise: requestedAmountPaise,
+          tdsDeductedPaise: tds.tdsDeductedPaise,
+          tdsRateBps: tds.tdsRateBps,
+          tdsSection: tds.tdsSection,
+          netPayoutAmountPaise,
         },
       },
       { new: true }
@@ -925,7 +1082,9 @@ export const approveWithdrawal = async (req, res) => {
       after: {
         status: "approved",
         requestedAmountPaise,
-        netPayoutAmountPaise: requestedAmountPaise,
+        tdsDeductedPaise: tds.tdsDeductedPaise,
+        tdsSection: tds.tdsSection,
+        netPayoutAmountPaise,
         manualDeductions: false,
       },
       reason: adminNote || null,
@@ -933,13 +1092,19 @@ export const approveWithdrawal = async (req, res) => {
 
     res.json({
       success: true,
-      message: "Withdrawal approved for the full requested amount",
+      message:
+        tds.tdsDeductedPaise > 0
+          ? "Withdrawal approved with TDS deduction"
+          : "Withdrawal approved for the full requested amount",
       result: {
         withdrawalId: withdrawal._id,
         requestedAmount: paiseToRupees(requestedAmountPaise),
         requestedAmountPaise,
-        netPayoutAmount: paiseToRupees(requestedAmountPaise),
-        netPayoutAmountPaise: requestedAmountPaise,
+        tdsDeducted: paiseToRupees(tds.tdsDeductedPaise),
+        tdsDeductedPaise: tds.tdsDeductedPaise,
+        tdsSection: tds.tdsSection,
+        netPayoutAmount: paiseToRupees(netPayoutAmountPaise),
+        netPayoutAmountPaise,
       },
     });
   } catch (error) {
@@ -1036,6 +1201,10 @@ export const rejectWithdrawal = async (req, res) => {
         );
 
         if (moved) {
+          const postNetBalance =
+            (Math.round(moved.availableBalancePaise) || 0) -
+            (Math.round(moved.outstandingDuesPaise) || 0);
+          const reversalNote = `Refund for rejected withdrawal #${updated._id}`;
           try {
             await WalletTransaction.create(
               [
@@ -1045,9 +1214,23 @@ export const rejectWithdrawal = async (req, res) => {
                   amount: paiseToRupees(amountPaiseNum),
                   type: "credit",
                   source: "adjustment",
+                  entryType: "PAYOUT_REVERSAL",
+                  direction: "CREDIT",
+                  grossAmountPaise: amountPaiseNum,
+                  commissionAmountPaise: 0,
+                  gstAmountPaise: 0,
+                  netAmountPaise: amountPaiseNum,
+                  balanceAfterPaise: postNetBalance,
+                  referenceId: updated.payoutCode || String(updated._id),
                   withdrawalId: updated._id,
                   idempotencyKey: `withdrawal-refund:${updated._id}`,
-                  note: `Refund for rejected withdrawal #${updated._id}`,
+                  note: reversalNote,
+                  reasonNote: `${reversalNote} (${reason})`,
+                  createdBy: {
+                    actorType: "ADMIN",
+                    actorId: req.user.userId,
+                    label: req.user.role || "Admin",
+                  },
                 },
               ],
               { session }
@@ -1203,6 +1386,10 @@ export const cancelWithdrawal = async (req, res) => {
         );
 
         if (moved) {
+          const postNetBalance =
+            (Math.round(moved.availableBalancePaise) || 0) -
+            (Math.round(moved.outstandingDuesPaise) || 0);
+          const cancelNote = `Refund for cancelled withdrawal #${updated._id}`;
           try {
             await WalletTransaction.create(
               [
@@ -1212,9 +1399,23 @@ export const cancelWithdrawal = async (req, res) => {
                   amount: paiseToRupees(amountPaiseNum),
                   type: "credit",
                   source: "adjustment",
+                  entryType: "PAYOUT_REVERSAL",
+                  direction: "CREDIT",
+                  grossAmountPaise: amountPaiseNum,
+                  commissionAmountPaise: 0,
+                  gstAmountPaise: 0,
+                  netAmountPaise: amountPaiseNum,
+                  balanceAfterPaise: postNetBalance,
+                  referenceId: updated.payoutCode || String(updated._id),
                   withdrawalId: updated._id,
                   idempotencyKey: `withdrawal-cancel-refund:${updated._id}`,
-                  note: `Refund for cancelled withdrawal #${updated._id}`,
+                  note: cancelNote,
+                  reasonNote: `${cancelNote} (${reason})`,
+                  createdBy: {
+                    actorType: "ADMIN",
+                    actorId: req.user.userId,
+                    label: req.user.role || "Admin",
+                  },
                 },
               ],
               { session }
@@ -1285,7 +1486,8 @@ export const cancelWithdrawal = async (req, res) => {
 /* ── Stage 1 manual-flow helpers ── */
 
 const UTR_RE = /^[A-Z0-9]{8,30}$/;
-const MANUAL_PAYOUT_MODES = ["IMPS", "NEFT", "UPI", "RTGS"];
+const CASH_VOUCHER_RE = /^[A-Z0-9][A-Z0-9-]{5,29}$/;
+const MANUAL_PAYOUT_MODES = ["IMPS", "NEFT", "UPI", "RTGS", "CASH"];
 
 const normalizeUtr = (v) => String(v || "").trim().toUpperCase();
 
@@ -1352,11 +1554,16 @@ const assertManualPayable = async (technicianId, options = {}) => {
 
 const paidResultOf = (w) => ({
   withdrawalId: w._id,
+  payoutCode: w.payoutCode || null,
   status: w.status,
   requestedAmount: paiseToRupees(w.requestedAmountPaise ?? w.amountPaise ?? 0),
+  tdsDeducted: paiseToRupees(w.tdsDeductedPaise || 0),
+  tdsDeductedPaise: w.tdsDeductedPaise || 0,
+  tdsSection: w.tdsSection || null,
   netPayoutAmount: paiseToRupees(w.netPayoutAmountPaise ?? w.amountPaise ?? 0),
   utr: w.utr || null,
   payoutMode: w.payoutMode || null,
+  proofUrl: w.proofUrl || null,
   paidAt: w.paidAt || null,
 });
 
@@ -1371,18 +1578,22 @@ export const markWithdrawalPaid = async (req, res) => {
   try {
     ensureAdmin(req);
 
-    const utr = normalizeUtr(req.body?.utr);
-    if (!UTR_RE.test(utr)) {
-      return res.status(400).json({
-        success: false,
-        message: "utr is required: 8-30 uppercase alphanumerics (bank UTR / UPI reference).",
-      });
-    }
     const paymentMode = String(req.body?.paymentMode || req.body?.payoutMode || "").trim().toUpperCase();
     if (!MANUAL_PAYOUT_MODES.includes(paymentMode)) {
       return res.status(400).json({
         success: false,
         message: `paymentMode is required: one of ${MANUAL_PAYOUT_MODES.join("|")}.`,
+      });
+    }
+    const utr = normalizeUtr(req.body?.utr);
+    const refRegex = paymentMode === "CASH" ? CASH_VOUCHER_RE : UTR_RE;
+    if (!refRegex.test(utr)) {
+      return res.status(400).json({
+        success: false,
+        message:
+          paymentMode === "CASH"
+            ? "Cash voucher/receipt reference is required: 6-30 uppercase alphanumerics or hyphens."
+            : "utr is required: 8-30 uppercase alphanumerics (bank UTR / UPI reference).",
       });
     }
     let paidAt = new Date();
@@ -1466,7 +1677,20 @@ export const markWithdrawalPaid = async (req, res) => {
     );
     const commissionPaise = toPaise(existing.commissionDeductionPaise || 0);
     const otherPaise = toPaise(existing.otherDeductionsPaise || 0);
-    const netPaise = toPaise(existing.netPayoutAmountPaise ?? grossPaise - commissionPaise - penaltyPaise - otherPaise);
+    const tdsInput = parseTdsInputs(req.body || {}, grossPaise);
+    const effectiveTdsPaise = tdsInput.provided
+      ? tdsInput.tdsDeductedPaise
+      : toPaise(existing.tdsDeductedPaise || 0);
+    const effectiveTdsRateBps = tdsInput.provided
+      ? tdsInput.tdsRateBps
+      : existing.tdsRateBps || 0;
+    const effectiveTdsSection = tdsInput.provided
+      ? tdsInput.tdsSection
+      : existing.tdsSection || null;
+
+    const netPaise = toPaise(
+      grossPaise - commissionPaise - penaltyPaise - otherPaise - effectiveTdsPaise
+    );
     if (grossPaise <= 0 || netPaise <= 0) {
       return res.status(422).json({
         success: false,
@@ -1485,7 +1709,7 @@ export const markWithdrawalPaid = async (req, res) => {
       if (confirmedPaise !== netPaise) {
         return res.status(409).json({
           success: false,
-          message: "Confirmed amount does not match the approved net payable amount.",
+          message: "Confirmed amount does not match the net payable amount (after any TDS).",
           result: { confirmedAmountPaise: confirmedPaise, netPayoutAmountPaise: netPaise },
         });
       }
@@ -1507,9 +1731,12 @@ export const markWithdrawalPaid = async (req, res) => {
             payoutMode: paymentMode,
             payoutProvider: "manual",
             paidBy: req.user.userId,
-            proofUrl,
+            proofUrl: proofUrl || existing.proofUrl || null,
             adminNote: adminNote || existing.adminNote || "Paid via manual bank transfer",
             requestedAmountPaise: grossPaise,
+            tdsDeductedPaise: effectiveTdsPaise,
+            tdsRateBps: effectiveTdsRateBps,
+            tdsSection: effectiveTdsSection,
             netPayoutAmountPaise: netPaise,
             amountPaise: netPaise,
             amount: paiseToRupees(netPaise),
@@ -2607,10 +2834,13 @@ export const adminManualPayoutToTechnician = async (req, res) => {
           throw err;
         }
 
+        const payoutCode = generatePayoutCode();
+
         [withdrawal] = await WithdrawalRequest.create(
           [
             {
               technicianId,
+              payoutCode,
               amount: paiseToRupees(amountPaiseNum),
               amountPaise: amountPaiseNum,
               requestedAmountPaise: amountPaiseNum,
@@ -2632,6 +2862,11 @@ export const adminManualPayoutToTechnician = async (req, res) => {
           { session }
         );
 
+        const postHoldNetBalance =
+          (Math.round(reserved.availableBalancePaise) || 0) -
+          (Math.round(reserved.outstandingDuesPaise) || 0);
+        const manualHoldNote = `Admin manual payout reserve #${withdrawal._id}`;
+
         await WalletTransaction.create(
           [
             {
@@ -2640,9 +2875,23 @@ export const adminManualPayoutToTechnician = async (req, res) => {
               amount: paiseToRupees(amountPaiseNum),
               type: "debit",
               source: "withdraw",
+              entryType: "PAYOUT_HOLD",
+              direction: "DEBIT",
+              grossAmountPaise: amountPaiseNum,
+              commissionAmountPaise: 0,
+              gstAmountPaise: 0,
+              netAmountPaise: -amountPaiseNum,
+              balanceAfterPaise: postHoldNetBalance,
+              referenceId: payoutCode,
               withdrawalId: withdrawal._id,
               idempotencyKey: `withdrawal:${withdrawal._id}`,
-              note: `Admin manual payout reserve #${withdrawal._id}`,
+              note: manualHoldNote,
+              reasonNote: `${manualHoldNote} (${reason})`,
+              createdBy: {
+                actorType: "ADMIN",
+                actorId: req.user.userId,
+                label: req.user.role || "Owner",
+              },
             },
           ],
           { session }
@@ -2937,11 +3186,15 @@ export const getWithdrawalDetails = async (req, res) => {
     const techUser = withdrawal.technicianId?.userId || {};
     const requestedPaise = withdrawal.requestedAmountPaise ?? withdrawal.amountPaise ?? rupeesToPaise(withdrawal.amount);
     const netPayoutPaise = withdrawal.netPayoutAmountPaise ?? requestedPaise;
+    const prePayoutContext = profileId
+      ? await getTechnicianPrePayoutContext(profileId).catch(() => null)
+      : null;
 
     return res.status(200).json({
       success: true,
       result: {
         withdrawalId: withdrawal._id,
+        payoutCode: withdrawal.payoutCode || null,
         technician: {
           technicianId: withdrawal.technicianId?._id,
           name: `${techUser.fname || ""} ${techUser.lname || ""}`.trim() || "N/A",
@@ -2962,6 +3215,10 @@ export const getWithdrawalDetails = async (req, res) => {
           penaltyRecoveryMode: withdrawal.penaltyRecoveryMode || "wallet_debit",
           otherDeductions: paiseToRupees(withdrawal.otherDeductionsPaise || 0),
           otherDeductionsPaise: withdrawal.otherDeductionsPaise || 0,
+          tdsDeducted: paiseToRupees(withdrawal.tdsDeductedPaise || 0),
+          tdsDeductedPaise: withdrawal.tdsDeductedPaise || 0,
+          tdsRateBps: withdrawal.tdsRateBps || 0,
+          tdsSection: withdrawal.tdsSection || null,
           netPayoutAmount: paiseToRupees(netPayoutPaise),
           netPayoutAmountPaise: netPayoutPaise,
         },
@@ -2974,6 +3231,9 @@ export const getWithdrawalDetails = async (req, res) => {
         commissionDeductionPaise: withdrawal.commissionDeductionPaise || 0,
         penaltyDeductionPaise: withdrawal.penaltyDeductionPaise || 0,
         otherDeductionsPaise: withdrawal.otherDeductionsPaise || 0,
+        tdsDeductedPaise: withdrawal.tdsDeductedPaise || 0,
+        tdsRateBps: withdrawal.tdsRateBps || 0,
+        tdsSection: withdrawal.tdsSection || null,
         hasLegacyDeductions:
           (withdrawal.commissionDeductionPaise || 0) +
             (withdrawal.penaltyDeductionPaise || 0) +
@@ -2985,6 +3245,7 @@ export const getWithdrawalDetails = async (req, res) => {
         payoutDestination: withdrawal.payoutDestination || "N/A",
         payoutReference: withdrawal.payoutReference || null,
         utr: withdrawal.utr || null,
+        proofUrl: withdrawal.proofUrl || null,
         timestamps: {
           createdAt: withdrawal.createdAt,
           processingAt: withdrawal.processingAt || null,
@@ -2996,6 +3257,7 @@ export const getWithdrawalDetails = async (req, res) => {
           walletTransactionId: walletTx?._id || null,
         },
         bankDetails,
+        prePayoutContext,
         auditHistory: auditLogs,
       },
     });
@@ -3026,7 +3288,7 @@ export const getTechnicianWalletOverview = async (req, res) => {
       return res.status(404).json({ success: false, message: "Technician not found" });
     }
 
-    const [autoConfig, kyc, hasBlock, activeWithdrawal, recentWithdrawals, recentTransactions] = await Promise.all([
+    const [autoConfig, kyc, hasBlock, activeWithdrawal, recentWithdrawals, recentTransactions, prePayoutContext] = await Promise.all([
       getAutoPayoutConfig(),
       TechnicianKyc.findOne({ technicianId })
         .select("bankVerified bankVerificationStatus bankDetailsFingerprint")
@@ -3036,18 +3298,19 @@ export const getTechnicianWalletOverview = async (req, res) => {
         technicianId,
         status: { $in: ["pending", "requested", "approved", "processing", "manual_review"] },
       })
-        .select("_id status origin amountPaise requestedAmountPaise netPayoutAmountPaise createdAt")
+        .select("_id payoutCode status origin amountPaise requestedAmountPaise netPayoutAmountPaise createdAt")
         .lean(),
       WithdrawalRequest.find({ technicianId })
-        .select("_id status origin amountPaise requestedAmountPaise netPayoutAmountPaise payoutMode utr createdAt paidAt")
+        .select("_id payoutCode status origin amountPaise requestedAmountPaise netPayoutAmountPaise tdsDeductedPaise payoutMode utr proofUrl createdAt paidAt")
         .sort({ createdAt: -1 })
         .limit(10)
         .lean(),
       WalletTransaction.find({ technicianId })
-        .select("_id type source amountPaise withdrawalId idempotencyKey createdAt")
+        .select("_id type source entryType direction amountPaise grossAmountPaise commissionAmountPaise gstAmountPaise netAmountPaise balanceAfterPaise referenceId reasonNote createdBy withdrawalId idempotencyKey createdAt")
         .sort({ createdAt: -1 })
         .limit(10)
         .lean(),
+      getTechnicianPrePayoutContext(technicianId).catch(() => null),
     ]);
 
     const settings = resolveTechPayoutSettings(tech, autoConfig);
@@ -3078,6 +3341,7 @@ export const getTechnicianWalletOverview = async (req, res) => {
           lienPaise,
           withdrawablePaise: maxWithdrawablePaise,
           outstandingDuesPaise: toPaise(tech.outstandingDuesPaise ?? 0),
+          netBalancePaise: availablePaise - (toPaise(tech.outstandingDuesPaise ?? 0) || 0),
           lifetimeEarnedPaise: toPaise(tech.lifetimeEarnedPaise ?? 0),
           lifetimeWithdrawnPaise: toPaise(tech.lifetimeWithdrawnPaise ?? 0),
           walletVersion: tech.walletVersion ?? 0,
@@ -3103,6 +3367,7 @@ export const getTechnicianWalletOverview = async (req, res) => {
         activeWithdrawal: activeWithdrawal || null,
         recentWithdrawals,
         recentTransactions,
+        prePayoutContext,
       },
     });
   } catch (error) {
@@ -3207,6 +3472,13 @@ export const getWalletTransactions = async (req, res) => {
 
     const result = rows.map((row) => {
       const techUser = row.technicianId?.userId || {};
+      const isCredit = row.type === "credit";
+      const netAmountPaise =
+        row.netAmountPaise != null
+          ? row.netAmountPaise
+          : isCredit
+            ? row.amountPaise
+            : -row.amountPaise;
       return {
         _id: row._id,
         technicianId: row.technicianId?._id || row.technicianId || null,
@@ -3215,6 +3487,15 @@ export const getWalletTransactions = async (req, res) => {
         bookingId: row.bookingId || null,
         paymentId: row.paymentId || null,
         withdrawalId: row.withdrawalId || null,
+        penaltyDeductionId: row.penaltyDeductionId || null,
+        referenceId: row.referenceId || null,
+        entryType: row.entryType || null,
+        direction: row.direction || (isCredit ? "CREDIT" : "DEBIT"),
+        grossAmountPaise: row.grossAmountPaise || row.amountPaise,
+        commissionAmountPaise: row.commissionAmountPaise || 0,
+        gstAmountPaise: row.gstAmountPaise || 0,
+        netAmountPaise,
+        balanceAfterPaise: row.balanceAfterPaise ?? null,
         amountPaise: row.amountPaise,
         amount: paiseToRupees(row.amountPaise),
         type: row.type,
@@ -3222,6 +3503,8 @@ export const getWalletTransactions = async (req, res) => {
         idempotencyKey: row.idempotencyKey || null,
         note: row.note || null,
         reason: row.reason || null,
+        reasonNote: row.reasonNote || row.reason || row.note || null,
+        createdBy: row.createdBy || null,
         createdAt: row.createdAt,
       };
     });
@@ -3287,34 +3570,50 @@ export const exportWalletTransactions = async (req, res) => {
 
     const headers = [
       "Transaction ID",
+      "Ref ID",
       "Date",
       "Technician",
       "Phone",
       "Type",
+      "Entry Type",
       "Source",
-      "Amount (INR)",
+      "Gross (INR)",
+      "Commission (INR)",
+      "GST (INR)",
+      "Net (INR)",
+      "Balance After (INR)",
       "Withdrawal ID",
       "Booking ID",
-      "Payment ID",
-      "Idempotency Key",
+      "Created By",
       "Note",
     ];
 
     const lines = rows.map((row) => {
       const user = row.technicianId?.userId || {};
+      const netPaise =
+        row.netAmountPaise != null
+          ? row.netAmountPaise
+          : row.type === "credit"
+            ? row.amountPaise
+            : -row.amountPaise;
       return [
         sanitizeCsvCell(row._id),
+        sanitizeCsvCell(row.referenceId),
         row.createdAt ? new Date(row.createdAt).toISOString() : "N/A",
         sanitizeCsvCell(`${user.fname || ""} ${user.lname || ""}`.trim()),
         sanitizeCsvCell(user.mobileNumber),
         sanitizeCsvCell(row.type),
+        sanitizeCsvCell(row.entryType),
         sanitizeCsvCell(row.source),
-        paiseToRupees(row.amountPaise).toFixed(2),
+        paiseToRupees(row.grossAmountPaise || row.amountPaise).toFixed(2),
+        paiseToRupees(row.commissionAmountPaise || 0).toFixed(2),
+        paiseToRupees(row.gstAmountPaise || 0).toFixed(2),
+        paiseToRupees(netPaise).toFixed(2),
+        row.balanceAfterPaise != null ? paiseToRupees(row.balanceAfterPaise).toFixed(2) : "N/A",
         sanitizeCsvCell(row.withdrawalId),
         sanitizeCsvCell(row.bookingId),
-        sanitizeCsvCell(row.paymentId),
-        sanitizeCsvCell(row.idempotencyKey),
-        sanitizeCsvCell(row.note || row.reason),
+        sanitizeCsvCell(row.createdBy?.label || "SYSTEM"),
+        sanitizeCsvCell(row.reasonNote || row.note || row.reason),
       ].join(",");
     });
 
@@ -3334,5 +3633,104 @@ export const exportWalletTransactions = async (req, res) => {
     return res.status(200).send(csvContent);
   } catch (error) {
     res.status(error.statusCode || 500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * POST /api/admin/wallet/technician/:technicianId/penalties
+ * Create a structured penalty / kit / advance deduction with optional 18% GST.
+ */
+export const createTechnicianPenaltyHandler = async (req, res) => {
+  try {
+    ensureAdmin(req);
+    const { technicianId } = req.params;
+    const body = req.body || {};
+    const baseAmountPaise =
+      body.baseAmountPaise != null && body.baseAmountPaise !== ""
+        ? toPaise(body.baseAmountPaise)
+        : body.amountPaise != null && body.amountPaise !== ""
+          ? toPaise(body.amountPaise)
+          : rupeesToPaise(body.amount ?? body.baseAmount);
+
+    const outcome = await createStructuredPenalty({
+      technicianId,
+      bookingId: body.bookingId || null,
+      category: body.category,
+      baseAmountPaise,
+      gstApplicable: body.gstApplicable === true || body.gstApplicable === "true",
+      description: body.description || body.reason,
+      adminUser: req.user,
+    });
+
+    return res.status(201).json({
+      success: true,
+      message: "Penalty/deduction recorded in technician ledger",
+      result: outcome,
+    });
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      message: error.message || "Failed to record penalty deduction",
+      code: error.code,
+    });
+  }
+};
+
+/**
+ * GET /api/admin/wallet/technician/:technicianId/penalties
+ */
+export const getTechnicianPenaltiesHandler = async (req, res) => {
+  try {
+    ensureAdmin(req);
+    const { technicianId } = req.params;
+    const data = await listTechnicianPenalties({
+      technicianId,
+      page: req.query.page,
+      limit: req.query.limit,
+    });
+    return res.status(200).json({
+      success: true,
+      message: "Technician penalty deductions fetched",
+      result: data.rows,
+      total: data.total,
+      page: data.page,
+      totalPages: data.totalPages,
+      limit: data.limit,
+    });
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      message: error.message || "Failed to fetch penalty deductions",
+    });
+  }
+};
+
+/**
+ * POST /api/admin/wallet/withdrawal/upload-receipt
+ * Uploads a manual transfer receipt screenshot to Bunny CDN (`payouts/receipts`).
+ */
+export const uploadWithdrawalReceiptHandler = async (req, res) => {
+  try {
+    ensureAdmin(req);
+    if (!req.file?.path) {
+      return res.status(400).json({
+        success: false,
+        message: "Receipt image file is required (field: receipt).",
+      });
+    }
+    return res.status(201).json({
+      success: true,
+      message: "Payout receipt uploaded",
+      result: {
+        url: req.file.path,
+        filename: req.file.filename,
+        size: req.file.size,
+      },
+    });
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      message: error.message || "Failed to upload receipt",
+    });
   }
 };

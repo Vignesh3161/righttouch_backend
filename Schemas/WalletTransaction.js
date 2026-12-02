@@ -30,6 +30,59 @@ const walletTransactionSchema = new mongoose.Schema(
     },
     note: { type: String, trim: true },
     reason: { type: String, trim: true },
+    // Passbook / audit-grade ledger metadata (additive; backward-compatible)
+    entryType: {
+      type: String,
+      enum: [
+        "JOB_EARNING",
+        "TIP",
+        "PENALTY",
+        "ADMIN_ADJUSTMENT",
+        "BONUS",
+        "PAYOUT_HOLD",
+        "PAYOUT_REVERSAL",
+        "DUE_RECOVERY",
+        "REFUND",
+        null,
+      ],
+      default: null,
+      index: true,
+    },
+    direction: {
+      type: String,
+      enum: ["CREDIT", "DEBIT", null],
+      default: null,
+    },
+    grossAmountPaise: { type: Number, default: 0, min: 0 },
+    commissionAmountPaise: { type: Number, default: 0, min: 0 },
+    gstAmountPaise: { type: Number, default: 0, min: 0 },
+    // Signed integer paise (+ for CREDIT, - for DEBIT)
+    netAmountPaise: { type: Number, default: null },
+    // Signed net balance snapshot (availableBalancePaise - outstandingDuesPaise)
+    balanceAfterPaise: { type: Number, default: null },
+    referenceId: { type: String, trim: true, default: null, index: true },
+    penaltyDeductionId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "TechnicianPenaltyDeduction",
+      default: null,
+    },
+    reasonNote: { type: String, trim: true, default: null },
+    createdBy: {
+      actorType: {
+        type: String,
+        enum: ["SYSTEM", "ADMIN", "TECHNICIAN"],
+        default: "SYSTEM",
+      },
+      actorId: {
+        type: mongoose.Schema.Types.ObjectId,
+        default: null,
+      },
+      label: {
+        type: String,
+        trim: true,
+        default: "SYSTEM",
+      },
+    },
   },
   { timestamps: true }
 );
@@ -52,6 +105,26 @@ walletTransactionSchema.index(
 
 // P0: wallet ledger lookups — technician transaction lists + earnings summaries
 walletTransactionSchema.index({ technicianId: 1, type: 1, source: 1 });
+walletTransactionSchema.index({ technicianId: 1, entryType: 1, createdAt: -1 });
 walletTransactionSchema.index({ technicianId: 1, createdAt: -1 });
+
+// Append-only passbook invariant: ledger entries cannot be mutated or deleted.
+const blockLedgerMutation = function (next) {
+  const err = new Error("WalletTransaction is append-only and immutable");
+  err.statusCode = 403;
+  next(err);
+};
+
+for (const op of [
+  "updateOne",
+  "updateMany",
+  "findOneAndUpdate",
+  "replaceOne",
+  "deleteOne",
+  "deleteMany",
+  "findOneAndDelete",
+]) {
+  walletTransactionSchema.pre(op, blockLedgerMutation);
+}
 
 export default mongoose.models.WalletTransaction || mongoose.model("WalletTransaction", walletTransactionSchema);

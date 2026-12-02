@@ -3600,7 +3600,11 @@ export const getOwnerAllBookings = async (req, res) => {
   try {
     const {
       status,
+      scope,
       bookingType,
+      districtId,
+      assignment,
+      hasNoShow,
       search,
       customerMobile,
       technicianMobile,
@@ -3611,21 +3615,42 @@ export const getOwnerAllBookings = async (req, res) => {
       skip = 0,
     } = req.query;
 
+    const ACTIVE_STATUSES = [
+      "pending",
+      "broadcasted",
+      "accepted",
+      "on_the_way",
+      "reached",
+      "in_progress",
+      "started",
+    ];
+    const HISTORY_STATUSES = ["completed", "cancelled", "canceled", "expired"];
+
     const safeLimit = Math.min(200, Math.max(1, parseInt(limit, 10) || 50));
     const safePage = page !== undefined ? Math.max(1, parseInt(page, 10) || 1) : Math.floor((parseInt(skip, 10) || 0) / safeLimit) + 1;
     const safeSkip = page !== undefined ? (safePage - 1) * safeLimit : Math.max(0, parseInt(skip, 10) || 0);
 
     // 1. Build Query (archived excluded by default)
-    const query = {};
+    const baseNonArchived = {};
     if (String(archived).toLowerCase() === "true") {
-      query.isArchived = true;
+      baseNonArchived.isArchived = true;
     } else if (String(includeArchived).toLowerCase() !== "true") {
-      query.isArchived = { $ne: true };
+      baseNonArchived.isArchived = { $ne: true };
     }
+
+    const query = { ...baseNonArchived };
 
     if (bookingType && String(bookingType).toLowerCase() !== "all") {
       const normalizedType = String(bookingType).toLowerCase() === "scheduled" ? "schedule" : String(bookingType).toLowerCase();
       query.bookingType = normalizedType;
+    }
+
+    if (districtId && String(districtId).toLowerCase() !== "all") {
+      if (String(districtId).toUpperCase() === "UNASSIGNED") {
+        query.districtId = null;
+      } else if (mongoose.Types.ObjectId.isValid(districtId)) {
+        query.districtId = new mongoose.Types.ObjectId(districtId);
+      }
     }
 
     // 🔗 Filter by Customer Mobile
@@ -3647,10 +3672,35 @@ export const getOwnerAllBookings = async (req, res) => {
       }
     }
 
-    // 📌 Filter by Status
+    // 📌 Scope & Status Filtering
+    const normScope = String(scope || "").trim().toLowerCase();
     if (status && String(status).toLowerCase() !== "all") {
       const statuses = String(status).split(",").map((s) => s.trim()).filter(Boolean);
       query.status = statuses.length > 1 ? { $in: statuses } : statuses[0];
+    } else if (normScope === "active" || normScope === "needs_action") {
+      query.status = { $in: ACTIVE_STATUSES };
+    } else if (normScope === "history") {
+      query.status = { $in: HISTORY_STATUSES };
+    }
+
+    const normAssignment = String(assignment || "").trim().toLowerCase();
+    if (normAssignment === "assigned") {
+      query.technicianId = { $ne: null };
+    } else if (normAssignment === "unassigned") {
+      query.technicianId = null;
+      if (!query.status) {
+        query.status = { $in: ["pending", "broadcasted"] };
+      }
+    }
+
+    if (String(hasNoShow).toLowerCase() === "true") {
+      query.$and = query.$and || [];
+      query.$and.push({
+        $or: [
+          { customerNoShowStatus: { $exists: true, $nin: [null, "none"] } },
+          { customerNoShowCompensationStatus: { $exists: true, $nin: [null, "none"] } },
+        ],
+      });
     }
 
     // 🔎 Text search across booking id, customer name/phone, service name
@@ -3679,7 +3729,18 @@ export const getOwnerAllBookings = async (req, res) => {
       query.$and.push({ $or: orClauses });
     }
 
-    const [bookings, total] = await Promise.all([
+    const now = new Date();
+    const [
+      bookings,
+      total,
+      liveInstantCount,
+      liveScheduledCount,
+      awaitingInstantCount,
+      awaitingScheduledCount,
+      historyCount,
+      noShowPendingCount,
+      missedScheduledCount,
+    ] = await Promise.all([
       ServiceBooking.find(query)
         .populate("customerId", "fname lname mobileNumber email")
         .populate("serviceId", "serviceName serviceType serviceCost durationMinutes")
@@ -3697,7 +3758,26 @@ export const getOwnerAllBookings = async (req, res) => {
         .limit(safeLimit)
         .lean(),
       ServiceBooking.countDocuments(query),
+      ServiceBooking.countDocuments({ ...baseNonArchived, bookingType: "instant", status: { $in: ACTIVE_STATUSES } }),
+      ServiceBooking.countDocuments({ ...baseNonArchived, bookingType: "schedule", status: { $in: ACTIVE_STATUSES } }),
+      ServiceBooking.countDocuments({ ...baseNonArchived, bookingType: "instant", technicianId: null, status: { $in: ["pending", "broadcasted"] } }),
+      ServiceBooking.countDocuments({ ...baseNonArchived, bookingType: "schedule", technicianId: null, status: { $in: ["pending", "broadcasted"] } }),
+      ServiceBooking.countDocuments({ ...baseNonArchived, status: { $in: HISTORY_STATUSES } }),
+      ServiceBooking.countDocuments({
+        ...baseNonArchived,
+        customerNoShowStatus: { $in: ["reported", "awaiting_customer", "confirmed"] },
+        customerNoShowCompensationStatus: { $in: ["none", "recorded", null] },
+      }),
+      ServiceBooking.countDocuments({
+        ...baseNonArchived,
+        bookingType: "schedule",
+        scheduledAt: { $lt: now },
+        status: { $in: ["pending", "broadcasted", "accepted"] },
+      }),
     ]);
+
+    const liveActiveCount = liveInstantCount + liveScheduledCount;
+    const awaitingAssignmentCount = awaitingInstantCount + awaitingScheduledCount;
 
     const totalPages = Math.ceil(total / safeLimit) || 1;
     return res.status(200).json({
@@ -3712,6 +3792,17 @@ export const getOwnerAllBookings = async (req, res) => {
         customers: [],
         totalBookings: total,
         totalCustomers: 0,
+        summary: {
+          liveActiveCount,
+          liveInstantCount,
+          liveScheduledCount,
+          awaitingAssignmentCount,
+          awaitingInstantCount,
+          awaitingScheduledCount,
+          historyCount,
+          noShowPendingCount,
+          missedScheduledCount,
+        },
         pagination: {
           total,
           page: safePage,
