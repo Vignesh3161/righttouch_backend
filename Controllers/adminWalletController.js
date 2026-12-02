@@ -9,6 +9,7 @@ import ServiceBooking from "../Schemas/ServiceBooking.js";
 import TechnicianPenaltyDeduction from "../Schemas/TechnicianPenaltyDeduction.js";
 import { createStructuredPenalty, listTechnicianPenalties } from "../Services/adminPenaltyService.js";
 import { writeAuditLog } from "../Utils/audit.js";
+import { okLegacy } from "../Utils/apiResponse.js";
 import { toPaise, rupeesToPaise, paiseToRupees } from "../Utils/money.js";
 import { getIo } from "../Utils/ioAccess.js";
 import TechnicianKyc from "../Schemas/TechnicianKYC.js";
@@ -3509,14 +3510,14 @@ export const getWalletTransactions = async (req, res) => {
       };
     });
 
-    res.json({
-      success: true,
-      result,
+    // TODO(api-contract): remove top-level totals mirror once legacy tests/clients migrate to meta.totals.
+    return okLegacy(res, 200, "Wallet transactions fetched", result, {
       total,
       page,
       totalPages: Math.ceil(total / limit) || 1,
       limit,
       totals,
+      meta: { totals },
     });
   } catch (error) {
     res.status(error.statusCode || 500).json({ success: false, message: error.message });

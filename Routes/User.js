@@ -93,6 +93,7 @@ import {
   adminArchiveBooking,
   getOwnerAllBookings,
   getOwnerBookingById,
+  getCustomerBookingById,
   getCompletedServices,
   rebookService,
   getCompletionStatus,
@@ -332,6 +333,7 @@ router.put("/booking/reschedule/:id", Auth, rescheduleBooking);
 router.put("/booking/cancel/:id", Auth, cancelBooking);
 router.get("/booking/reasons", Auth, getCancellationReasons);
 router.get("/booking/getCustomerBookings", Auth, getCustomerBookings);
+router.get("/booking/detail/:id", Auth, getCustomerBookingById);
 // Safe completion-verification status only (no OTP/hash/phone ever).
 router.get("/booking/:id/completion-status", Auth, getCompletionStatus);
 router.post("/booking/:id/customer-no-show/respond", Auth, respondToCustomerNoShow);

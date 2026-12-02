@@ -15,6 +15,7 @@
     "backfill:product-booking-keys": "node scripts/backfillProductBookingKeys.js",
     "backfill:scheduled-slots": "node scripts/backfillScheduledSlots.js",
     "migrate:product-carts": "node scripts/migrateProductCartToQuoteRequests.js",
+    "seed:detailed-catalog": "node scripts/seedDetailedCatalog.js",
     "clear:bookings:dry-run": "node scripts/clearBookingsAndTransactions.js --dry-run",
     "generate-postman": "node postman/generate_canonical_collections.js && node postman/generate_payout_collection.js"
   },

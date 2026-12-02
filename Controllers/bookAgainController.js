@@ -335,7 +335,10 @@ export const rebookService = async (req, res) => {
     }
 
     // Calculate Latest Price & Commission Structure
-    const { resolveServiceSellingPriceRupees } = await import("../Utils/priceBreakdown.js");
+    const { resolveServiceSellingPricePaise, resolveServiceSellingPriceRupees } = await import("../Utils/priceBreakdown.js");
+    const unitPricePaise = resolveServiceSellingPricePaise(service);
+    const mrpPaise = Math.max(0, Math.round((Number(service.serviceCost) || 0) * 100));
+    const discountPaise = Math.max(mrpPaise - unitPricePaise, 0);
     const latestBaseAmount = resolveServiceSellingPriceRupees(service);
 
     if (typeof latestBaseAmount !== "number" || Number.isNaN(latestBaseAmount) || latestBaseAmount < 0) {
@@ -346,13 +349,18 @@ export const rebookService = async (req, res) => {
       });
     }
 
-        // 💰 SERVER-SIDE SPLIT — commission on service amount only; GST separate;
+    // 💰 SERVER-SIDE SPLIT — commission on service amount only; GST separate;
     // tip (optional) passes through 100% to the technician.
     await refreshGstConfigIfStale();
     const gstConfig = getGstConfig();
     const gstPercentage = gstConfig.gstPercentage;
     const snapshot = await resolveCommissionSnapshot({
-      booking: { baseAmount: latestBaseAmount, itemType: "service" },
+      booking: {
+        servicePricePaise: unitPricePaise,
+        mrpAmountPaise: mrpPaise,
+        discountAmountPaise: discountPaise,
+        itemType: "service",
+      },
       service,
       tipAmountRupees: toFiniteNumber(req.body?.tipAmount) || 0,
       gstPercentage,

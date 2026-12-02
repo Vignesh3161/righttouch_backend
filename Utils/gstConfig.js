@@ -11,13 +11,13 @@ import GlobalSetting from "../Schemas/GlobalSetting.js";
  *   "pricing.tcsPercentage"           TCS withheld from technician payout (v4)
  *   "pricing.tcsEnabled"              enable TCS withholding (v4)
  *
- * v4 (default): the owner-entered service price is the EX-GST base. GST is
+ * v3 (default): the owner-entered service price is the customer-facing
+ * GST-inclusive total and GST is extracted out of it.
+ *
+ * v4 (optional): the owner-entered service price is the EX-GST base. GST is
  * added on top for the customer. Commission is charged on the base, commission
  * GST is added to the platform invoice, and TCS is withheld from the technician
  * payout.
- *
- * v3 (legacy): the owner-entered service price is the customer-facing total and
- * GST is extracted out of it.
  *
  * The selected model is read once per checkout and snapshotted onto the
  * booking; historical snapshots are never recomputed.
@@ -35,7 +35,7 @@ export const MAX_GST_PERCENTAGE = 28;
 
 export const GST_MODEL_INCLUSIVE_V3 = "inclusive_v3";
 export const GST_MODEL_EXCLUSIVE_V4 = "exclusive_v4";
-export const DEFAULT_GST_MODEL = GST_MODEL_EXCLUSIVE_V4;
+export const DEFAULT_GST_MODEL = GST_MODEL_INCLUSIVE_V3;
 
 export const DEFAULT_COMMISSION_GST_PERCENTAGE = 18;
 export const DEFAULT_TCS_PERCENTAGE = 1;
@@ -256,7 +256,7 @@ export const loadGstConfig = async ({ force = false } = {}) => {
 
 export const initGstConfig = () => loadGstConfig({ force: true });
 
-export const refreshGstConfigIfStale = async (ttlMs = 60000) => {
+export const refreshGstConfigIfStale = async (ttlMs = 5000) => {
   if (!canUseDb()) return getGstConfigState();
   if (!lastLoadedAt || Date.now() - lastLoadedAt >= ttlMs) {
     return loadGstConfig({ force: true });

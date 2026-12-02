@@ -5,6 +5,7 @@ import { getDekForKycDoc, getOrCreateDekForKycDoc, encryptBankDetails, decryptBa
 import { hashAccountNumber } from "../Utils/kycPrivacy.js";
 import { toPlaintext } from "../Utils/kycEncryption.js";
 import { kmsDecryptDek } from "../Utils/kmsClient.js";
+import { normalizeAdminPermissions } from "../Utils/adminAccessCatalog.js";
 
 /**
  * Internal Profile Service
@@ -117,14 +118,33 @@ export const getMyProfileInternal = async ({ userId, role }) => {
     }
     return result;
   } else {
-    const user = await User.findById(userId).select("-password");
+    const user = await User.findById(userId)
+      .select("-password")
+      .populate("assignedDistricts", "_id name city state active");
     if (!user) {
       const err = new Error("User not found");
       err.statusCode = 404;
       err.code = "USER_NOT_FOUND";
       throw err;
     }
-    return user.toObject();
+    const obj = user.toObject();
+    if (obj.role === "Admin") {
+      obj.assignedDistricts = Array.isArray(obj.assignedDistricts)
+        ? obj.assignedDistricts.map((d) => ({
+            _id: String(d._id || d),
+            name: d.name || "",
+            city: d.city || "",
+            state: d.state || "",
+            active: d.active !== false,
+          }))
+        : [];
+      obj.adminPermissions = normalizeAdminPermissions(obj.adminPermissions);
+    } else if (obj.role === "Owner") {
+      obj.assignedDistricts = [];
+      obj.adminPermissions = null;
+      obj.isUnrestricted = true;
+    }
+    return obj;
   }
 };
 
@@ -374,7 +394,12 @@ export const updateMyProfileInternal = async ({ userId, role, body }) => {
 /**
  * Admin list users by role with optimized aggregations.
  */
-export const getAllUsersInternal = async ({ role, search }) => {
+export const getAllUsersInternal = async ({
+  role,
+  search,
+  scopedDistrictIds = null,
+  scopedDistrictNames = null,
+}) => {
   if (!role) {
     const err = new Error("Role is required");
     err.statusCode = 400;
@@ -395,6 +420,26 @@ export const getAllUsersInternal = async ({ role, search }) => {
   let users;
 
   if (role === "Customer") {
+    const escapedNames = Array.isArray(scopedDistrictNames)
+      ? scopedDistrictNames.map((n) => new RegExp(`^${String(n).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i"))
+      : [];
+
+    const districtMatchStage =
+      Array.isArray(scopedDistrictIds) && scopedDistrictIds.length > 0
+        ? [
+            {
+              $match: {
+                $or: [
+                  { "serviceBookings.districtId": { $in: scopedDistrictIds } },
+                  ...(escapedNames.length > 0
+                    ? [{ "customerAddresses.city": { $in: escapedNames } }]
+                    : []),
+                ],
+              },
+            },
+          ]
+        : [];
+
     users = await User.aggregate([
       { $match: { role: "Customer", ...searchMatch } },
       {
@@ -421,6 +466,7 @@ export const getAllUsersInternal = async ({ role, search }) => {
           as: "customerAddresses",
         },
       },
+      ...districtMatchStage,
       {
         $project: {
           _id: 1,
@@ -710,18 +756,46 @@ export const getAllUsersInternal = async ({ role, search }) => {
 /**
  * Admin get user by ID.
  */
-export const getUserByIdInternal = async ({ role, id }) => {
+export const getUserByIdInternal = async ({
+  role,
+  id,
+  scopedDistrictIds = null,
+  scopedDistrictNames = null,
+}) => {
   if (!role || !id) {
     const err = new Error("Role and id are required");
     err.statusCode = 400;
     throw err;
   }
 
-  const user = await User.findOne({ _id: id, role });
+  const user = await User.findOne({ _id: id, role }).select("-password");
   if (!user) {
     const err = new Error("User not found");
     err.statusCode = 404;
     throw err;
   }
+
+  if (Array.isArray(scopedDistrictIds) && scopedDistrictIds.length > 0 && role === "Customer") {
+    const ServiceBooking = (await import("../Schemas/ServiceBooking.js")).default;
+    const Address = (await import("../Schemas/Address.js")).default;
+    const escapedNames = Array.isArray(scopedDistrictNames)
+      ? scopedDistrictNames.map((n) => new RegExp(`^${String(n).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i"))
+      : [];
+
+    const [hasBookingInDistrict, hasAddressInDistrict] = await Promise.all([
+      ServiceBooking.exists({ customerId: user._id, districtId: { $in: scopedDistrictIds } }),
+      escapedNames.length > 0
+        ? Address.exists({ customerId: user._id, city: { $in: escapedNames } })
+        : null,
+    ]);
+
+    if (!hasBookingInDistrict && !hasAddressInDistrict) {
+      const err = new Error("Access denied: customer is outside your assigned district(s).");
+      err.statusCode = 403;
+      err.code = "DISTRICT_ACCESS_DENIED";
+      throw err;
+    }
+  }
+
   return user;
 };

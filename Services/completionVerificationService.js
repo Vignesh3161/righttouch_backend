@@ -53,6 +53,7 @@ import TechnicianProfile from "../Schemas/TechnicianProfile.js";
 import { isSuccessfulServicePayment } from "../Utils/servicePaymentEligibility.js";
 import { sendAppNotification } from "./unifiedNotificationService.js";
 import { SOCKET_EVENTS } from "../Utils/socketConstants.js";
+import { toPaise } from "../Utils/money.js";
 
 const fail = (statusCode, code, message) => {
   const err = otpError(code, message);
@@ -142,6 +143,8 @@ const assertServicePaymentSatisfied = async (booking) => {
 const notifyCompletionPaymentDue = async ({ booking, notifier = sendAppNotification, io = null }) => {
   if (!booking?.customerId) return;
   try {
+    const amountPaise = toPaise(booking?.financialSnapshot?.totalAmountPaise ?? booking?.totalAmountPaise);
+    const tipAmountPaise = toPaise(booking?.financialSnapshot?.tipAmountPaise);
     await notifier({
       userId: String(booking.customerId),
       recipientType: "customer",
@@ -154,6 +157,9 @@ const notifyCompletionPaymentDue = async ({ booking, notifier = sendAppNotificat
         socketEvent: SOCKET_EVENTS.PAYMENT_STATUS,
         stage: "completion_otp_requested",
         paymentStatus: booking.paymentStatus || "pending",
+        amountPaise,
+        amount: amountPaise / 100,
+        tipAmountPaise,
       },
       priority: "high",
       category: "payment",

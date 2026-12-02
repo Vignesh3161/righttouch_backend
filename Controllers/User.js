@@ -18,6 +18,11 @@ import {
 
 import { deleteUserByIdInternal } from "../Services/accountService.js";
 import { ok, fail } from "../Utils/apiResponse.js";
+import {
+  getAssignedDistrictNames,
+  resolveScopedDistrictIds,
+  shouldEnforceDistrictScope,
+} from "../Utils/districtScope.js";
 
 /* ======================================================
   ADMIN / USER MANAGEMENT CONTROLLERS
@@ -28,24 +33,59 @@ export const getAllUsers = async (req, res) => {
     const { role } = req.params;
     const { search } = req.query;
 
-    const users = await getAllUsersInternal({ role, search });
+    if (shouldEnforceDistrictScope(req) && String(role || "").trim().toLowerCase() !== "customer") {
+      return res.status(403).json({
+        success: false,
+        code: "OWNER_ONLY",
+        message: "Admins can only list Customer accounts within their assigned district(s).",
+        result: {},
+      });
+    }
+
+    const scopedDistrictIds = resolveScopedDistrictIds(req);
+    const scopedDistrictNames = scopedDistrictIds ? await getAssignedDistrictNames(req) : null;
+
+    const users = await getAllUsersInternal({
+      role,
+      search,
+      scopedDistrictIds,
+      scopedDistrictNames,
+    });
     return res.status(200).json({ success: true, message: "Users fetched", result: users });
   } catch (err) {
     return res
       .status(err.statusCode || 500)
-      .json({ success: false, message: err.message || "Internal server error", result: {} });
+      .json({ success: false, message: err.message || "Internal server error", code: err.code, result: {} });
   }
 };
 
 export const getUserById = async (req, res) => {
   try {
     const { role, id } = req.params;
-    const user = await getUserByIdInternal({ role, id });
+
+    if (shouldEnforceDistrictScope(req) && String(role || "").trim().toLowerCase() !== "customer") {
+      return res.status(403).json({
+        success: false,
+        code: "OWNER_ONLY",
+        message: "Admins can only inspect Customer accounts within their assigned district(s).",
+        result: {},
+      });
+    }
+
+    const scopedDistrictIds = resolveScopedDistrictIds(req);
+    const scopedDistrictNames = scopedDistrictIds ? await getAssignedDistrictNames(req) : null;
+
+    const user = await getUserByIdInternal({
+      role,
+      id,
+      scopedDistrictIds,
+      scopedDistrictNames,
+    });
     return res.status(200).json({ success: true, message: "User fetched", result: user });
   } catch (err) {
     return res
       .status(err.statusCode || 500)
-      .json({ success: false, message: err.message || "Internal server error", result: {} });
+      .json({ success: false, message: err.message || "Internal server error", code: err.code, result: {} });
   }
 };
 

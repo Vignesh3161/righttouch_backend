@@ -112,6 +112,8 @@ export const resolveCommissionSnapshot = async ({
   const discountAmountPaise = toPaise(
     booking.discountAmountPaise ?? rupeesToPaise(booking.discountAmount ?? 0)
   );
+  const explicitMrpPaise =
+    booking.mrpAmountPaise != null ? toPaise(booking.mrpAmountPaise) : null;
 
   const requestedGst =
     gstPercentage != null
@@ -139,7 +141,15 @@ export const resolveCommissionSnapshot = async ({
   // ── Products: commission hard-zeroed ──
   if (isProduct || booking?.itemType === "product") {
     const totalAmountPaise = servicePricePaise;
+    const serviceSellingPricePaise = totalBeforeTip;
+    const mrpAmountPaise =
+      explicitMrpPaise != null && explicitMrpPaise > 0
+        ? explicitMrpPaise
+        : serviceSellingPricePaise + discountAmountPaise;
     const snapshot = {
+      mrpAmountPaise,
+      serviceTotalPaise: serviceSellingPricePaise,
+      serviceSellingPricePaise,
       baseAmountPaise,
       discountAmountPaise,
       totalAmountPaise,
@@ -243,7 +253,15 @@ export const resolveCommissionSnapshot = async ({
       totalAmountPaise - commissionAmountPaise - commissionGstAmountPaise - tcsAmountPaise
     );
 
+    const serviceSellingPricePaise = totalBeforeTip;
+    const mrpAmountPaise =
+      explicitMrpPaise != null && explicitMrpPaise > 0
+        ? explicitMrpPaise
+        : serviceSellingPricePaise + discountAmountPaise;
     const snapshot = {
+      mrpAmountPaise,
+      serviceTotalPaise: serviceSellingPricePaise,
+      serviceSellingPricePaise,
       baseAmountPaise,
       discountAmountPaise,
       totalAmountPaise,
@@ -281,7 +299,15 @@ export const resolveCommissionSnapshot = async ({
     return snapshot;
   }
 
+  const serviceSellingPricePaise = baseAmountPaise + gstAmountPaise;
+  const mrpAmountPaise =
+    explicitMrpPaise != null && explicitMrpPaise > 0
+      ? explicitMrpPaise
+      : serviceSellingPricePaise + discountAmountPaise;
   const snapshot = {
+    mrpAmountPaise,
+    serviceTotalPaise: serviceSellingPricePaise,
+    serviceSellingPricePaise,
     baseAmountPaise,
     discountAmountPaise,
     totalAmountPaise,

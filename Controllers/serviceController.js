@@ -7,6 +7,7 @@ import {
 } from "../Services/zoneWriteService.js";
 import { ok, okLegacy } from "../Utils/apiResponse.js";
 import { serializeServiceForRole } from "../Utils/priceBreakdown.js";
+import { refreshGstConfigIfStale } from "../Utils/gstConfig.js";
 
 const SERVICE_TYPES = ["Repair", "Installation", "Maintenance", "Inspection"];
 const PRICING_TYPES = ["fixed", "after_inspection", "per_unit"];
@@ -358,6 +359,7 @@ export const replaceServiceImages = async (req, res) => {
 
 export const getAllServices = async (req, res) => {
   try {
+    await refreshGstConfigIfStale();
     const { search, categoryId, latitude, longitude, zoneId, districtId, cityId, all, includeInactive } = req.query;
 
     // Required architecture: NO customer API change.
@@ -573,7 +575,8 @@ export const getAllServices = async (req, res) => {
         .sort({ createdAt: -1 })
         .lean();
 
-      services = services.map((s) => serializeServiceForRole(s, req.user?.role));
+      const compact = req.query?.compact === "true";
+      services = services.map((s) => serializeServiceForRole(s, req.user?.role, { compact }));
 
       // TODO(api-contract): remove legacy availabilityPrompt/locationContext mirrors after clients migrate.
       return okLegacy(
@@ -640,8 +643,9 @@ export const getAllServices = async (req, res) => {
       }
     }
 
+    const compact = req.query?.compact === "true";
     filteredServices = filteredServices.map((s) =>
-      serializeServiceForRole(s, req.user?.role)
+      serializeServiceForRole(s, req.user?.role, { compact })
     );
 
     // TODO(api-contract): remove legacy availabilityPrompt/locationContext mirrors after clients migrate.
@@ -673,6 +677,7 @@ export const getAllServices = async (req, res) => {
 
 export const getServiceById = async (req, res) => {
   try {
+    await refreshGstConfigIfStale();
     const { id } = req.params;
 
     // 🔒 Validate ObjectId
@@ -702,7 +707,9 @@ export const getServiceById = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: "Service fetched successfully",
-      result: serializeServiceForRole(service, req.user?.role),
+      result: serializeServiceForRole(service, req.user?.role, {
+        compact: req.query?.compact === "true",
+      }),
     });
   } catch (error) {
     if (res.headersSent) return;
@@ -1091,6 +1098,7 @@ export const getAdminServices = async (req, res) => {
     if (!isOwnerOrAdmin(req)) {
       return res.status(403).json({ success: false, message: "Owner/Admin access only", result: [] });
     }
+    await refreshGstConfigIfStale();
     const { categoryId, search, includeInactive } = req.query || {};
     const query = {};
     if (String(includeInactive).toLowerCase() !== "true") {
@@ -1114,7 +1122,10 @@ export const getAdminServices = async (req, res) => {
       .sort({ createdAt: -1 })
       .lean();
 
-    const serialized = services.map((s) => serializeServiceForRole(s, req.user.role));
+    const compact = req.query?.compact === "true";
+    const serialized = services.map((s) =>
+      serializeServiceForRole(s, req.user.role, { compact })
+    );
     return ok(res, 200, "Admin services fetched successfully", serialized);
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message, result: [] });
@@ -1126,6 +1137,7 @@ export const getAdminServiceById = async (req, res) => {
     if (!isOwnerOrAdmin(req)) {
       return res.status(403).json({ success: false, message: "Owner/Admin access only", result: {} });
     }
+    await refreshGstConfigIfStale();
     const { id } = req.params;
     if (!mongoose.Types.ObjectId.isValid(id)) {
       return res.status(400).json({ success: false, message: "Invalid service ID format", result: {} });
@@ -1136,7 +1148,14 @@ export const getAdminServiceById = async (req, res) => {
     if (!service) {
       return res.status(404).json({ success: false, message: "Service not found", result: {} });
     }
-    return ok(res, 200, "Admin service fetched successfully", serializeServiceForRole(service, req.user.role));
+    return ok(
+      res,
+      200,
+      "Admin service fetched successfully",
+      serializeServiceForRole(service, req.user.role, {
+        compact: req.query?.compact === "true",
+      })
+    );
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message, result: {} });
   }

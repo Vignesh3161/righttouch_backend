@@ -39,12 +39,31 @@ const pickAllowedFields = (source, keys) => {
 /**
  * Resolve the authoritative selling price in integer paise for a Service.
  * Priority:
- *   1. Persisted `sellingPricePaise` (schema source of truth)
- *   2. Recomputed from `serviceCost` and clamped `serviceDiscountPercentage`
+ *   1. Recomputed from `serviceCost` and clamped `serviceDiscountPercentage`
+ *      when both are explicitly present (prevents stale `sellingPricePaise` from
+ *      overriding an applied discount)
+ *   2. Persisted `sellingPricePaise` (fallback)
  *   3. Legacy fixture fallback `discountedPrice` only when discount % is absent
  * Never falls back to MRP when discounted price is legitimately ₹0 (100% off).
  */
 export const resolveServiceSellingPricePaise = (service = {}) => {
+  const hasServiceCost =
+    service?.serviceCost !== undefined &&
+    service?.serviceCost !== null &&
+    Number.isFinite(Number(service.serviceCost)) &&
+    Number(service.serviceCost) >= 0;
+  const serviceCost = hasServiceCost ? Number(service.serviceCost) : 0;
+
+  if (
+    hasServiceCost &&
+    service?.serviceDiscountPercentage !== undefined &&
+    service?.serviceDiscountPercentage !== null &&
+    Number.isFinite(Number(service.serviceDiscountPercentage))
+  ) {
+    const pct = clampPercentage(service.serviceDiscountPercentage);
+    return Math.max(0, Math.round(serviceCost * 100 * (1 - pct / 100)));
+  }
+
   if (
     service?.sellingPricePaise !== undefined &&
     service?.sellingPricePaise !== null &&
@@ -52,16 +71,6 @@ export const resolveServiceSellingPricePaise = (service = {}) => {
     Number(service.sellingPricePaise) >= 0
   ) {
     return Math.round(Number(service.sellingPricePaise));
-  }
-
-  const serviceCost = Math.max(finiteNumber(service?.serviceCost, 0), 0);
-  if (
-    service?.serviceDiscountPercentage !== undefined &&
-    service?.serviceDiscountPercentage !== null &&
-    Number.isFinite(Number(service.serviceDiscountPercentage))
-  ) {
-    const pct = clampPercentage(service.serviceDiscountPercentage);
-    return Math.max(0, Math.round(serviceCost * 100 * (1 - pct / 100)));
   }
 
   if (
@@ -137,9 +146,10 @@ const ADMIN_SERVICE_FIELDS = [
  * - Customer / anonymous / unknown / mismatched-case roles: customer-safe fields
  *   showing full admin price without GST deduction or margin leaks.
  */
-export const serializeServiceForRole = (service, role = null) => {
+export const serializeServiceForRole = (service, role = null, opts = {}) => {
   if (!service || typeof service !== "object") return service;
   const raw = service.toObject ? service.toObject() : service;
+  const compact = opts?.compact === true;
 
   if (role === "Technician") {
     return {
@@ -152,7 +162,8 @@ export const serializeServiceForRole = (service, role = null) => {
   const sellingPricePaise = resolveServiceSellingPricePaise(raw);
   const displayPrice = sellingPricePaise / 100;
   const mrp = mrpPricePaise / 100;
-  const discountAmount = Math.max(0, mrpPricePaise - sellingPricePaise) / 100;
+  const discountAmountPaise = Math.max(0, mrpPricePaise - sellingPricePaise);
+  const discountAmount = discountAmountPaise / 100;
   const discountPercentage =
     raw.serviceDiscountPercentage !== undefined && raw.serviceDiscountPercentage !== null
       ? clampPercentage(raw.serviceDiscountPercentage)
@@ -165,6 +176,40 @@ export const serializeServiceForRole = (service, role = null) => {
   const exclusiveSplit = exclusiveGst
     ? splitExclusiveGst(sellingPricePaise, gstConfig.gstPercentage)
     : null;
+  const inclusiveSplit = !exclusiveGst
+    ? splitInclusiveGst(sellingPricePaise, gstConfig.gstPercentage)
+    : null;
+  const mrpWithGstSplit =
+    exclusiveGst && exclusiveSplit
+      ? splitExclusiveGst(mrpPricePaise, gstConfig.gstPercentage)
+      : null;
+
+  const pricing = {
+    mrpExGstPaise: mrpPricePaise,
+    mrpWithGstPaise: mrpWithGstSplit ? mrpWithGstSplit.totalAmountPaise : mrpPricePaise,
+    basePricePaise: exclusiveSplit
+      ? exclusiveSplit.baseAmountPaise
+      : (inclusiveSplit ? inclusiveSplit.baseAmountPaise : sellingPricePaise),
+    gstPercentage: gstConfig.gstPercentage,
+    gstAmountPaise: exclusiveSplit
+      ? exclusiveSplit.gstAmountPaise
+      : (inclusiveSplit ? inclusiveSplit.gstAmountPaise : 0),
+    totalWithGstPaise: exclusiveSplit ? exclusiveSplit.totalAmountPaise : sellingPricePaise,
+    discountPercentage,
+    discountAmountExGstPaise: discountAmountPaise,
+    gstIncluded: !exclusiveGst,
+    gstMode: exclusiveGst ? GST_MODEL_EXCLUSIVE_V4 : "inclusive_v3",
+  };
+
+  const allowedFields =
+    role === "Admin" || role === "Owner" ? ADMIN_SERVICE_FIELDS : CUSTOMER_SERVICE_FIELDS;
+
+  if (compact) {
+    return {
+      ...pickAllowedFields(raw, allowedFields),
+      pricing,
+    };
+  }
 
   const baseResult = {
     price: displayPrice,
@@ -185,15 +230,12 @@ export const serializeServiceForRole = (service, role = null) => {
     discountAmount,
     discountPercentage,
     gstIncluded: true,
+    pricing,
   };
 
-  if (exclusiveGst && exclusiveSplit) {
+  if (exclusiveGst && exclusiveSplit && mrpWithGstSplit) {
     const basePricePaise = exclusiveSplit.baseAmountPaise;
     const priceWithGstPaise = exclusiveSplit.totalAmountPaise;
-    const mrpWithGstSplit = splitExclusiveGst(
-      mrpPricePaise,
-      gstConfig.gstPercentage
-    );
     baseResult.price = basePricePaise / 100;
     baseResult.exactPriceWithGst = priceWithGstPaise / 100;
     baseResult.discountedPrice = basePricePaise / 100;
@@ -217,17 +259,14 @@ export const serializeServiceForRole = (service, role = null) => {
     baseResult.gstMode = "exclusive_v4";
   }
 
-  if (role === "Admin" || role === "Owner") {
-    return {
-      ...pickAllowedFields(raw, ADMIN_SERVICE_FIELDS),
-      ...baseResult,
-    };
-  }
-
-  return {
-    ...pickAllowedFields(raw, CUSTOMER_SERVICE_FIELDS),
+  const serialized = {
+    ...pickAllowedFields(raw, allowedFields),
     ...baseResult,
   };
+  if (role === "Admin" || role === "Owner") {
+    serialized.gstPercentage = gstConfig.gstPercentage;
+  }
+  return serialized;
 };
 
 export const buildPriceBreakdownFromSnapshot = (snapshot = {}, { variant = "customer" } = {}) => {
@@ -246,6 +285,10 @@ export const buildPriceBreakdownFromSnapshot = (snapshot = {}, { variant = "cust
   const tipAmount = tipAmountPaise / 100;
   const totalAmount = totalAmountPaise / 100;
   const serviceSellingPricePaise = baseAmountPaise + gstAmountPaise;
+  const serviceTotalPaise =
+    snapshot.serviceTotalPaise != null && Number(snapshot.serviceTotalPaise) >= 0
+      ? toPaise(snapshot.serviceTotalPaise)
+      : serviceSellingPricePaise;
   const serviceSellingPrice = serviceSellingPricePaise / 100;
   const mrpAmountPaise = serviceSellingPricePaise + discountAmountPaise;
   const mrpAmount = mrpAmountPaise / 100;
@@ -257,6 +300,7 @@ export const buildPriceBreakdownFromSnapshot = (snapshot = {}, { variant = "cust
     discountAmount,
     itemTotal: serviceSellingPrice,
     serviceSellingPrice,
+    serviceTotal: serviceSellingPrice,
     subtotal: serviceSellingPrice,
     baseAmount,
     taxableAmount: baseAmount,
@@ -266,6 +310,7 @@ export const buildPriceBreakdownFromSnapshot = (snapshot = {}, { variant = "cust
     totalAmount,
     gstIncluded,
     mrpAmountPaise,
+    serviceTotalPaise,
     serviceSellingPricePaise,
     baseAmountPaise,
     discountAmountPaise,
@@ -278,6 +323,8 @@ export const buildPriceBreakdownFromSnapshot = (snapshot = {}, { variant = "cust
   const breakdown = {
     mrpAmountPaise,
     mrpAmount,
+    serviceTotalPaise,
+    serviceTotal: serviceSellingPrice,
     serviceSellingPricePaise,
     serviceSellingPrice,
     itemTotal: serviceSellingPrice,
@@ -332,7 +379,7 @@ export const buildCartLinePriceBreakdown = ({
   service = {},
   quantity = 1,
   tipAmountPaise = 0,
-  gstPercentage = 0,
+  gstPercentage = null,
   gstConfig = null,
 } = {}) => {
   const qty = Math.max(Math.floor(Number(quantity) || 1), 1);
@@ -345,7 +392,7 @@ export const buildCartLinePriceBreakdown = ({
   const liveConfig = gstConfig || getGstConfig();
   const exclusiveGst = liveConfig.gstModel === GST_MODEL_EXCLUSIVE_V4;
   const resolvedGstRate =
-    gstPercentage != null && gstPercentage !== 0
+    gstPercentage !== undefined && gstPercentage !== null
       ? gstPercentage
       : liveConfig.gstPercentage;
   const {

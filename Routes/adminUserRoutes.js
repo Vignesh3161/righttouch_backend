@@ -1,19 +1,40 @@
 import express from "express";
 import { Auth, authorizeRoles } from "../Middleware/Auth.js";
 import {
+  getAdminAccessCatalog,
   listPrivilegedUsers,
   createPrivilegedUser,
+  updatePrivilegedUserAccess,
   changeUserRole,
 } from "../Services/adminUserService.js";
 
 /**
  * Owner-only privileged user management.
- * Mounted at /api/admin -> POST /api/admin/users, PATCH /api/admin/users/:id/role.
- * Admin accounts are never allowed to create or promote other privileged users.
+ * Mounted at /api/admin -> /api/admin/users/*
+ * Admin accounts are never allowed to create, promote, or change permissions.
  */
 const router = express.Router();
 
 router.use(Auth, authorizeRoles("Owner"));
+
+// GET /api/admin/users/access-catalog — canonical Admin module & action metadata
+router.get("/users/access-catalog", async (req, res) => {
+  try {
+    const catalog = getAdminAccessCatalog({ actor: req.user });
+    return res.status(200).json({
+      success: true,
+      message: "Access catalog fetched",
+      result: catalog,
+    });
+  } catch (err) {
+    return res.status(err.statusCode || 500).json({
+      success: false,
+      message: err.message || "Failed to fetch access catalog",
+      code: err.code,
+      result: {},
+    });
+  }
+});
 
 // GET /api/admin/users — list current Owner/Admin team
 router.get("/users", async (req, res) => {
@@ -55,6 +76,33 @@ router.post("/users", async (req, res) => {
   }
 });
 
+// PATCH /api/admin/users/:id/access — update Admin districts, screen/action permissions, or status
+router.patch("/users/:id/access", async (req, res) => {
+  try {
+    const user = await updatePrivilegedUserAccess({
+      actor: req.user,
+      targetUserId: req.params.id,
+      assignedDistricts: req.body?.assignedDistricts,
+      adminPermissions: req.body?.adminPermissions,
+      status: req.body?.status,
+      reason: req.body?.reason,
+    });
+    return res.status(200).json({
+      success: true,
+      message: "Admin access updated successfully",
+      result: user,
+    });
+  } catch (err) {
+    return res.status(err.statusCode || 500).json({
+      success: false,
+      message: err.message || "Failed to update user access",
+      code: err.code,
+      details: err.details,
+      result: {},
+    });
+  }
+});
+
 // PATCH /api/admin/users/:id/role — change an Admin/Owner role
 router.patch("/users/:id/role", async (req, res) => {
   try {
@@ -63,6 +111,8 @@ router.patch("/users/:id/role", async (req, res) => {
       targetUserId: req.params.id,
       role: req.body?.role,
       reason: req.body?.reason,
+      assignedDistricts: req.body?.assignedDistricts,
+      adminPermissions: req.body?.adminPermissions,
     });
     return res.status(200).json({
       success: true,

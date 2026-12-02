@@ -21,6 +21,7 @@ import {
   revokeStaleForUser,
 } from "./refreshTokenService.js";
 import { replaceSocketSession } from "../Utils/socketSessionControl.js";
+import { normalizeAdminPermissions } from "../Utils/adminAccessCatalog.js";
 
 /**
  * Internal Auth Service
@@ -870,7 +871,9 @@ export const loginInternal = async ({
     throw err;
   }
 
-  const user = await User.findOne({ mobileNumber: finalIdentifier }).select("+password role status tokenVersion");
+  const user = await User.findOne({ mobileNumber: finalIdentifier })
+    .select("+password role status tokenVersion assignedDistricts adminPermissions")
+    .populate("assignedDistricts", "_id name city state active");
   if (!user) {
     const err = new Error("User not found. Please signup first.");
     err.statusCode = 404;
@@ -948,11 +951,26 @@ export const loginInternal = async ({
       replaceExistingSessions: false,
     });
 
+    const isAdminAccount = user.role === "Admin";
     return {
       type: "PASSWORD_LOGIN",
       ...session,
       userId: user._id,
       role: user.role,
+      assignedDistricts: isAdminAccount
+        ? (Array.isArray(user.assignedDistricts)
+            ? user.assignedDistricts.map((d) => ({
+                _id: String(d._id || d),
+                name: d.name || "",
+                city: d.city || "",
+                state: d.state || "",
+                active: d.active !== false,
+              }))
+            : [])
+        : [],
+      adminPermissions: isAdminAccount
+        ? normalizeAdminPermissions(user.adminPermissions)
+        : null,
     };
   }
 

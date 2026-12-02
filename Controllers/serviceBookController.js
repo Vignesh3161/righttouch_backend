@@ -24,10 +24,11 @@ import DispatchOutbox from "../Schemas/DispatchOutbox.js";
 import { checkTechnicianActivation } from "../Utils/technicianActivation.js";
 import { canTransition, normalizeBookingStatus } from "../Utils/bookingStatus.js";
 import { resolveCommissionSnapshot } from "../Utils/commission.js";
-import { paiseToRupees, percentageOf, toPaise, isPayableTotalPaise } from "../Utils/money.js";
+import { paiseToRupees, percentageOf, rupeesToPaise, splitInclusiveGst, toPaise, isPayableTotalPaise } from "../Utils/money.js";
 import { failLegacy } from "../Utils/apiResponse.js";
 import { toBookingCreatedDTO, toBookingCancelledDTO } from "../Utils/socketDTO.js";
 import { buildJobScheduleFields } from "../Utils/jobPayload.js";
+import { coerceTipAmountPaise } from "../Utils/tip.js";
 import { assertCustomerCanBook } from "../Services/strikeService.js";
 import { notifyCustomerOfRebroadcast } from "../Utils/sendReminder.js";
 import {
@@ -310,6 +311,16 @@ export const createBooking = async (req, res) => {
     // tip (optional) passes through 100% to the technician.
     // The client can NEVER influence money fields: authoritative selling price
     // (after catalog discount) is derived server-side from the Service document.
+    const tipResult = coerceTipAmountPaise(req.body || {});
+    if (!tipResult.ok) {
+      return res.status(400).json({
+        success: false,
+        code: "INVALID_TIP",
+        message: tipResult.error,
+        result: {},
+      });
+    }
+
     await refreshGstConfigIfStale();
     const gstConfig = getGstConfig();
     const gstPercentage = gstConfig.gstPercentage;
@@ -320,11 +331,12 @@ export const createBooking = async (req, res) => {
     const snapshot = await resolveCommissionSnapshot({
       booking: {
         servicePricePaise: unitPricePaise,
+        mrpAmountPaise: mrpPaise,
         discountAmountPaise: discountPaise,
         itemType: "service",
       },
       service,
-      tipAmountRupees: toFiniteNumber(req.body?.tipAmount) || 0,
+      tipAmountPaise: tipResult.tipAmountPaise,
       gstPercentage,
       gstConfig,
     });
@@ -568,6 +580,16 @@ export const storeBookingSchedule = async (req, res) => {
     }
 
     // ─── Build immutable financial snapshot + booking doc (server-side) ────
+    const tipResult = coerceTipAmountPaise(req.body || {});
+    if (!tipResult.ok) {
+      return res.status(400).json({
+        success: false,
+        code: "INVALID_TIP",
+        message: tipResult.error,
+        result: {},
+      });
+    }
+
     const poolConfig = schedule.bookingType === "schedule"
       ? await getScheduledPoolConfig()
       : null;
@@ -577,7 +599,7 @@ export const storeBookingSchedule = async (req, res) => {
       service,
       resolvedLocation,
       schedule,
-      tipAmountRupees: toFiniteNumber(req.body?.tipAmount) || 0,
+      tipAmountPaise: tipResult.tipAmountPaise,
       gstPercentage: gstConfig.gstPercentage,
       gstConfig,
       customerId: req.user.userId,
@@ -610,7 +632,7 @@ export const storeBookingSchedule = async (req, res) => {
         latitude: resolvedLocation.latitude,
         longitude: resolvedLocation.longitude,
         faultProblem: faultProblem || null,
-        tipAmount: toFiniteNumber(req.body?.tipAmount) || 0,
+        tipAmountPaise: tipResult.tipAmountPaise,
       },
     });
     if (idempotencyKey) {
@@ -659,6 +681,14 @@ export const storeBookingSchedule = async (req, res) => {
           slotKey: booking.slotKey,
           slotLabel: booking.slotLabel,
           broadcastCount: broadcastResult.count ?? 0,
+          serviceTotalPaise: toPaise(booking.financialSnapshot?.serviceSellingPricePaise),
+          baseAmountPaise: toPaise(booking.financialSnapshot?.baseAmountPaise),
+          gstAmountPaise: toPaise(booking.financialSnapshot?.gstAmountPaise),
+          tipAmountPaise: toPaise(booking.financialSnapshot?.tipAmountPaise),
+          totalAmountPaise: toPaise(booking.financialSnapshot?.totalAmountPaise),
+          priceBreakdown: buildPriceBreakdownFromSnapshot(booking.financialSnapshot || {}, {
+            variant: "customer",
+          }),
         },
       });
     } catch (txError) {
@@ -1076,38 +1106,114 @@ export const getBookingSchedule = async (req, res) => {
    GET BOOKINGS (ROLE BASED)
 ===================================================== */
 
+const attachSnapshotSummary = (target, snap = {}, { variant = "customer" } = {}) => {
+  const totalPaise = toPaise(snap.totalAmountPaise);
+  const basePaise = toPaise(snap.baseAmountPaise);
+  const gstPaise = toPaise(snap.gstAmountPaise);
+  const tipPaise = toPaise(snap.tipAmountPaise ?? 0);
+  const sellingPaise =
+    snap.serviceSellingPricePaise != null && Number(snap.serviceSellingPricePaise) >= 0
+      ? toPaise(snap.serviceSellingPricePaise)
+      : snap.serviceTotalPaise != null && Number(snap.serviceTotalPaise) >= 0
+        ? toPaise(snap.serviceTotalPaise)
+        : basePaise + gstPaise;
+  const discountPaise = toPaise(snap.discountAmountPaise || 0);
+  const mrpPaise =
+    snap.mrpAmountPaise != null && Number(snap.mrpAmountPaise) > 0
+      ? toPaise(snap.mrpAmountPaise)
+      : sellingPaise + discountPaise;
+
+  target.totalAmount = paiseToRupees(totalPaise);
+  target.totalAmountPaise = totalPaise;
+  target.serviceAmount = paiseToRupees(basePaise);
+  target.baseAmountPaise = basePaise;
+  target.serviceTotalPaise = sellingPaise;
+  target.serviceSellingPrice = paiseToRupees(sellingPaise);
+  target.serviceSellingPricePaise = sellingPaise;
+  target.mrpAmount = paiseToRupees(mrpPaise);
+  target.mrpAmountPaise = mrpPaise;
+  target.discountAmount = paiseToRupees(discountPaise);
+  target.gstAmount = paiseToRupees(gstPaise);
+  target.gstAmountPaise = gstPaise;
+  target.gstPercentage = snap.gstPercentage ?? target.gstPercentage ?? 0;
+  target.tipAmount = paiseToRupees(tipPaise);
+  target.tipAmountPaise = tipPaise;
+  target.priceBreakdown = buildPriceBreakdownFromSnapshot(snap || {}, { variant });
+  return target;
+};
+
 // Customers must NEVER see the platform margin or technician earnings.
 // Strip commission/technician-amount fields from a booking before it goes
 // to a Customer (technicians & admins legitimately need them).
 const stripSensitiveFinancials = (booking) => {
   const o = booking.toObject ? booking.toObject() : { ...booking };
+  const hasSnapshotTotal =
+    o.financialSnapshot &&
+    o.financialSnapshot.totalAmountPaise != null &&
+    (o.financialSnapshot.financialSnapshotAt != null ||
+      Number(o.financialSnapshot.totalAmountPaise) > 0);
+
+  let effectiveSnapshot = o.financialSnapshot || null;
+  if (!hasSnapshotTotal) {
+    // Safe fallback for legacy bookings created prior to immutable financialSnapshot.
+    const svc = o.serviceId && typeof o.serviceId === "object" ? o.serviceId : null;
+    const tipPaise = Math.max(toPaise(rupeesToPaise(o.tipAmount || 0)), 0);
+    const gstPct = Number(o.gstPercentage || 0);
+    const mrpPaise = svc
+      ? Math.max(0, Math.round((Number(svc.serviceCost) || 0) * 100))
+      : 0;
+    const svcSellingPaise = svc ? resolveServiceSellingPricePaise(svc) : 0;
+    const legacyBaseOrTotalPaise =
+      Number.isFinite(Number(o.baseAmount)) && Number(o.baseAmount) > 0
+        ? Math.round(Number(o.baseAmount) * 100)
+        : 0;
+    // If legacy baseAmount erroneously stored undiscounted MRP when service has a discount,
+    // prefer the discounted service selling price.
+    const serviceSellingPricePaise =
+      svc && svcSellingPaise > 0 && (legacyBaseOrTotalPaise === 0 || (mrpPaise > svcSellingPaise && legacyBaseOrTotalPaise === mrpPaise))
+        ? svcSellingPaise
+        : legacyBaseOrTotalPaise + Math.max(toPaise(rupeesToPaise(o.gstAmount || 0)), 0);
+    const discountAmountPaise = Math.max(mrpPaise - serviceSellingPricePaise, 0);
+    let baseAmountPaise = serviceSellingPricePaise;
+    let gstAmountPaise = Math.max(toPaise(rupeesToPaise(o.gstAmount || 0)), 0);
+    if (gstAmountPaise === 0 && gstPct > 0 && serviceSellingPricePaise > 0) {
+      const split = splitInclusiveGst(serviceSellingPricePaise, gstPct);
+      baseAmountPaise = split.baseAmountPaise;
+      gstAmountPaise = split.gstAmountPaise;
+    } else if (gstAmountPaise > 0 && baseAmountPaise === serviceSellingPricePaise) {
+      baseAmountPaise = Math.max(0, serviceSellingPricePaise - gstAmountPaise);
+    }
+    const totalAmountPaise = serviceSellingPricePaise + tipPaise;
+    effectiveSnapshot = {
+      mrpAmountPaise: mrpPaise > serviceSellingPricePaise ? mrpPaise : serviceSellingPricePaise,
+      serviceTotalPaise: serviceSellingPricePaise,
+      serviceSellingPricePaise,
+      baseAmountPaise,
+      discountAmountPaise,
+      gstPercentage: gstPct,
+      gstAmountPaise,
+      gstIncluded: true,
+      gstMode: "inclusive_v3",
+      calculationVersion: 3,
+      tipAmountPaise: tipPaise,
+      totalAmountPaise,
+    };
+  }
+
   if (o.financialSnapshot) {
     delete o.financialSnapshot.commissionAmountPaise;
     delete o.financialSnapshot.commissionPercentage;
     delete o.financialSnapshot.commissionRuleSource;
     delete o.financialSnapshot.commissionRuleId;
     delete o.financialSnapshot.commissionOverridden;
-    const totalPaise = o.financialSnapshot.totalAmountPaise;
-    if (Number.isFinite(totalPaise)) {
-      o.totalAmount = paiseToRupees(totalPaise);
-      o.totalAmountPaise = totalPaise;
-    }
-    const basePaise = o.financialSnapshot.baseAmountPaise;
-    if (Number.isFinite(basePaise)) {
-      o.serviceAmount = paiseToRupees(basePaise);
-      o.discountAmount = paiseToRupees(o.financialSnapshot.discountAmountPaise || 0);
-    }
   }
+
   delete o.technicianAmount;
   delete o.technicianAmountPaise;
   delete o.commissionAmount;
   delete o.commissionPercentage;
   delete o.commissionOverridden;
-  // Additive customer-safe breakdown (no commission / technician amounts).
-  o.priceBreakdown = buildPriceBreakdownFromSnapshot(o.financialSnapshot || {}, {
-    variant: "customer",
-  });
-  return o;
+  return attachSnapshotSummary(o, effectiveSnapshot || {}, { variant: "customer" });
 };
 
 export const getBookings = async (req, res) => {
@@ -1138,7 +1244,7 @@ export const getBookings = async (req, res) => {
 
     const bookings = await ServiceBooking.find(filter)
       .populate("customerId", "fname lname mobileNumber email")
-      .populate("serviceId", "serviceName serviceType serviceCost")
+      .populate("serviceId", "serviceName serviceType serviceCost serviceDiscountPercentage discountedPrice sellingPricePaise")
       .populate({
         path: "technicianId",
         select: "userId profileImage workStatus",
@@ -1302,7 +1408,7 @@ export const getCustomerBookings = async (req, res) => {
 
     // 5️⃣ Query Execution & Pagination
     const bookings = await ServiceBooking.find(filter)
-      .populate("serviceId", "serviceName serviceType serviceCost serviceImages description discountedPrice")
+      .populate("serviceId", "serviceName serviceType serviceCost serviceDiscountPercentage discountedPrice sellingPricePaise serviceImages description")
       .populate({
         path: "technicianId",
         select: "userId profileImage workStatus ratingSummary",
@@ -3743,7 +3849,7 @@ export const getOwnerAllBookings = async (req, res) => {
     ] = await Promise.all([
       ServiceBooking.find(query)
         .populate("customerId", "fname lname mobileNumber email")
-        .populate("serviceId", "serviceName serviceType serviceCost durationMinutes")
+        .populate("serviceId", "serviceName serviceType serviceCost serviceDiscountPercentage discountedPrice sellingPricePaise durationMinutes")
         .populate("districtId", "name districtName")
         .populate({
           path: "technicianId",
@@ -3828,7 +3934,7 @@ export const getOwnerBookingById = async (req, res) => {
 
     const booking = await ServiceBooking.findById(id)
       .populate("customerId", "fname lname mobileNumber email")
-      .populate("serviceId", "serviceName serviceType description serviceCost technicianAmount")
+      .populate("serviceId", "serviceName serviceType description serviceCost serviceDiscountPercentage discountedPrice sellingPricePaise technicianAmount")
       .populate({
         path: "technicianId",
         populate: { path: "userId", select: "fname lname mobileNumber" }
@@ -3839,10 +3945,55 @@ export const getOwnerBookingById = async (req, res) => {
       return res.status(404).json({ success: false, message: "Booking not found" });
     }
 
+    const out = booking.toObject ? booking.toObject() : { ...booking };
+    const snap = out.financialSnapshot || {};
+    const hasSnapTotal =
+      snap.totalAmountPaise != null &&
+      (snap.financialSnapshotAt != null || Number(snap.totalAmountPaise) > 0);
+    if (hasSnapTotal) {
+      attachSnapshotSummary(out, snap, { variant: "admin" });
+    }
+
     return res.status(200).json({
       success: true,
       message: "Booking details fetched successfully",
-      result: booking,
+      result: out,
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/* =====================================================
+   GET BOOKING BY ID (CUSTOMER - ISOLATED)
+===================================================== */
+export const getCustomerBookingById = async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (req.user?.role !== "Customer") {
+      return res.status(403).json({ success: false, message: "Customer access only" });
+    }
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ success: false, message: "Invalid booking ID" });
+    }
+
+    const booking = await ServiceBooking.findOne({ _id: id, customerId: req.user.userId })
+      .populate("serviceId", "serviceName serviceType description serviceCost serviceDiscountPercentage discountedPrice sellingPricePaise serviceImages")
+      .populate({
+        path: "technicianId",
+        select: "userId profileImage workStatus ratingSummary",
+        populate: { path: "userId", select: "fname lname mobileNumber" },
+      })
+      .populate("addressId");
+
+    if (!booking) {
+      return res.status(404).json({ success: false, message: "Booking not found" });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Booking details fetched successfully",
+      result: stripSensitiveFinancials(booking),
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });

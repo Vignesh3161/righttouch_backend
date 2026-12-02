@@ -7,20 +7,22 @@ import Service from "../Schemas/Service.js";
 import Payment from "../Schemas/Payment.js";
 import { resolveServiceSellingPricePaise } from "../Utils/priceBreakdown.js";
 import { resolveCommissionSnapshot } from "../Utils/commission.js";
-import { getGstPercentage, refreshGstConfigIfStale } from "../Utils/gstConfig.js";
+import { getGstConfig, refreshGstConfigIfStale } from "../Utils/gstConfig.js";
 import { paiseToRupees } from "../Utils/money.js";
 
 const isDryRun = process.argv.includes("--dry-run");
 
 async function run() {
-  console.log(`Starting backfill for unpaid booking discount snapshots... (Dry Run: ${isDryRun})`);
+  console.log(`Starting backfill for unpaid booking discount & GST snapshots... (Dry Run: ${isDryRun})`);
   await mongoose.connect(process.env.MONGO_URI);
   console.log("Connected to MongoDB.");
 
   await refreshGstConfigIfStale();
-  const gstPercentage = getGstPercentage();
+  const gstConfig = getGstConfig();
+  const gstPercentage = gstConfig.gstPercentage;
+  console.log(`Live GST config: model=${gstConfig.gstModel}, gstPercentage=${gstPercentage}%`);
 
-  // Find all unpaid bookings
+  // Find all unpaid bookings linked to a service
   const bookings = await ServiceBooking.find({
     paymentStatus: "pending",
     serviceId: { $ne: null },
@@ -34,30 +36,42 @@ async function run() {
     const service = await Service.findById(booking.serviceId);
     if (!service) continue;
 
-    const mrpPaise = Math.round((Number(service.serviceCost) || 0) * 100);
+    const mrpPaise = Math.max(0, Math.round((Number(service.serviceCost) || 0) * 100));
     const unitPricePaise = resolveServiceSellingPricePaise(service);
     const discountPaise = Math.max(mrpPaise - unitPricePaise, 0);
 
-    // Only update if service has a discount and booking didn't have the discount applied
-    const currentDiscountPaise = booking.financialSnapshot?.discountAmountPaise || 0;
-    const currentTotalPaise = booking.financialSnapshot?.totalAmountPaise || 0;
+    const snap = booking.financialSnapshot || {};
+    const currentDiscountPaise = snap.discountAmountPaise || 0;
+    const currentTipPaise = snap.tipAmountPaise ?? Math.max(0, Math.round((Number(booking.tipAmount) || 0) * 100));
+    const currentTotalPaise = snap.totalAmountPaise || 0;
+    const currentSellingPaise =
+      snap.serviceSellingPricePaise != null && Number(snap.serviceSellingPricePaise) > 0
+        ? Number(snap.serviceSellingPricePaise)
+        : Math.max(0, currentTotalPaise - currentTipPaise);
 
-    if (discountPaise > 0 && (currentDiscountPaise === 0 || currentTotalPaise === mrpPaise)) {
+    const missingDiscount = discountPaise > 0 && (currentDiscountPaise !== discountPaise || currentSellingPaise >= mrpPaise);
+    const staleGst = Number(snap.gstPercentage ?? booking.gstPercentage ?? 0) !== Number(gstPercentage);
+    const missingSnapshotMetadata = !snap.mrpAmountPaise || !snap.serviceSellingPricePaise;
+
+    if (missingDiscount || staleGst || missingSnapshotMetadata) {
       const newSnapshot = await resolveCommissionSnapshot({
         booking: {
           servicePricePaise: unitPricePaise,
+          mrpAmountPaise: mrpPaise,
           discountAmountPaise: discountPaise,
           itemType: "service",
         },
         service,
-        tipAmountRupees: booking.tipAmount || 0,
+        tipAmountPaise: currentTipPaise,
+        tipAmountRupees: paiseToRupees(currentTipPaise),
         gstPercentage,
+        gstConfig,
       });
 
       console.log(`\nUpdating Booking ${booking._id}:`);
       console.log(`  Service: "${service.serviceName}" (MRP: ₹${service.serviceCost}, Disc: ${service.serviceDiscountPercentage}%)`);
-      console.log(`  Before: totalAmount = ₹${paiseToRupees(currentTotalPaise)}, discount = ₹${paiseToRupees(currentDiscountPaise)}, version = ${booking.financialSnapshot?.calculationVersion}`);
-      console.log(`  After:  totalAmount = ₹${paiseToRupees(newSnapshot.totalAmountPaise)}, discount = ₹${paiseToRupees(newSnapshot.discountAmountPaise)}, version = ${newSnapshot.calculationVersion}`);
+      console.log(`  Before: total=₹${paiseToRupees(currentTotalPaise)}, selling=₹${paiseToRupees(currentSellingPaise)}, disc=₹${paiseToRupees(currentDiscountPaise)}, gst=${snap.gstPercentage ?? booking.gstPercentage ?? 0}%`);
+      console.log(`  After:  total=₹${paiseToRupees(newSnapshot.totalAmountPaise)}, selling=₹${paiseToRupees(newSnapshot.serviceSellingPricePaise)}, base=₹${paiseToRupees(newSnapshot.baseAmountPaise)}, gstAmt=₹${paiseToRupees(newSnapshot.gstAmountPaise)} (${newSnapshot.gstPercentage}%), disc=₹${paiseToRupees(newSnapshot.discountAmountPaise)}`);
 
       if (!isDryRun) {
         await ServiceBooking.updateOne(
@@ -71,11 +85,11 @@ async function run() {
               technicianAmount: paiseToRupees(newSnapshot.technicianAmountPaise),
               gstPercentage: newSnapshot.gstPercentage,
               gstAmount: paiseToRupees(newSnapshot.gstAmountPaise),
+              tipAmount: paiseToRupees(newSnapshot.tipAmountPaise),
             },
           }
         );
 
-        // Also update any pending Payment record to prevent snapshot mismatch
         await Payment.updateMany(
           { bookingId: booking._id, status: { $ne: "success" } },
           {

@@ -204,6 +204,7 @@ export const buildServiceBookingDoc = async ({
   const snapshot = await resolveCommissionSnapshot({
     booking: {
       servicePricePaise: inclusivePricePaise,
+      mrpAmountPaise: mrpPaise,
       discountAmountPaise: discountPaise,
       itemType: "service",
     },

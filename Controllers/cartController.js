@@ -43,7 +43,7 @@ import {
     serializeServiceForRole,
 } from "../Utils/priceBreakdown.js";
 
-const formatCartItemWithBreakdown = ({ cartItem, service = null, gstPercentage = 0 }) => {
+const formatCartItemWithBreakdown = ({ cartItem, service = null, gstPercentage = null, gstConfig = null }) => {
     const raw = cartItem?.toObject ? cartItem.toObject() : { ...(cartItem || {}) };
     const resolvedService =
         service && typeof service === "object" && service._id
@@ -52,11 +52,17 @@ const formatCartItemWithBreakdown = ({ cartItem, service = null, gstPercentage =
                 ? raw.itemId
                 : null;
     const safeItem = resolvedService ? serializeServiceForRole(resolvedService, "Customer") : null;
+    const resolvedConfig = gstConfig || getGstConfig();
+    const resolvedGstPercentage =
+        gstPercentage !== undefined && gstPercentage !== null
+            ? gstPercentage
+            : resolvedConfig.gstPercentage;
     const priceBreakdown = buildCartLinePriceBreakdown({
         service: resolvedService || {},
         quantity: raw.quantity || 1,
         tipAmountPaise: sanitizeTipPaise(raw.tipAmountPaise),
-        gstPercentage,
+        gstPercentage: resolvedGstPercentage,
+        gstConfig: resolvedConfig,
     });
     return {
         ...raw,
@@ -212,10 +218,12 @@ export const addToCart = async (req, res) => {
             });
         }
 
-        const cartUpdate = { $inc: { quantity } };
-        if (tipResult.provided) {
-            cartUpdate.$set = { tipAmountPaise: tipResult.tipAmountPaise };
-        }
+        const cartUpdate = {
+            $inc: { quantity },
+            $set: {
+                tipAmountPaise: tipResult.provided ? tipResult.tipAmountPaise : 0,
+            },
+        };
 
         // 🚀 OPTIMIZED: One-step add/update with detailed population
         const cartItem = await Cart.findOneAndUpdate(
@@ -241,8 +249,12 @@ export const addToCart = async (req, res) => {
         }
 
         await refreshGstConfigIfStale();
-        const gstPercentage = getGstPercentage();
-        const formatted = formatCartItemWithBreakdown({ cartItem, gstPercentage });
+        const gstConfig = getGstConfig();
+        const formatted = formatCartItemWithBreakdown({
+            cartItem,
+            gstPercentage: gstConfig.gstPercentage,
+            gstConfig,
+        });
 
         res.status(200).json({
             success: true,
@@ -274,7 +286,8 @@ export const getMyCart = async (req, res) => {
         // Product carts are disabled: the cart is service-only.
         const cartItems = await Cart.find({ customerId, itemType: "service" }).lean();
         await refreshGstConfigIfStale();
-        const gstPercentage = getGstPercentage();
+        const gstConfig = getGstConfig();
+        const gstPercentage = gstConfig.gstPercentage;
 
         if (!cartItems.length) {
             const emptySummary = aggregatePriceBreakdowns([]);
@@ -298,6 +311,7 @@ export const getMyCart = async (req, res) => {
                 cartItem,
                 service: itemMap[cartItem.itemId.toString()] || null,
                 gstPercentage,
+                gstConfig,
             })
         );
         const summary = aggregatePriceBreakdowns(result.map((item) => item.priceBreakdown));
@@ -370,8 +384,12 @@ export const updateCartItem = async (req, res) => {
         }
 
         await refreshGstConfigIfStale();
-        const gstPercentage = getGstPercentage();
-        const formatted = formatCartItemWithBreakdown({ cartItem, gstPercentage });
+        const gstConfig = getGstConfig();
+        const formatted = formatCartItemWithBreakdown({
+            cartItem,
+            gstPercentage: gstConfig.gstPercentage,
+            gstConfig,
+        });
 
         res.status(200).json({
             success: true,
@@ -419,8 +437,12 @@ export const getCartById = async (req, res) => {
         await cartItem.populate({ path: "itemId", model: "Service" });
 
         await refreshGstConfigIfStale();
-        const gstPercentage = getGstPercentage();
-        const formatted = formatCartItemWithBreakdown({ cartItem, gstPercentage });
+        const gstConfig = getGstConfig();
+        const formatted = formatCartItemWithBreakdown({
+            cartItem,
+            gstPercentage: gstConfig.gstPercentage,
+            gstConfig,
+        });
 
         res.status(200).json({
             success: true,
@@ -580,8 +602,12 @@ export const updateCartById = async (req, res) => {
         }
 
         await refreshGstConfigIfStale();
-        const gstPercentage = getGstPercentage();
-        const formatted = formatCartItemWithBreakdown({ cartItem, gstPercentage });
+        const gstConfig = getGstConfig();
+        const formatted = formatCartItemWithBreakdown({
+            cartItem,
+            gstPercentage: gstConfig.gstPercentage,
+            gstConfig,
+        });
 
         res.status(200).json({
             success: true,
@@ -683,7 +709,7 @@ export const setCartItemSchedule = async (req, res) => {
     try {
         ensureCustomer(req);
         await refreshSlotConfigIfStale();
-        const { itemId, scheduledDate, bookingDate, scheduledTime, timeSlot, scheduledAt, faultProblem } = req.body;
+        const { itemId, scheduledDate, bookingDate, scheduledTime, timeSlot, scheduledAt, faultProblem, bookingType, clearSchedule } = req.body;
         const itemType = req.body.itemType || "service"; // Default to service
         const customerId = req.user.userId;
 
@@ -709,9 +735,13 @@ export const setCartItemSchedule = async (req, res) => {
             });
         }
 
-        const effectiveDate = scheduledDate || bookingDate;
-        const rawTime = scheduledTime || timeSlot;
-        const parsedTime = parseTimeString(rawTime);
+        const isResetToInstant =
+            clearSchedule === true ||
+            (typeof bookingType === "string" && bookingType.trim().toLowerCase() === "instant");
+
+        const effectiveDate = isResetToInstant ? null : (scheduledDate || bookingDate);
+        const rawTime = isResetToInstant ? null : (scheduledTime || timeSlot);
+        const parsedTime = isResetToInstant ? null : parseTimeString(rawTime);
 
         // ─── Resolve Time (timezone-safe, same utility as GET /slots) ──────
         let finalScheduledAt = null;
@@ -736,24 +766,35 @@ export const setCartItemSchedule = async (req, res) => {
             const local = formatBusinessTime24h(finalScheduledAt);
             scheduledDateLocal = localDateInBusinessTimezone(finalScheduledAt);
             scheduledTimeLocal = `${local.hours}:${local.minutes}`;
-        } else if (scheduledAt) {
+        } else if (!isResetToInstant && scheduledAt) {
             finalScheduledAt = new Date(scheduledAt);
         }
 
         // If neither time provided, and we're not just clearing it, error
-        if (!finalScheduledAt && (effectiveDate || rawTime || scheduledAt)) {
+        if (!isResetToInstant && !finalScheduledAt && (effectiveDate || rawTime || scheduledAt)) {
             return res.status(400).json({ success: false, message: "Invalid date/time format provided", result: {} });
         }
 
 
         const updateData = {};
-        if (finalScheduledAt) {
+        if (isResetToInstant) {
+            updateData.scheduledAt = null;
+            updateData.scheduledDate = null;
+            updateData.scheduledTime = null;
+            updateData.timezone = null;
+        } else if (finalScheduledAt) {
             updateData.scheduledAt = finalScheduledAt;
             updateData.scheduledDate = scheduledDateLocal || effectiveDate;
             updateData.scheduledTime = scheduledTimeLocal || parsedTime;
             updateData.timezone = timezone;
         }
-        if (faultProblem !== undefined) updateData.faultProblem = faultProblem;
+        if (faultProblem !== undefined) {
+            if (faultProblem === null) {
+                updateData.faultProblem = null;
+            } else if (typeof faultProblem === "string") {
+                updateData.faultProblem = faultProblem.trim() || null;
+            }
+        }
         if (tipResult.provided) updateData.tipAmountPaise = tipResult.tipAmountPaise;
 
         if (Object.keys(updateData).length === 0) {
@@ -798,12 +839,21 @@ export const setCartItemSchedule = async (req, res) => {
         }
 
         await refreshGstConfigIfStale();
-        const gstPercentage = getGstPercentage();
+        const gstConfig = getGstConfig();
+        const formatted = formatCartItemWithBreakdown({
+            cartItem,
+            gstPercentage: gstConfig.gstPercentage,
+            gstConfig,
+        });
 
         res.status(200).json({
             success: true,
             message: "Schedule updated",
-            result: formatCartItemWithBreakdown({ cartItem, gstPercentage }),
+            result: formatted,
+            meta: {
+                summary: formatted.priceBreakdown,
+                split: formatted.split,
+            },
         });
     } catch (error) {
         if (res.headersSent) return;
@@ -1089,6 +1139,23 @@ export const checkout = async (req, res) => {
         const cartItems = await Cart.find({ customerId, itemType: "service" }).session(session);
 
         if (cartItems.length === 0) {
+            const rawExplicitKey =
+                req?.get?.("Idempotency-Key") ??
+                req?.headers?.["idempotency-key"] ??
+                req?.body?.idempotencyKey ??
+                null;
+            if (rawExplicitKey !== null && rawExplicitKey !== undefined && String(rawExplicitKey).trim()) {
+                const prefix = `cart-checkout:${customerId}:${String(rawExplicitKey).trim()}:`;
+                const escaped = prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+                const existingReplay = await ServiceBooking.find({
+                    customerId,
+                    idempotencyKey: { $regex: `^${escaped}` },
+                }).session(session);
+                if (existingReplay.length > 0) {
+                    await session.abortTransaction();
+                    return buildCheckoutReplay(res, existingReplay);
+                }
+            }
             await session.abortTransaction();
             return res.status(400).json({
                 success: false,
@@ -1184,10 +1251,56 @@ export const checkout = async (req, res) => {
             });
         }
 
+        const checkoutTipResult = coerceTipAmountPaise(req.body || {});
+        if (!checkoutTipResult.ok) {
+            await session.abortTransaction();
+            return res.status(400).json({
+                success: false,
+                code: "INVALID_TIP",
+                message: checkoutTipResult.error,
+                result: {},
+            });
+        }
+
+        const cartTipSumPaise = validServiceItems.reduce(
+            (sum, item) => sum + sanitizeTipPaise(item?.tipAmountPaise),
+            0
+        );
+        if (
+            cartTipSumPaise > 0 &&
+            checkoutTipResult.provided &&
+            checkoutTipResult.tipAmountPaise > 0 &&
+            cartTipSumPaise !== checkoutTipResult.tipAmountPaise
+        ) {
+            await session.abortTransaction();
+            return res.status(400).json({
+                success: false,
+                code: "CONFLICTING_TIP",
+                message: `Conflicting tip values: cart lines store ${cartTipSumPaise} paise while checkout body passed ${checkoutTipResult.tipAmountPaise} paise.`,
+                result: {},
+            });
+        }
+
+        // Multi-service policy: per-line tipAmountPaise is authoritative when present;
+        // an explicit cart-level fallback tip attaches strictly ONCE to index === 0
+        // when all cart lines currently carry 0 tip (never duplicated across lines).
+        const effectiveTipPaiseFor = (cartItem, index) => {
+            if (cartTipSumPaise > 0) return sanitizeTipPaise(cartItem?.tipAmountPaise);
+            if (index === 0 && checkoutTipResult.provided && checkoutTipResult.tipAmountPaise > 0) {
+                return checkoutTipResult.tipAmountPaise;
+            }
+            return 0;
+        };
+
         const effectiveScheduleFor = (cartItem) =>
             resolveCartItemSchedule(cartItem, { now, fallbackSchedule });
+        const faultProblemFor = (cartItem) =>
+            typeof cartItem?.faultProblem === "string" && cartItem.faultProblem.trim()
+                ? cartItem.faultProblem.trim()
+                : null;
 
-        for (const cartItem of validServiceItems) {
+        for (let index = 0; index < validServiceItems.length; index += 1) {
+            const cartItem = validServiceItems[index];
             const effectiveSchedule = effectiveScheduleFor(cartItem);
             if (effectiveSchedule.error) {
                 await session.abortTransaction();
@@ -1215,8 +1328,9 @@ export const checkout = async (req, res) => {
                             cartItem.scheduledDate || effectiveSchedule.scheduledDateLocal || null,
                         scheduledTime:
                             cartItem.scheduledTime || effectiveSchedule.scheduledTimeLocal || null,
+                        faultProblem: faultProblemFor(cartItem),
                         quantity: cartItem.quantity || 1,
-                        tipAmountPaise: sanitizeTipPaise(cartItem?.tipAmountPaise),
+                        tipAmountPaise: effectiveTipPaiseFor(cartItem, index),
                         addressId: resolvedLocation.addressId
                             ? String(resolvedLocation.addressId)
                             : null,
@@ -1262,7 +1376,8 @@ export const checkout = async (req, res) => {
         const liveServiceDocs = await Service.find({ _id: { $in: liveServiceIds } }).session(session);
         const liveServiceMap = new Map(liveServiceDocs.map((s) => [String(s._id), s]));
         const recomputedBreakdowns = [];
-        for (const cartItem of validServiceItems) {
+        for (let index = 0; index < validServiceItems.length; index += 1) {
+            const cartItem = validServiceItems[index];
             const svc = liveServiceMap.get(String(cartItem.itemId));
             if (!svc || !svc.isActive) {
                 await session.abortTransaction();
@@ -1276,8 +1391,9 @@ export const checkout = async (req, res) => {
                 buildCartLinePriceBreakdown({
                     service: svc,
                     quantity: cartItem.quantity || 1,
-                    tipAmountPaise: sanitizeTipPaise(cartItem?.tipAmountPaise),
+                    tipAmountPaise: effectiveTipPaiseFor(cartItem, index),
                     gstPercentage,
+                    gstConfig,
                 })
             );
         }
@@ -1354,7 +1470,8 @@ export const checkout = async (req, res) => {
                 service,
                 resolvedLocation,
                 schedule,
-                tipAmountPaise: sanitizeTipPaise(cartItem?.tipAmountPaise),
+                faultProblem: faultProblemFor(cartItem),
+                tipAmountPaise: effectiveTipPaiseFor(cartItem, index),
                 gstPercentage,
                 gstConfig,
                 customerId,

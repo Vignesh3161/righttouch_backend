@@ -1,26 +1,27 @@
 import bcrypt from "bcryptjs";
 import mongoose from "mongoose";
 import User from "../Schemas/User.js";
+import OperationalCity from "../Schemas/OperationalCity.js";
 import { normalizeIndianMobile } from "../Utils/phoneValidation.js";
 import { writeAuditLog } from "../Utils/audit.js";
+import {
+  ADMIN_MODULES,
+  OWNER_ONLY_MODULES,
+  buildFullDistrictAdminPermissions,
+  countEnabledModules,
+  normalizeAdminPermissions,
+} from "../Utils/adminAccessCatalog.js";
 
 /**
- * Privileged user provisioning (Owner-only).
+ * Privileged user provisioning & access governance (Owner-only).
  *
  * Owner/Admin accounts cannot self-register through the public auth flows.
- * This service is the trusted replacement: only an authenticated Owner may
- * create another Admin/Owner or change an existing privileged user's role.
- *
- * Safety properties:
- *  - The target role is limited to the Admin/Owner allowlist.
- *  - Mobile numbers are normalized with the shared Indian mobile validator.
- *  - Passwords are bcrypt-hashed and never returned or logged.
- *  - Role changes bump tokenVersion so previously issued JWTs are revoked.
- *  - The last active Owner cannot be demoted.
- *  - Every create/role-change is written to AuditLog.
+ * Only an authenticated Owner may create another Admin/Owner, assign
+ * districts and screen/action permissions, or change an existing user's role.
  */
 
 const PRIVILEGED_ROLES = ["Admin", "Owner"];
+const ALLOWED_ACCOUNT_STATUSES = ["Active", "Inactive", "Blocked"];
 const PASSWORD_MIN_LENGTH = 8;
 const PASSWORD_MAX_LENGTH = 128;
 const NAME_MAX_LENGTH = 80;
@@ -91,9 +92,97 @@ const normalizeOptionalEmail = (value) => {
   return normalized;
 };
 
+const validateAssignedDistricts = async (rawDistricts, { required = true } = {}) => {
+  if (rawDistricts === undefined) {
+    if (required) {
+      throw createError(
+        "At least one operational district must be assigned to an Admin account.",
+        400,
+        "DISTRICT_ASSIGNMENT_REQUIRED",
+        { required: ["assignedDistricts"] }
+      );
+    }
+    return undefined;
+  }
+
+  if (!Array.isArray(rawDistricts)) {
+    throw createError("assignedDistricts must be an array of district IDs", 400, "VALIDATION_ERROR");
+  }
+
+  const uniqueIds = Array.from(
+    new Set(rawDistricts.map((d) => String(d?._id || d || "").trim()).filter(Boolean))
+  );
+
+  if (required && uniqueIds.length === 0) {
+    throw createError(
+      "At least one operational district must be assigned to an Admin account.",
+      400,
+      "DISTRICT_ASSIGNMENT_REQUIRED",
+      { required: ["assignedDistricts"] }
+    );
+  }
+
+  const invalidId = uniqueIds.find((id) => !mongoose.Types.ObjectId.isValid(id));
+  if (invalidId) {
+    throw createError(`Invalid district ID: ${invalidId}`, 400, "INVALID_DISTRICT_ID");
+  }
+
+  if (uniqueIds.length > 0) {
+    const found = await OperationalCity.find({ _id: { $in: uniqueIds } })
+      .select("_id")
+      .lean();
+    const foundSet = new Set(found.map((d) => String(d._id)));
+    const missing = uniqueIds.filter((id) => !foundSet.has(id));
+    if (missing.length > 0) {
+      throw createError(
+        "One or more assigned districts were not found.",
+        404,
+        "DISTRICT_NOT_FOUND",
+        { missing }
+      );
+    }
+  }
+
+  return uniqueIds.map((id) => new mongoose.Types.ObjectId(id));
+};
+
+const validateAdminPermissionsInput = (rawPerms, { defaultToFull = false } = {}) => {
+  if (rawPerms === undefined || rawPerms === null) {
+    if (defaultToFull) return buildFullDistrictAdminPermissions();
+    return undefined;
+  }
+
+  const normalized = normalizeAdminPermissions(rawPerms);
+  if (countEnabledModules(normalized) < 1) {
+    throw createError(
+      "At least one screen permission must be enabled for an Admin account.",
+      400,
+      "SCREEN_PERMISSIONS_REQUIRED",
+      { required: ["adminPermissions"] }
+    );
+  }
+  return normalized;
+};
+
+const serializeDistrictRef = (d) => {
+  if (!d) return null;
+  if (typeof d === "string" || d instanceof mongoose.Types.ObjectId) {
+    return { _id: String(d) };
+  }
+  return {
+    _id: String(d._id),
+    name: d.name || "",
+    city: d.city || "",
+    state: d.state || "",
+    active: d.active !== false,
+  };
+};
+
 const serializeUser = (user) => {
   if (!user) return null;
   const doc = typeof user.toObject === "function" ? user.toObject() : user;
+  const isOwner = String(doc.role || "").toLowerCase() === "owner";
+
   return {
     _id: doc._id,
     fname: doc.fname || "",
@@ -104,6 +193,15 @@ const serializeUser = (user) => {
     status: doc.status,
     createdAt: doc.createdAt || null,
     lastLoginAt: doc.lastLoginAt || null,
+    assignedDistricts: isOwner
+      ? []
+      : (Array.isArray(doc.assignedDistricts)
+          ? doc.assignedDistricts.map(serializeDistrictRef).filter(Boolean)
+          : []),
+    adminPermissions: isOwner
+      ? null
+      : normalizeAdminPermissions(doc.adminPermissions),
+    isUnrestricted: isOwner,
   };
 };
 
@@ -132,6 +230,18 @@ const assertPassword = (password) => {
 const isDuplicateKeyError = (err) => err?.code === 11000;
 
 /**
+ * Return the canonical Admin RBAC catalog for Owner UI screens.
+ */
+export const getAdminAccessCatalog = ({ actor }) => {
+  assertOwnerActor(actor);
+  return {
+    modules: Object.values(ADMIN_MODULES),
+    ownerOnlyModules: OWNER_ONLY_MODULES,
+    fullDistrictPreset: buildFullDistrictAdminPermissions(),
+  };
+};
+
+/**
  * List the current Owner/Admin team (sanitized — no password/token fields).
  */
 export const listPrivilegedUsers = async ({ actor }) => {
@@ -141,7 +251,10 @@ export const listPrivilegedUsers = async ({ actor }) => {
     role: { $in: PRIVILEGED_ROLES },
     status: { $ne: "Deleted" },
   })
-    .select("_id fname lname mobileNumber email role status createdAt lastLoginAt")
+    .select(
+      "_id fname lname mobileNumber email role status createdAt lastLoginAt assignedDistricts adminPermissions"
+    )
+    .populate("assignedDistricts", "_id name city state active")
     .sort({ createdAt: 1 })
     .lean();
 
@@ -150,7 +263,7 @@ export const listPrivilegedUsers = async ({ actor }) => {
 
 /**
  * Create an Admin or Owner account with a password.
- * Owner actors only.
+ * Owner actors only. Admin accounts require assignedDistricts and screen permissions.
  */
 export const createPrivilegedUser = async ({ actor, body = {} }) => {
   assertOwnerActor(actor);
@@ -173,6 +286,17 @@ export const createPrivilegedUser = async ({ actor, body = {} }) => {
   const fname = normalizeName(body.fname, "fname");
   const lname = normalizeName(body.lname, "lname");
   const email = normalizeOptionalEmail(body.email);
+
+  let assignedDistricts = [];
+  let adminPermissions = null;
+  if (role === "Admin") {
+    assignedDistricts = await validateAssignedDistricts(body.assignedDistricts, {
+      required: true,
+    });
+    adminPermissions = validateAdminPermissionsInput(body.adminPermissions, {
+      defaultToFull: true,
+    });
+  }
 
   const existingUser = await User.findOne({ mobileNumber })
     .select("_id role status")
@@ -211,6 +335,8 @@ export const createPrivilegedUser = async ({ actor, body = {} }) => {
       lname,
       email,
       status: "Active",
+      assignedDistricts,
+      adminPermissions,
     });
   } catch (err) {
     if (isDuplicateKeyError(err)) {
@@ -226,6 +352,13 @@ export const createPrivilegedUser = async ({ actor, body = {} }) => {
     throw err;
   }
 
+  const populatedUser = await User.findById(user._id)
+    .select(
+      "_id fname lname mobileNumber email role status createdAt lastLoginAt assignedDistricts adminPermissions"
+    )
+    .populate("assignedDistricts", "_id name city state active")
+    .lean();
+
   await writeAuditLog({
     actor: actor?.userId || actor?._id || null,
     actorRole: actor?.role || "Owner",
@@ -239,18 +372,173 @@ export const createPrivilegedUser = async ({ actor, body = {} }) => {
       lname: user.lname || "",
       email: user.email || "",
       status: user.status,
+      assignedDistricts: assignedDistricts.map(String),
+      adminPermissions,
     },
     reason: "Owner created a privileged user",
   });
 
-  return serializeUser(user);
+  return serializeUser(populatedUser || user);
+};
+
+/**
+ * Update an Admin's assigned districts, screen/action permissions, or status.
+ * Owner actors only.
+ */
+export const updatePrivilegedUserAccess = async ({
+  actor,
+  targetUserId,
+  assignedDistricts,
+  adminPermissions,
+  status,
+  reason,
+}) => {
+  assertOwnerActor(actor);
+
+  if (!mongoose.Types.ObjectId.isValid(targetUserId)) {
+    throw createError("Invalid user id", 400, "VALIDATION_ERROR");
+  }
+
+  const targetUser = await User.findById(targetUserId).select(
+    "_id fname lname mobileNumber email role status tokenVersion assignedDistricts adminPermissions"
+  );
+
+  if (!targetUser || targetUser.status === "Deleted") {
+    throw createError("User not found", 404, "USER_NOT_FOUND");
+  }
+
+  if (!PRIVILEGED_ROLES.includes(targetUser.role)) {
+    throw createError(
+      "Only Admin or Owner accounts can be managed here",
+      400,
+      "TARGET_NOT_PRIVILEGED"
+    );
+  }
+
+  const before = {
+    status: targetUser.status,
+    assignedDistricts: (targetUser.assignedDistricts || []).map(String),
+    adminPermissions: targetUser.adminPermissions || null,
+  };
+
+  let shouldRevokeSessions = false;
+
+  if (status !== undefined) {
+    if (!ALLOWED_ACCOUNT_STATUSES.includes(status)) {
+      throw createError(
+        `Invalid status. Allowed: ${ALLOWED_ACCOUNT_STATUSES.join(", ")}`,
+        400,
+        "VALIDATION_ERROR"
+      );
+    }
+
+    if (
+      targetUser.role === "Owner" &&
+      targetUser.status === "Active" &&
+      status !== "Active"
+    ) {
+      const otherActiveOwners = await User.countDocuments({
+        _id: { $ne: targetUser._id },
+        role: "Owner",
+        status: "Active",
+      });
+      if (otherActiveOwners < 1) {
+        throw createError(
+          "Cannot deactivate or block the last active Owner.",
+          409,
+          "LAST_ACTIVE_OWNER"
+        );
+      }
+    }
+
+    if (targetUser.status !== status) {
+      targetUser.status = status;
+      if (status !== "Active") {
+        shouldRevokeSessions = true;
+      }
+    }
+  }
+
+  if (targetUser.role === "Owner") {
+    if (assignedDistricts !== undefined || adminPermissions !== undefined) {
+      throw createError(
+        "Owner accounts have unrestricted global access and cannot be limited by district or screen permissions.",
+        400,
+        "OWNER_UNRESTRICTED"
+      );
+    }
+  } else {
+    if (assignedDistricts !== undefined) {
+      targetUser.assignedDistricts = await validateAssignedDistricts(assignedDistricts, {
+        required: true,
+      });
+    }
+    if (adminPermissions !== undefined) {
+      targetUser.adminPermissions = validateAdminPermissionsInput(adminPermissions, {
+        defaultToFull: false,
+      });
+      targetUser.markModified("adminPermissions");
+    }
+
+    if (
+      !Array.isArray(targetUser.assignedDistricts) ||
+      targetUser.assignedDistricts.length === 0
+    ) {
+      throw createError(
+        "At least one operational district must be assigned to an Admin account.",
+        400,
+        "DISTRICT_ASSIGNMENT_REQUIRED"
+      );
+    }
+  }
+
+  if (shouldRevokeSessions) {
+    targetUser.tokenVersion = (Number(targetUser.tokenVersion) || 0) + 1;
+  }
+
+  await targetUser.save();
+
+  const populated = await User.findById(targetUser._id)
+    .select(
+      "_id fname lname mobileNumber email role status createdAt lastLoginAt assignedDistricts adminPermissions"
+    )
+    .populate("assignedDistricts", "_id name city state active")
+    .lean();
+
+  await writeAuditLog({
+    actor: actor?.userId || actor?._id || null,
+    actorRole: actor?.role || "Owner",
+    action: "ADMIN_ACCESS_UPDATED",
+    targetType: "User",
+    targetId: targetUser._id,
+    before,
+    after: {
+      status: targetUser.status,
+      assignedDistricts: (targetUser.assignedDistricts || []).map(String),
+      adminPermissions: targetUser.adminPermissions || null,
+    },
+    reason:
+      typeof reason === "string" && reason.trim()
+        ? reason.trim().slice(0, 500)
+        : "Owner updated Admin district/screen access",
+    metadata: { sessionsRevoked: shouldRevokeSessions },
+  });
+
+  return serializeUser(populated || targetUser);
 };
 
 /**
  * Change an existing privileged user's role (Admin <-> Owner).
  * Owner actors only. Demoting the last active Owner is blocked.
  */
-export const changeUserRole = async ({ actor, targetUserId, role, reason }) => {
+export const changeUserRole = async ({
+  actor,
+  targetUserId,
+  role,
+  reason,
+  assignedDistricts,
+  adminPermissions,
+}) => {
   assertOwnerActor(actor);
 
   if (!mongoose.Types.ObjectId.isValid(targetUserId)) {
@@ -260,7 +548,7 @@ export const changeUserRole = async ({ actor, targetUserId, role, reason }) => {
   const newRole = normalizePrivilegedRole(role);
 
   const targetUser = await User.findById(targetUserId).select(
-    "_id fname lname mobileNumber email role status tokenVersion"
+    "_id fname lname mobileNumber email role status tokenVersion assignedDistricts adminPermissions"
   );
 
   if (!targetUser || targetUser.status === "Deleted") {
@@ -307,11 +595,39 @@ export const changeUserRole = async ({ actor, targetUserId, role, reason }) => {
     }
   }
 
+  if (newRole === "Owner") {
+    targetUser.assignedDistricts = [];
+    targetUser.adminPermissions = null;
+  } else {
+    const resolvedDistricts =
+      assignedDistricts !== undefined
+        ? await validateAssignedDistricts(assignedDistricts, { required: true })
+        : Array.isArray(targetUser.assignedDistricts) && targetUser.assignedDistricts.length > 0
+        ? targetUser.assignedDistricts
+        : await validateAssignedDistricts(undefined, { required: true });
+
+    targetUser.assignedDistricts = resolvedDistricts;
+    targetUser.adminPermissions =
+      adminPermissions !== undefined
+        ? validateAdminPermissionsInput(adminPermissions, { defaultToFull: true })
+        : targetUser.adminPermissions
+        ? normalizeAdminPermissions(targetUser.adminPermissions)
+        : buildFullDistrictAdminPermissions();
+    targetUser.markModified("adminPermissions");
+  }
+
   targetUser.role = newRole;
   // Revoke every JWT issued before this role change. The Auth middleware
   // compares this counter against the token claim on every request.
   targetUser.tokenVersion = (Number(targetUser.tokenVersion) || 0) + 1;
   await targetUser.save();
+
+  const populated = await User.findById(targetUser._id)
+    .select(
+      "_id fname lname mobileNumber email role status createdAt lastLoginAt assignedDistricts adminPermissions"
+    )
+    .populate("assignedDistricts", "_id name city state active")
+    .lean();
 
   await writeAuditLog({
     actor: actor?.userId || actor?._id || null,
@@ -320,7 +636,11 @@ export const changeUserRole = async ({ actor, targetUserId, role, reason }) => {
     targetType: "User",
     targetId: targetUser._id,
     before: { role: previousRole },
-    after: { role: newRole },
+    after: {
+      role: newRole,
+      assignedDistricts: (targetUser.assignedDistricts || []).map(String),
+      adminPermissions: targetUser.adminPermissions || null,
+    },
     reason:
       typeof reason === "string" && reason.trim()
         ? reason.trim().slice(0, 500)
@@ -328,5 +648,5 @@ export const changeUserRole = async ({ actor, targetUserId, role, reason }) => {
     metadata: { tokenVersionBumped: true, sessionsRevoked: true },
   });
 
-  return serializeUser(targetUser);
+  return serializeUser(populated || targetUser);
 };

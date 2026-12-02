@@ -17,6 +17,11 @@ import {
   ZONE_SERVICE_MODES,
 } from "../Services/zoneWriteService.js";
 import { grantZoneToDistrictTechnicians } from "../Services/technicianDistrictService.js";
+import {
+  assertDistrictInScope,
+  resolveScopedDistrictIds,
+  shouldEnforceDistrictScope,
+} from "../Utils/districtScope.js";
 
 const isOwnerOrAdmin = (req) => ["Owner", "Admin"].includes(req.user?.role);
 const isValidObjectId = (v) => mongoose.Types.ObjectId.isValid(v);
@@ -44,11 +49,13 @@ export const listCityZones = async (req, res) => {
     }
     const { operationalCityId, active } = req.query;
     const filter = {};
-    if (operationalCityId) {
-      if (!isValidObjectId(operationalCityId)) {
-        return res.status(400).json({ success: false, message: "Invalid operationalCityId", result: [] });
-      }
-      filter.operationalCityId = operationalCityId;
+    if (operationalCityId && !isValidObjectId(operationalCityId)) {
+      return res.status(400).json({ success: false, message: "Invalid operationalCityId", result: [] });
+    }
+    const scopedDistrictIds = resolveScopedDistrictIds(req, operationalCityId || null);
+    if (scopedDistrictIds) {
+      filter.operationalCityId =
+        scopedDistrictIds.length === 1 ? scopedDistrictIds[0] : { $in: scopedDistrictIds };
     }
     if (active !== undefined && active !== "") filter.active = parseBoolean(active);
 
@@ -64,7 +71,7 @@ export const listCityZones = async (req, res) => {
       meta: { count: zones.length },
     });
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message });
+    return res.status(err.statusCode || 500).json({ success: false, code: err.code, message: err.message });
   }
 };
 
@@ -88,10 +95,11 @@ export const getCityZone = async (req, res) => {
     if (!zone) {
       return res.status(404).json({ success: false, message: "City zone not found", result: {} });
     }
+    assertDistrictInScope(req, zone.operationalCityId?._id || zone.operationalCityId, "zone");
 
     return res.status(200).json({ success: true, result: zone });
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message });
+    return res.status(err.statusCode || 500).json({ success: false, code: err.code, message: err.message });
   }
 };
 
@@ -138,6 +146,7 @@ export const createCityZone = async (req, res) => {
     if (!operationalCityId || !isValidObjectId(operationalCityId)) {
       return res.status(400).json({ success: false, message: "Valid operationalCityId is required", result: {} });
     }
+    assertDistrictInScope(req, operationalCityId, "district");
     if (!name || !name.trim()) {
       return res.status(400).json({ success: false, message: "name is required", result: {} });
     }
@@ -255,7 +264,7 @@ export const createCityZone = async (req, res) => {
     if (err.code === 11000) {
       return res.status(409).json({ success: false, message: "Zone code already exists", result: {} });
     }
-    return res.status(500).json({ success: false, message: err.message });
+    return res.status(err.statusCode || 500).json({ success: false, code: err.code, message: err.message });
   }
 };
 
@@ -276,6 +285,7 @@ export const updateCityZone = async (req, res) => {
     if (!existing) {
       return res.status(404).json({ success: false, message: "City zone not found", result: {} });
     }
+    assertDistrictInScope(req, existing.operationalCityId, "zone");
 
     const update = {};
     if (req.body.name !== undefined) {
@@ -356,6 +366,7 @@ export const updateCityZone = async (req, res) => {
     if (!zone) {
       return res.status(404).json({ success: false, message: "City zone not found", result: {} });
     }
+    assertDistrictInScope(req, zone.operationalCityId?._id || zone.operationalCityId, "zone");
 
     if (existing.active === false && zone.active === true) {
       await grantZoneToDistrictTechnicians({
@@ -395,7 +406,7 @@ export const updateCityZone = async (req, res) => {
     if (err.code === 11000) {
       return res.status(409).json({ success: false, message: "Zone code already exists", result: {} });
     }
-    return res.status(500).json({ success: false, message: err.message });
+    return res.status(err.statusCode || 500).json({ success: false, code: err.code, message: err.message });
   }
 };
 
@@ -412,6 +423,12 @@ export const deleteCityZone = async (req, res) => {
       return res.status(400).json({ success: false, message: "Invalid zone ID", result: {} });
     }
 
+    const existingZone = await CityZone.findById(id).select("operationalCityId").lean();
+    if (!existingZone) {
+      return res.status(404).json({ success: false, message: "City zone not found", result: {} });
+    }
+    assertDistrictInScope(req, existingZone.operationalCityId, "zone");
+
     const zone = await deleteZoneCascade({
       zoneId: id,
       actorId: req.user?.userId || req.user?._id || null,
@@ -420,6 +437,7 @@ export const deleteCityZone = async (req, res) => {
     if (!zone) {
       return res.status(404).json({ success: false, message: "City zone not found", result: {} });
     }
+    assertDistrictInScope(req, zone.operationalCityId?._id || zone.operationalCityId, "zone");
 
     await writeAuditLog({
       actor: req.user.userId,
@@ -441,7 +459,7 @@ export const deleteCityZone = async (req, res) => {
         result: {},
       });
     }
-    return res.status(500).json({ success: false, message: err.message });
+    return res.status(err.statusCode || 500).json({ success: false, code: err.code, message: err.message });
   }
 };
 
@@ -459,7 +477,20 @@ export const listZoneServiceMappings = async (req, res) => {
       if (!isValidObjectId(zoneId)) {
         return res.status(400).json({ success: false, message: "Invalid zoneId", result: [] });
       }
+      if (shouldEnforceDistrictScope(req)) {
+        const z = await CityZone.findById(zoneId).select("operationalCityId").lean();
+        if (!z) {
+          return res.status(404).json({ success: false, message: "City zone not found", result: [] });
+        }
+        assertDistrictInScope(req, z.operationalCityId, "zone");
+      }
       filter.zoneId = zoneId;
+    } else if (shouldEnforceDistrictScope(req)) {
+      const scopedDistrictIds = resolveScopedDistrictIds(req);
+      const scopedZoneIds = await CityZone.find({
+        operationalCityId: { $in: scopedDistrictIds },
+      }).distinct("_id");
+      filter.zoneId = { $in: scopedZoneIds };
     }
     if (serviceId) {
       if (!isValidObjectId(serviceId)) {
@@ -481,7 +512,7 @@ export const listZoneServiceMappings = async (req, res) => {
       meta: { count: mappings.length },
     });
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message });
+    return res.status(err.statusCode || 500).json({ success: false, code: err.code, message: err.message });
   }
 };
 
@@ -506,6 +537,7 @@ export const createZoneServiceMappings = async (req, res) => {
     if (!zone) {
       return res.status(404).json({ success: false, message: "City zone not found", result: {} });
     }
+    assertDistrictInScope(req, zone.operationalCityId?._id || zone.operationalCityId, "zone");
 
     const validServiceIds = serviceIds.filter((id) => isValidObjectId(id));
     if (validServiceIds.length === 0) {
@@ -543,7 +575,7 @@ export const createZoneServiceMappings = async (req, res) => {
       },
     });
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message });
+    return res.status(err.statusCode || 500).json({ success: false, code: err.code, message: err.message });
   }
 };
 
@@ -565,6 +597,7 @@ export const deleteZoneServiceMapping = async (req, res) => {
     if (!zone?.operationalCityId) {
       return res.status(404).json({ success: false, message: "City zone not found", result: {} });
     }
+    assertDistrictInScope(req, zone.operationalCityId, "zone");
 
     // Delete the mandatory mapping and every zone-level override in one
     // transaction so the resolver cannot resurrect the service via fallback.
@@ -584,7 +617,7 @@ export const deleteZoneServiceMapping = async (req, res) => {
 
     return res.status(200).json({ success: true, message: "Zone-service mapping deleted", result: {} });
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message });
+    return res.status(err.statusCode || 500).json({ success: false, code: err.code, message: err.message });
   }
 };
 
@@ -617,6 +650,7 @@ export const toggleZoneServices = async (req, res) => {
     if (!zone) {
       return res.status(404).json({ success: false, message: "City zone not found", result: {} });
     }
+    assertDistrictInScope(req, zone.operationalCityId?._id || zone.operationalCityId, "zone");
 
     // Upsert a mapping for every active service so legacy zones with no
     // mapping rows can still be bulk-enabled/disabled by the admin.
@@ -694,7 +728,7 @@ export const toggleZoneServices = async (req, res) => {
       result: { modifiedCount: (result.modifiedCount || 0) + (result.upsertedCount || 0) },
     });
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message });
+    return res.status(err.statusCode || 500).json({ success: false, code: err.code, message: err.message });
   }
 };
 
@@ -713,10 +747,11 @@ export const listZoneTechnicianCandidates = async (req, res) => {
     if (!isValidObjectId(zoneId)) {
       return res.status(400).json({ success: false, message: "Invalid zone ID", result: [] });
     }
-    const zone = await CityZone.findById(zoneId).select("_id name zoneCode polygon active").lean();
+    const zone = await CityZone.findById(zoneId).select("_id name zoneCode polygon active operationalCityId").lean();
     if (!zone) {
       return res.status(404).json({ success: false, message: "City zone not found", result: [] });
     }
+    assertDistrictInScope(req, zone.operationalCityId, "zone");
     if (!zone.polygon) {
       return res.status(400).json({ success: false, message: "Zone has no polygon", result: [] });
     }
@@ -739,6 +774,6 @@ export const listZoneTechnicianCandidates = async (req, res) => {
       meta: { candidateCount: candidates.length, approvedCount, zoneActive: zone.active },
     });
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message });
+    return res.status(err.statusCode || 500).json({ success: false, code: err.code, message: err.message });
   }
 };

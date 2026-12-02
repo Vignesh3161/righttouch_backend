@@ -1,5 +1,10 @@
 import express from "express";
-import { Auth, authorizeRoles } from "../Middleware/Auth.js";
+import {
+  Auth,
+  authorizeRoles,
+  requireAnyScreenPermission,
+  requireScreenPermission,
+} from "../Middleware/Auth.js";
 import {
   listOperationalCities,
   getOperationalCityById,
@@ -17,6 +22,7 @@ import {
 
 const router = express.Router();
 const admin = authorizeRoles("Admin", "Owner");
+const ownerOnly = authorizeRoles("Owner");
 
 /**
  * @openapi
@@ -228,13 +234,13 @@ router.get("/districts/:id", Auth, getOperationalCityById);
 router.get("/operational-cities/:id", Auth, getOperationalCityById);
 router.get("/admin/districts/:id", Auth, getOperationalCityById);
 
-router.post("/districts", Auth, admin, createOperationalCity);
-router.post("/operational-cities", Auth, admin, createOperationalCity);
-router.post("/admin/districts", Auth, admin, createOperationalCity);
+router.post("/districts", Auth, ownerOnly, createOperationalCity);
+router.post("/operational-cities", Auth, ownerOnly, createOperationalCity);
+router.post("/admin/districts", Auth, ownerOnly, createOperationalCity);
 
-router.put("/districts/:id", Auth, admin, updateOperationalCity);
-router.put("/operational-cities/:id", Auth, admin, updateOperationalCity);
-router.put("/admin/districts/:id", Auth, admin, updateOperationalCity);
+router.put("/districts/:id", Auth, admin, requireScreenPermission("city_zones", "manage_district_flags"), updateOperationalCity);
+router.put("/operational-cities/:id", Auth, admin, requireScreenPermission("city_zones", "manage_district_flags"), updateOperationalCity);
+router.put("/admin/districts/:id", Auth, admin, requireScreenPermission("city_zones", "manage_district_flags"), updateOperationalCity);
 
 /**
  * @openapi
@@ -333,14 +339,14 @@ router.put("/admin/districts/:id", Auth, admin, updateOperationalCity);
  *       200:
  *         description: Technicians list returned
  */
-router.patch("/districts/:id/status", Auth, admin, updateDistrictStatus);
-router.patch("/districts/:id/registration", Auth, admin, updateDistrictRegistration);
-router.patch("/districts/:id/jobs", Auth, admin, updateDistrictJobs);
-router.get("/districts/:id/technicians", Auth, admin, getDistrictTechnicians);
-router.patch("/admin/districts/:id/status", Auth, admin, updateDistrictStatus);
-router.patch("/admin/districts/:id/registration", Auth, admin, updateDistrictRegistration);
-router.patch("/admin/districts/:id/jobs", Auth, admin, updateDistrictJobs);
-router.get("/admin/districts/:id/technicians", Auth, admin, getDistrictTechnicians);
+router.patch("/districts/:id/status", Auth, admin, requireScreenPermission("city_zones", "manage_district_flags"), updateDistrictStatus);
+router.patch("/districts/:id/registration", Auth, admin, requireScreenPermission("city_zones", "manage_district_flags"), updateDistrictRegistration);
+router.patch("/districts/:id/jobs", Auth, admin, requireScreenPermission("city_zones", "manage_district_flags"), updateDistrictJobs);
+router.get("/districts/:id/technicians", Auth, admin, requireAnyScreenPermission([["city_zones", "view"], ["technicians", "view"]]), getDistrictTechnicians);
+router.patch("/admin/districts/:id/status", Auth, admin, requireScreenPermission("city_zones", "manage_district_flags"), updateDistrictStatus);
+router.patch("/admin/districts/:id/registration", Auth, admin, requireScreenPermission("city_zones", "manage_district_flags"), updateDistrictRegistration);
+router.patch("/admin/districts/:id/jobs", Auth, admin, requireScreenPermission("city_zones", "manage_district_flags"), updateDistrictJobs);
+router.get("/admin/districts/:id/technicians", Auth, admin, requireAnyScreenPermission([["city_zones", "view"], ["technicians", "view"]]), getDistrictTechnicians);
 
 /**
  * @openapi
@@ -361,10 +367,10 @@ router.get("/admin/districts/:id/technicians", Auth, admin, getDistrictTechnicia
  *       200:
  *         description: City activated
  */
-router.post("/operational-cities/:id/activate", Auth, admin, activateOperationalCity);
+router.post("/operational-cities/:id/activate", Auth, ownerOnly, activateOperationalCity);
 
-router.delete("/districts/:id", Auth, admin, deleteOperationalCity);
-router.delete("/operational-cities/:id", Auth, admin, deleteOperationalCity);
-router.delete("/admin/districts/:id", Auth, admin, deleteOperationalCity);
+router.delete("/districts/:id", Auth, ownerOnly, deleteOperationalCity);
+router.delete("/operational-cities/:id", Auth, ownerOnly, deleteOperationalCity);
+router.delete("/admin/districts/:id", Auth, ownerOnly, deleteOperationalCity);
 
 export default router;

@@ -2,6 +2,10 @@ import jwt from "jsonwebtoken";
 import User from "../Schemas/User.js";
 import TechnicianProfile from "../Schemas/TechnicianProfile.js";
 import { verifyTokenOptions } from "../Utils/token.js";
+import {
+  hasScreenPermission,
+  normalizeAdminPermissions,
+} from "../Utils/adminAccessCatalog.js";
 
 const resolveUserFromAuthHeader = async (authHeader) => {
   if (!authHeader || typeof authHeader !== "string") {
@@ -16,7 +20,9 @@ const resolveUserFromAuthHeader = async (authHeader) => {
   const decoded = jwt.verify(token, process.env.JWT_SECRET, verifyTokenOptions());
 
   // 🔒 DB check: block deleted/blocked users even if token is still valid
-  const user = await User.findById(decoded.userId).select("status role tokenVersion").lean();
+  const user = await User.findById(decoded.userId)
+    .select("status role tokenVersion assignedDistricts adminPermissions")
+    .lean();
 
   if (!user) {
     return { ok: false, status: 401, message: "Account not found" };
@@ -40,6 +46,7 @@ const resolveUserFromAuthHeader = async (authHeader) => {
   // H4: the AUTHORITATIVE role comes from the database, never from the
   // token claim — a demoted Admin's old token cannot keep privileges.
   const effectiveRole = user.role || decoded.role;
+  const isAdmin = String(effectiveRole || "").toLowerCase() === "admin";
 
   let resolvedTechProfileId = null;
 
@@ -73,6 +80,15 @@ const resolveUserFromAuthHeader = async (authHeader) => {
       email: decoded.email,
       technicianProfileId: resolvedTechProfileId,
       sid: decoded.sid || null,
+      assignedDistricts: isAdmin
+        ? (Array.isArray(user.assignedDistricts)
+            ? user.assignedDistricts.map((id) => String(id))
+            : [])
+        : [],
+      adminPermissions: isAdmin
+        ? normalizeAdminPermissions(user.adminPermissions)
+        : null,
+      districtScopeEnforced: isAdmin,
     },
   };
 };
@@ -111,7 +127,6 @@ export const optionalAuthSoft = async (req, res, next) => {
   }
 };
 
-
 // 🔹 Role-based access middleware
 export const authorizeRoles = (...allowedRoles) => {
   return (req, res, next) => {
@@ -129,5 +144,87 @@ export const authorizeRoles = (...allowedRoles) => {
     }
 
     next();
+  };
+};
+
+/**
+ * Screen & action permission middleware.
+ * - Owner always passes.
+ * - Non-Admin roles (e.g., Finance_Approver on refund endpoints) pass if already allowed by authorizeRoles.
+ * - Admin must have `moduleKey` enabled (and `actionKey` granted if provided) AND at least 1 assigned district.
+ */
+export const requireScreenPermission = (moduleKey, actionKey = null) => {
+  return (req, res, next) => {
+    if (!req.user || !req.user.role) {
+      return res.status(401).json({ success: false, message: "Authentication required", result: {} });
+    }
+    const roleLower = String(req.user.role).toLowerCase();
+    if (roleLower === "owner") return next();
+    if (roleLower !== "admin") return next();
+
+    if (
+      (req.user.districtScopeEnforced || Array.isArray(req.user.assignedDistricts)) &&
+      (!Array.isArray(req.user.assignedDistricts) || req.user.assignedDistricts.length === 0)
+    ) {
+      return res.status(403).json({
+        success: false,
+        code: "ADMIN_NO_DISTRICT_ASSIGNED",
+        message: "No operational district is assigned to your Admin account. Please contact an Owner.",
+        result: {},
+      });
+    }
+
+    if (!hasScreenPermission(req.user, moduleKey, actionKey)) {
+      return res.status(403).json({
+        success: false,
+        code: "SCREEN_ACCESS_DENIED",
+        message: actionKey
+          ? `Access denied: missing "${moduleKey}:${actionKey}" permission.`
+          : `Access denied: "${moduleKey}" screen permission is not enabled for your account.`,
+        result: {},
+      });
+    }
+
+    return next();
+  };
+};
+
+/**
+ * Allows Admin access if ANY of the provided `[moduleKey, actionKey?]` tuples is granted.
+ * Useful for shared read endpoints consumed by multiple operational modules.
+ */
+export const requireAnyScreenPermission = (checks = []) => {
+  return (req, res, next) => {
+    if (!req.user || !req.user.role) {
+      return res.status(401).json({ success: false, message: "Authentication required", result: {} });
+    }
+    const roleLower = String(req.user.role).toLowerCase();
+    if (roleLower === "owner" || roleLower !== "admin") return next();
+
+    if (
+      (req.user.districtScopeEnforced || Array.isArray(req.user.assignedDistricts)) &&
+      (!Array.isArray(req.user.assignedDistricts) || req.user.assignedDistricts.length === 0)
+    ) {
+      return res.status(403).json({
+        success: false,
+        code: "ADMIN_NO_DISTRICT_ASSIGNED",
+        message: "No operational district is assigned to your Admin account. Please contact an Owner.",
+        result: {},
+      });
+    }
+
+    const allowed = checks.some(([mod, act = null]) =>
+      hasScreenPermission(req.user, mod, act)
+    );
+    if (!allowed) {
+      return res.status(403).json({
+        success: false,
+        code: "SCREEN_ACCESS_DENIED",
+        message: "Access denied: required screen permission is not enabled for your account.",
+        result: {},
+      });
+    }
+
+    return next();
   };
 };

@@ -268,6 +268,9 @@ const serviceBookingSchema = new mongoose.Schema(
     // by clients. Historical bookings are never retroactively modified.
     // ──────────────────────────────────────────────────────────────
     financialSnapshot: {
+      mrpAmountPaise: { type: Number, default: 0, min: 0 },
+      serviceTotalPaise: { type: Number, default: 0, min: 0 },
+      serviceSellingPricePaise: { type: Number, default: 0, min: 0 },
       baseAmountPaise: { type: Number, default: 0, min: 0 },
       discountAmountPaise: { type: Number, default: 0, min: 0 },
       totalAmountPaise: { type: Number, default: 0, min: 0 },

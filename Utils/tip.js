@@ -15,46 +15,72 @@ import { toPaise, rupeesToPaise } from "./money.js";
 
 export const MAX_TIP_AMOUNT_PAISE = 10_000_000; // ₹1,00,000 per cart line
 
-const pickRaw = (input = {}) => {
+const presentFields = (input = {}) => {
+  const fields = [];
   if (input.tipAmountPaise !== undefined && input.tipAmountPaise !== null && input.tipAmountPaise !== "") {
-    return { raw: input.tipAmountPaise, unit: "paise" };
+    fields.push({ name: "tipAmountPaise", raw: input.tipAmountPaise, unit: "paise" });
   }
   if (input.tipAmount !== undefined && input.tipAmount !== null && input.tipAmount !== "") {
-    return { raw: input.tipAmount, unit: "rupees" };
+    fields.push({ name: "tipAmount", raw: input.tipAmount, unit: "rupees" });
   }
   if (input.tip !== undefined && input.tip !== null && input.tip !== "") {
-    return { raw: input.tip, unit: "rupees" };
+    fields.push({ name: "tip", raw: input.tip, unit: "rupees" });
   }
-  return null;
+  if (input.customTip !== undefined && input.customTip !== null && input.customTip !== "") {
+    fields.push({ name: "customTip", raw: input.customTip, unit: "rupees" });
+  }
+  return fields;
 };
 
 /**
+ * Canonical paise-based tip coercion & validation.
+ * Rejects negative, non-finite, fractional-paise, over-cap, or conflicting
+ * tip fields (e.g. `tipAmountPaise: 7500` paired with `tipAmount: 50`).
  * @returns {{ok: true, provided: boolean, tipAmountPaise: number} | {ok: false, error: string}}
  */
 export const coerceTipAmountPaise = (input = {}) => {
-  const picked = pickRaw(input);
-  if (!picked) return { ok: true, provided: false, tipAmountPaise: 0 };
+  const fields = presentFields(input);
+  if (fields.length === 0) return { ok: true, provided: false, tipAmountPaise: 0 };
 
-  const number = Number(picked.raw);
-  if (!Number.isFinite(number)) {
-    return { ok: false, error: "tipAmount must be a finite number" };
-  }
-  if (number < 0) {
-    return { ok: false, error: "tipAmount cannot be negative" };
+  let canonicalPaise = null;
+  let canonicalName = null;
+
+  for (const f of fields) {
+    const number = Number(f.raw);
+    if (!Number.isFinite(number)) {
+      return { ok: false, error: `${f.name} must be a finite number` };
+    }
+    if (number < 0) {
+      return { ok: false, error: "tipAmount cannot be negative" };
+    }
+    if (f.unit === "paise" && !Number.isInteger(number)) {
+      return { ok: false, error: "tipAmountPaise must be an integer" };
+    }
+
+    const paise = f.unit === "paise" ? number : rupeesToPaise(number);
+    if (!Number.isFinite(paise)) {
+      return { ok: false, error: `${f.name} could not be converted to paise` };
+    }
+    if (paise > MAX_TIP_AMOUNT_PAISE) {
+      return {
+        ok: false,
+        error: `tipAmount cannot exceed ₹${MAX_TIP_AMOUNT_PAISE / 100}`,
+      };
+    }
+
+    const normalized = Math.max(toPaise(paise), 0);
+    if (canonicalPaise === null) {
+      canonicalPaise = normalized;
+      canonicalName = f.name;
+    } else if (normalized !== canonicalPaise) {
+      return {
+        ok: false,
+        error: `Conflicting tip values: ${canonicalName} (${canonicalPaise} paise) does not match ${f.name} (${normalized} paise)`,
+      };
+    }
   }
 
-  const paise = picked.unit === "paise" ? Math.round(number) : rupeesToPaise(number);
-  if (!Number.isFinite(paise)) {
-    return { ok: false, error: "tipAmount could not be converted to paise" };
-  }
-  if (paise > MAX_TIP_AMOUNT_PAISE) {
-    return {
-      ok: false,
-      error: `tipAmount cannot exceed ₹${MAX_TIP_AMOUNT_PAISE / 100}`,
-    };
-  }
-
-  return { ok: true, provided: true, tipAmountPaise: Math.max(toPaise(paise), 0) };
+  return { ok: true, provided: true, tipAmountPaise: canonicalPaise ?? 0 };
 };
 
 /** Paise from a stored cart/booking value, clamped to a non-negative integer. */

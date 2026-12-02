@@ -13,6 +13,12 @@ import {
   deleteDistrictCascade,
 } from "../Services/zoneWriteService.js";
 
+import {
+  assertDistrictInScope,
+  getAssignedDistrictObjectIds,
+  shouldEnforceDistrictScope,
+} from "../Utils/districtScope.js";
+
 const isOwnerOrAdmin = (req) => ["Owner", "Admin"].includes(req.user?.role);
 const isValidObjectId = (v) => mongoose.Types.ObjectId.isValid(v);
 
@@ -37,6 +43,17 @@ export const listOperationalCities = async (req, res) => {
     const filter = {};
 
     if (isAdmin) {
+      if (shouldEnforceDistrictScope(req)) {
+        if (!Array.isArray(req.user?.assignedDistricts) || req.user.assignedDistricts.length === 0) {
+          return res.status(200).json({
+            success: true,
+            message: "Operational cities/districts fetched",
+            result: [],
+            meta: { count: 0, noAssignedDistricts: true },
+          });
+        }
+        filter._id = { $in: getAssignedDistrictObjectIds(req) };
+      }
       if (active !== undefined && active !== "") {
         filter.active = active === "true";
       }
@@ -62,7 +79,7 @@ export const listOperationalCities = async (req, res) => {
       meta: { count: cities.length },
     });
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message });
+    return res.status(err.statusCode || 500).json({ success: false, code: err.code, message: err.message });
   }
 };
 
@@ -74,6 +91,9 @@ export const getOperationalCityById = async (req, res) => {
     const { id } = req.params;
     if (!isValidObjectId(id)) {
       return res.status(400).json({ success: false, message: "Invalid district ID", result: {} });
+    }
+    if (shouldEnforceDistrictScope(req)) {
+      assertDistrictInScope(req, id, "district");
     }
 
     const city = await OperationalCity.findById(id).lean();
@@ -87,7 +107,7 @@ export const getOperationalCityById = async (req, res) => {
 
     return res.status(200).json({ success: true, result: city });
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message });
+    return res.status(err.statusCode || 500).json({ success: false, code: err.code, message: err.message });
   }
 };
 
@@ -108,7 +128,7 @@ export const getActiveOperationalCity = async (req, res) => {
     }
     return res.status(200).json({ success: true, result: city });
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message });
+    return res.status(err.statusCode || 500).json({ success: false, code: err.code, message: err.message });
   }
 };
 
@@ -127,7 +147,7 @@ export const getActivePolygons = async (req, res) => {
       meta: { count: cities.length },
     });
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message });
+    return res.status(err.statusCode || 500).json({ success: false, code: err.code, message: err.message });
   }
 };
 
@@ -224,7 +244,7 @@ export const createOperationalCity = async (req, res) => {
 
     return res.status(201).json({ success: true, message: "District created successfully", result: cityDoc });
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message, result: {} });
+    return res.status(err.statusCode || 500).json({ success: false, code: err.code, message: err.message, result: {} });
   }
 };
 
@@ -239,6 +259,9 @@ export const updateOperationalCity = async (req, res) => {
     const { id } = req.params;
     if (!isValidObjectId(id)) {
       return res.status(400).json({ success: false, message: "Invalid district ID", result: {} });
+    }
+    if (shouldEnforceDistrictScope(req)) {
+      assertDistrictInScope(req, id, "district");
     }
 
     const existing = await OperationalCity.findById(id);
@@ -373,7 +396,7 @@ export const updateOperationalCity = async (req, res) => {
 
     return res.status(200).json({ success: true, message: "District updated successfully", result: cityDoc });
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message, result: {} });
+    return res.status(err.statusCode || 500).json({ success: false, code: err.code, message: err.message, result: {} });
   }
 };
 
@@ -390,6 +413,9 @@ export const updateDistrictStatus = async (req, res) => {
 
     if (!isValidObjectId(id)) {
       return res.status(400).json({ success: false, message: "Invalid district ID", result: {} });
+    }
+    if (shouldEnforceDistrictScope(req)) {
+      assertDistrictInScope(req, id, "district");
     }
 
     const targetActive = active !== undefined ? parseBoolean(active) : parseBoolean(isActive);
@@ -448,7 +474,7 @@ export const updateDistrictStatus = async (req, res) => {
     }
     return res.status(200).json({ success: true, message: `District ${targetActive ? "activated" : "deactivated"} successfully`, result: cityDoc });
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message, result: {} });
+    return res.status(err.statusCode || 500).json({ success: false, code: err.code, message: err.message, result: {} });
   }
 };
 
@@ -465,6 +491,9 @@ export const updateDistrictRegistration = async (req, res) => {
 
     if (!isValidObjectId(id)) {
       return res.status(400).json({ success: false, message: "Invalid district ID", result: {} });
+    }
+    if (shouldEnforceDistrictScope(req)) {
+      assertDistrictInScope(req, id, "district");
     }
     if (isRegistrationEnabled === undefined) {
       return res.status(400).json({ success: false, message: "isRegistrationEnabled is required", result: {} });
@@ -491,7 +520,7 @@ export const updateDistrictRegistration = async (req, res) => {
 
     return res.status(200).json({ success: true, message: `District registration ${cityDoc.isRegistrationEnabled ? "enabled" : "disabled"} successfully`, result: cityDoc });
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message, result: {} });
+    return res.status(err.statusCode || 500).json({ success: false, code: err.code, message: err.message, result: {} });
   }
 };
 
@@ -508,6 +537,9 @@ export const updateDistrictJobs = async (req, res) => {
 
     if (!isValidObjectId(id)) {
       return res.status(400).json({ success: false, message: "Invalid district ID", result: {} });
+    }
+    if (shouldEnforceDistrictScope(req)) {
+      assertDistrictInScope(req, id, "district");
     }
     if (isJobEnabled === undefined) {
       return res.status(400).json({ success: false, message: "isJobEnabled is required", result: {} });
@@ -544,7 +576,7 @@ export const updateDistrictJobs = async (req, res) => {
     }
     return res.status(200).json({ success: true, message: `District job assignment ${cityDoc.isJobEnabled ? "enabled" : "disabled"} successfully`, result: cityDoc });
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message, result: {} });
+    return res.status(err.statusCode || 500).json({ success: false, code: err.code, message: err.message, result: {} });
   }
 };
 
@@ -559,6 +591,9 @@ export const getDistrictTechnicians = async (req, res) => {
     const { id } = req.params;
     if (!isValidObjectId(id)) {
       return res.status(400).json({ success: false, message: "Invalid district ID", result: {} });
+    }
+    if (shouldEnforceDistrictScope(req)) {
+      assertDistrictInScope(req, id, "district");
     }
 
     const districtObjId = new mongoose.Types.ObjectId(id);
@@ -589,7 +624,7 @@ export const getDistrictTechnicians = async (req, res) => {
       },
     });
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message });
+    return res.status(err.statusCode || 500).json({ success: false, code: err.code, message: err.message });
   }
 };
 
@@ -656,7 +691,7 @@ export const activateOperationalCity = async (req, res) => {
       session.endSession();
     }
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message, result: {} });
+    return res.status(err.statusCode || 500).json({ success: false, code: err.code, message: err.message, result: {} });
   }
 };
 
@@ -711,6 +746,6 @@ export const deleteOperationalCity = async (req, res) => {
         result: {},
       });
     }
-    return res.status(500).json({ success: false, message: err.message, result: {} });
+    return res.status(err.statusCode || 500).json({ success: false, code: err.code, message: err.message, result: {} });
   }
 };

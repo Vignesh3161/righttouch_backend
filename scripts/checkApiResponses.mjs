@@ -45,6 +45,7 @@ const LEGACY_MIRROR_ALLOWLIST = new Set([
   "Controllers/serviceController.js:getAllServices",
   "Controllers/technician.js:updateTechnician",
   "Controllers/technicianBroadcastController.js:respondToJob",
+  "Controllers/adminWalletController.js:getWalletTransactions",
   "Controllers/technicianWalletController.js:getTechnicianWallet",
   "Controllers/technicianWalletController.js:getWithdrawalReceipt",
 ]);

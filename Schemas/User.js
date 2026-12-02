@@ -25,7 +25,6 @@ const userSchema = new mongoose.Schema(
       },
     },
 
-
     fname: {
       type: String,
       trim: true,
@@ -113,9 +112,25 @@ const userSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+
+    // Owner-assigned operational districts & screen/action permissions for Admin accounts.
+    // Owner accounts ignore these fields and retain unrestricted global access.
+    assignedDistricts: [
+      {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "OperationalCity",
+      },
+    ],
+
+    adminPermissions: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null,
+    },
   },
   { timestamps: true }
 );
+
+userSchema.index({ role: 1, assignedDistricts: 1 });
 
 export default mongoose.models.User ||
   mongoose.model("User", userSchema);
