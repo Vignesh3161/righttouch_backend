@@ -59,20 +59,3 @@ export const checkInstantAvailability = async ({
     reason: eligibleCount > 0 ? null : "NO_ELIGIBLE_TECHNICIAN",
   };
 };
-
-export const buildInstantUnavailableResponse = ({ serviceId, serviceName = null, availability }) => ({
-  success: false,
-  message: "No technicians are currently available for this service. Please try again shortly or schedule it for later.",
-  code: "NO_ELIGIBLE_TECHNICIAN",
-  result: {
-    services: [
-      {
-        serviceId: String(serviceId),
-        serviceName,
-        available: false,
-        eligibleCount: availability?.eligibleCount ?? 0,
-        reason: availability?.reason || "NO_ELIGIBLE_TECHNICIAN",
-      },
-    ],
-  },
-});

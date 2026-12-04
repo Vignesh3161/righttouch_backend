@@ -75,10 +75,7 @@ import {
 } from "../Utils/schedulingConfig.js";
 import { checkTechnicianEligibility, getTechnicianOrigin } from "../Services/technicianEligibilityService.js";
 import { getSlotAvailability, assertServiceFitsSlot } from "../Services/slotAvailabilityService.js";
-import {
-  checkInstantAvailability,
-  buildInstantUnavailableResponse,
-} from "../Services/instantAvailabilityService.js";
+import { checkInstantAvailability } from "../Services/instantAvailabilityService.js";
 import {
   prepareScheduledBooking,
   releaseScheduledSlot,
@@ -324,30 +321,6 @@ export const createBooking = async (req, res) => {
         code: "SERVICE_NOT_AVAILABLE",
         result: { reason: "LOCATION_REQUIRED" },
       });
-    }
-
-    // ⚡ Instant bookings require at least one eligible technician *before* any
-    // booking row is created. Scheduled bookings use Admin slot capacity instead.
-    if (bookingType === "instant") {
-      const instantAvailability = await checkInstantAvailability({
-        serviceId,
-        latitude: resolvedLocation.latitude,
-        longitude: resolvedLocation.longitude,
-        cityZoneId: resolvedZoneId,
-      });
-      if (!instantAvailability.available) {
-        const unavailable = buildInstantUnavailableResponse({
-          serviceId,
-          serviceName: service.serviceName,
-          availability: instantAvailability,
-        });
-        return res.status(409).json({
-          success: false,
-          message: unavailable.message,
-          code: unavailable.code,
-          result: unavailable.result,
-        });
-      }
     }
 
     // 💰 SERVER-SIDE SPLIT — commission on service amount only; GST separate;
@@ -1147,7 +1120,7 @@ export const getBookingSchedule = async (req, res) => {
 
 
 /* =====================================================
-   GET INSTANT AVAILABILITY (STRICT SUPPLY PRE-CHECK)
+   GET INSTANT AVAILABILITY (ADVISORY SUPPLY CHECK)
 ===================================================== */
 export const getInstantAvailability = async (req, res) => {
   try {
