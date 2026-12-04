@@ -27,6 +27,7 @@ const approvalRequestSchema = new mongoose.Schema(
         "customer_payout",
         "settings_change",
         "appeal",
+        "refund_abandonment",
         "revert_release",
         "revert_repay",
       ],

@@ -4,6 +4,7 @@ import BookingPayoutBlock from "../Schemas/BookingPayoutBlock.js";
 import TechnicianProfile from "../Schemas/TechnicianProfile.js";
 import ServiceBooking from "../Schemas/ServiceBooking.js";
 import { toPaise } from "./money.js";
+import { writeAuditLog } from "./audit.js";
 
 export const ACTIVE_COMPLAINT_STATUSES = ["open", "under_review"];
 export const TERMINAL_COMPLAINT_STATUSES = ["resolved_refunded", "resolved_no_refund", "withdrawn", "expired"];
@@ -52,10 +53,12 @@ export const freezeForComplaint = async ({
   let lienPaise = 0;
 
   if (technicianId) {
+    // Reuse the existing hold (including an already-frozen one) so repeated
+    // complaint freezes/reopens never create duplicate ReserveHolds.
     let hold = await ReserveHold.findOneAndUpdate(
-      { bookingId, technicianId, status: { $in: ["held", "released"] } },
+      { bookingId, technicianId, status: { $in: ["held", "released", "frozen"] } },
       { $set: { status: "frozen", frozenReason: "complaint", reportId, releasedAt: null } },
-      { new: true, ...opts }
+      { new: true, sort: { createdAt: -1 }, ...opts }
     );
     if (!hold) {
       const tech = await TechnicianProfile.findById(technicianId).select("reserveBalancePaise").lean();
@@ -80,7 +83,31 @@ export const freezeForComplaint = async ({
     const heldPaise = Math.max(0, toPaise(hold?.amountPaise) || 0);
     lienPaise = Math.max(0, expectedTechPaise - heldPaise);
 
-    if (lienPaise > 0) {
+    // The per-report lien is authoritative for this exposure. Apply only the
+    // delta to the technician aggregate so repeated/duplicate calls cannot
+    // inflate TechnicianProfile.lienPaise. The Report CAS is the mutex.
+    if (reportId) {
+      const Report = (await import("../Schemas/Report.js")).default;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const report = await Report.findById(reportId, { lienPaise: 1 }, opts).lean();
+        if (!report) break;
+        const currentLien = Math.max(0, toPaise(report.lienPaise) || 0);
+        const delta = lienPaise - currentLien;
+        if (delta === 0) break;
+        const claimed = await Report.findOneAndUpdate(
+          { _id: reportId, lienPaise: currentLien },
+          { $set: { lienPaise } },
+          { new: true, ...opts }
+        ).lean();
+        if (!claimed) continue;
+        await TechnicianProfile.updateOne(
+          { _id: technicianId },
+          { $inc: { lienPaise: delta, walletVersion: 1 } },
+          opts
+        );
+        break;
+      }
+    } else if (lienPaise > 0) {
       await TechnicianProfile.updateOne(
         { _id: technicianId },
         { $inc: { lienPaise, walletVersion: 1 } },
@@ -97,7 +124,7 @@ export const freezeForComplaint = async ({
         opts
       );
       payoutBlocked = true;
-    } else if (existing.releasedAt) {
+    } else {
       await BookingPayoutBlock.updateOne(
         { _id: existing._id },
         { $set: { releasedAt: null, reportId, reason: "complaint_open", lienPaise } },
@@ -227,7 +254,106 @@ export const releaseOnResolution = async ({ bookingId, reportId, session = null 
     opts
   );
 
+  if (reportId) {
+    await Report.updateOne(
+      { _id: reportId },
+      {
+        $set: {
+          frozeReserve: false,
+          payoutBlocked: false,
+          holdRestoredAt: null,
+          holdReleasedAt: new Date(),
+        },
+      },
+      opts
+    );
+  }
+
+  if (reportId || bookingId) {
+    await writeAuditLog({
+      action: "COMPLAINT_HOLDS_RELEASED",
+      targetType: "Report",
+      targetId: reportId || null,
+      after: { bookingId: bookingId || null, releasedLienPaise },
+      session,
+    }).catch(() => {});
+  }
+
   return { released: true, releasedLienPaise };
+};
+
+/**
+ * Re-apply financial protection after a terminal complaint is reopened.
+ * Idempotent per active complaint cycle via Report.holdRestoredAt.
+ */
+export const restoreFinancialProtectionForReopen = async ({
+  bookingId,
+  reportId,
+  session = null,
+}) => {
+  const opts = session ? { session } : {};
+  const Report = (await import("../Schemas/Report.js")).default;
+  const report = await Report.findOne(
+    { _id: reportId, status: { $in: ACTIVE_COMPLAINT_STATUSES } },
+    { bookingId: 1, technicianId: 1, reporterType: 1, holdRestoredAt: 1 },
+    opts
+  ).lean();
+  if (!report) return { restored: false, reason: "COMPLAINT_NOT_ACTIVE" };
+  if (!report.technicianId || report.reporterType !== "customer") {
+    return { restored: false, reason: "NO_TECHNICIAN_EXPOSURE" };
+  }
+
+  const now = new Date();
+  const claimed = await Report.findOneAndUpdate(
+    {
+      _id: reportId,
+      status: { $in: ACTIVE_COMPLAINT_STATUSES },
+      $or: [{ holdRestoredAt: null }, { holdRestoredAt: { $exists: false } }],
+    },
+    { $set: { holdRestoredAt: now, holdReleasedAt: null } },
+    { new: false, ...opts }
+  );
+  if (!claimed) return { restored: false, reason: "ALREADY_RESTORED" };
+
+  try {
+    const freeze = await freezeForComplaint({
+      bookingId: report.bookingId || bookingId,
+      technicianId: report.technicianId,
+      reportId,
+      session,
+    });
+    await Report.updateOne(
+      { _id: reportId },
+      {
+        $set: {
+          frozeReserve: Boolean(freeze.frozeReserve),
+          payoutBlocked: Boolean(freeze.payoutBlocked),
+        },
+      },
+      opts
+    );
+    await writeAuditLog({
+      action: "COMPLAINT_HOLDS_RESTORED",
+      targetType: "Report",
+      targetId: reportId,
+      after: {
+        bookingId: report.bookingId || bookingId || null,
+        technicianId: report.technicianId,
+        frozeReserve: freeze.frozeReserve,
+        payoutBlocked: freeze.payoutBlocked,
+        lienPaise: freeze.lienPaise,
+      },
+      session,
+    }).catch(() => {});
+    return { restored: true, ...freeze };
+  } catch (e) {
+    await Report.updateOne(
+      { _id: reportId, holdRestoredAt: now },
+      { $set: { holdRestoredAt: null } },
+      opts
+    ).catch(() => {});
+    throw e;
+  }
 };
 
 export const releaseExpiredHolds = async (maxHours) => {
@@ -288,7 +414,15 @@ export const releaseExpiredHolds = async (maxHours) => {
       if ((r.lienPaise || 0) > 0 && r.technicianId) {
         const claimed = await Report.findOneAndUpdate(
           { _id: r._id, lienPaise: { $gt: 0 } },
-          { $set: { lienPaise: 0 } },
+          {
+            $set: {
+              lienPaise: 0,
+              frozeReserve: false,
+              payoutBlocked: false,
+              holdRestoredAt: null,
+              holdReleasedAt: new Date(),
+            },
+          },
           { new: false, ...opts }
         ).lean();
         if (claimed?.lienPaise > 0) {

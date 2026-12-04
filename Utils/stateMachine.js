@@ -45,16 +45,17 @@ export const REPORT_TRANSITIONS = {
 export const REFUND_TRANSITIONS = {
   draft: ["verified", "rejected"],
   verified: ["approved", "rejected"],
-  approved: ["executing", "rejected"],
-  executing: ["initiated", "processed", "failed", "unrefundable_source", "manual_review"],
-  initiated: ["processed", "failed"],
-  retrying: ["initiated", "processed", "failed", "unrefundable_source", "manual_review"],
-  failed: ["retrying", "manual_review"],
-  manual_review: ["retrying", "processed", "failed"],
+  approved: ["executing", "rejected", "abandoned"],
+  executing: ["initiated", "processed", "failed", "unrefundable_source", "manual_review", "abandoned"],
+  initiated: ["processed", "failed", "abandoned"],
+  retrying: ["initiated", "processed", "failed", "unrefundable_source", "manual_review", "abandoned"],
+  failed: ["retrying", "manual_review", "abandoned"],
+  manual_review: ["retrying", "processed", "failed", "abandoned"],
   processed: [],
-  unrefundable_source: [],
+  unrefundable_source: ["abandoned"],
   rejected: [],
-  pending_execution: ["executing", "initiated", "processed", "failed", "unrefundable_source", "manual_review"],
+  abandoned: [],
+  pending_execution: ["executing", "initiated", "processed", "failed", "unrefundable_source", "manual_review", "abandoned"],
 };
 
 export const WITHDRAWAL_TRANSITIONS = {

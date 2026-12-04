@@ -13,6 +13,13 @@ const creditNoteSchema = new mongoose.Schema(
     gstReturnPeriod: { type: String, default: null },
     declared: { type: Boolean, default: false },
     deadline: { type: Date, default: null },
+
+    // Abandoned refunds must invalidate the Credit Note without deleting it.
+    voided: { type: Boolean, default: false },
+    voidedAt: { type: Date, default: null },
+    voidedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+    voidReason: { type: String, default: null },
+    reversedLedgerKeys: [{ type: String }],
   },
   { timestamps: true }
 );

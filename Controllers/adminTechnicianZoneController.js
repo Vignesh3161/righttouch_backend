@@ -6,6 +6,11 @@ import CityZone from "../Schemas/CityZone.js";
 import OperationalCity from "../Schemas/OperationalCity.js";
 import TechnicianDistrictPermission from "../Schemas/TechnicianDistrictPermission.js";
 import TechnicianZonePermissionAudit from "../Schemas/TechnicianZonePermissionAudit.js";
+import {
+  assertDistrictInScope,
+  assertTechnicianInAdminDistrict,
+  resolveScopedDistrictIds,
+} from "../Utils/districtScope.js";
 
 /**
  * 🏙 ADMIN TECHNICIAN CITY ZONE PERMISSION CONTROLLER
@@ -37,6 +42,7 @@ export const getTechnicianZonePermissions = async (req, res) => {
     if (!tech) {
       return res.status(404).json({ success: false, message: "Technician profile not found" });
     }
+    await assertTechnicianInAdminDistrict(req, tech);
 
     // Resolve primary district
     const primaryDistrictObj = tech.primaryDistrictId || tech.primaryCityId || null;
@@ -90,9 +96,18 @@ export const getTechnicianZonePermissions = async (req, res) => {
       districtId: z.operationalCityId ? String(z.operationalCityId) : null,
     }));
 
-    // Fetch all active operational districts and their active zones for UI grouping
-    const allDistricts = await OperationalCity.find({ active: true }).select("_id name city").lean();
-    const allZones = await CityZone.find({ active: true }).select("_id name zoneCode operationalCityId").lean();
+    // Fetch active operational districts (scoped to Admin's assignedDistricts) and their active zones for UI grouping
+    const scopedDistrictIds = resolveScopedDistrictIds(req);
+    const districtFilter = scopedDistrictIds
+      ? { active: true, _id: { $in: scopedDistrictIds } }
+      : { active: true };
+    const allDistricts = await OperationalCity.find(districtFilter).select("_id name city").lean();
+    const allZones = await CityZone.find({
+      active: true,
+      ...(scopedDistrictIds ? { operationalCityId: { $in: scopedDistrictIds } } : {}),
+    })
+      .select("_id name zoneCode operationalCityId")
+      .lean();
 
     const groupedZonesByDistrict = {};
     for (const d of allDistricts) {
@@ -135,6 +150,9 @@ export const getTechnicianZonePermissions = async (req, res) => {
     );
   } catch (error) {
     console.error("❌ getTechnicianZonePermissions error:", error);
+    if (error?.statusCode) {
+      return res.status(error.statusCode).json({ success: false, code: error.code, message: error.message });
+    }
     return internalError(res, error);
   }
 };
@@ -169,6 +187,7 @@ export const enableTechnicianZonePermission = async (req, res) => {
     if (!tech) {
       return res.status(404).json({ success: false, message: "Technician profile not found" });
     }
+    await assertTechnicianInAdminDistrict(req, tech);
 
     // Zone grants require an explicit enabled district permission row.
     // Primary district metadata is not authorization.
@@ -193,6 +212,7 @@ export const enableTechnicianZonePermission = async (req, res) => {
     const validZoneIds = [];
 
     for (const z of zones) {
+      assertDistrictInScope(req, z.operationalCityId, "zone");
       const dId = String(z.operationalCityId || "");
       if (!allowedDistrictIds.includes(dId)) {
         unauthorized.push(z.name);
@@ -241,6 +261,9 @@ export const enableTechnicianZonePermission = async (req, res) => {
     return getTechnicianZonePermissions(req, res);
   } catch (error) {
     console.error("❌ enableTechnicianZonePermission error:", error);
+    if (error?.statusCode) {
+      return res.status(error.statusCode).json({ success: false, code: error.code, message: error.message });
+    }
     return internalError(res, error);
   }
 };
@@ -273,6 +296,16 @@ export const disableTechnicianZonePermission = async (req, res) => {
     const targetZoneObjIds = targetZoneIds
       .filter((id) => mongoose.Types.ObjectId.isValid(id))
       .map((id) => new mongoose.Types.ObjectId(id));
+
+    // Verify all zones being revoked belong to Admin's assigned district(s)
+    const zonesToDisable = await CityZone.find({
+      _id: { $in: targetZoneObjIds.length ? targetZoneObjIds : targetZoneIds },
+    })
+      .select("_id operationalCityId")
+      .lean();
+    for (const z of zonesToDisable) {
+      assertDistrictInScope(req, z.operationalCityId, "zone");
+    }
 
     // 1. Pull zones from enabledCityZoneIds
     await TechnicianProfile.updateOne(
@@ -307,6 +340,9 @@ export const disableTechnicianZonePermission = async (req, res) => {
     return getTechnicianZonePermissions(req, res);
   } catch (error) {
     console.error("❌ disableTechnicianZonePermission error:", error);
+    if (error?.statusCode) {
+      return res.status(error.statusCode).json({ success: false, code: error.code, message: error.message });
+    }
     return internalError(res, error);
   }
 };

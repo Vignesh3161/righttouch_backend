@@ -12,6 +12,22 @@ import { checkTechnicianEligibility } from "../Services/technicianEligibilitySer
 import { getAvailabilitySnapshot } from "../Services/serviceAvailabilityService.js";
 import { isValidObjectId, containsRegex, internalError } from "../Utils/safeQuery.js";
 import { ok, fail, okLegacy } from "../Utils/apiResponse.js";
+import {
+  assertDistrictInScope,
+  assertTechnicianInAdminDistrict,
+  resolveScopedDistrictIds,
+} from "../Utils/districtScope.js";
+
+const handleScopeOrInternalError = (res, error) => {
+  if (error?.statusCode) {
+    return res.status(error.statusCode).json({
+      success: false,
+      code: error.code,
+      message: error.message,
+    });
+  }
+  return internalError(res, error);
+};
 
 /**
  * 🛠 ADMIN: CREATE SERVICE AVAILABILITY CONFIGURATION
@@ -37,6 +53,7 @@ export const createServiceAvailability = async (req, res) => {
     if (requestedZoneId && !isValidObjectId(requestedZoneId)) {
       return res.status(400).json({ success: false, message: "Invalid cityId/cityZoneId", code: "INVALID_ID" });
     }
+    assertDistrictInScope(req, districtId, "district");
 
     const service = await Service.findById(serviceId).lean();
     if (!service) {
@@ -141,7 +158,7 @@ export const createServiceAvailability = async (req, res) => {
     });
   } catch (error) {
     console.error("createServiceAvailability error:", error);
-    return internalError(res, error);
+    return handleScopeOrInternalError(res, error);
   }
 };
 
@@ -165,6 +182,7 @@ export const updateServiceAvailability = async (req, res) => {
     if (!existing) {
       return res.status(404).json({ success: false, message: "Configuration not found" });
     }
+    assertDistrictInScope(req, existing.districtId, "district");
 
     const oldValue = existing.toObject();
 
@@ -275,7 +293,7 @@ export const updateServiceAvailability = async (req, res) => {
         message: error.message,
       });
     }
-    return internalError(res, error);
+    return handleScopeOrInternalError(res, error);
   }
 };
 
@@ -298,6 +316,11 @@ export const getServiceAvailability = async (req, res) => {
         }
         filter[key] = val;
       }
+    }
+    const scopedDistrictIds = resolveScopedDistrictIds(req, districtId || null);
+    if (scopedDistrictIds) {
+      filter.districtId =
+        scopedDistrictIds.length === 1 ? scopedDistrictIds[0] : { $in: scopedDistrictIds };
     }
     if (scope && scope !== "ALL") filter.scope = scope;
     if (status && status !== "ALL") filter.status = status;
@@ -335,7 +358,7 @@ export const getServiceAvailability = async (req, res) => {
     });
   } catch (error) {
     console.error("getServiceAvailability error:", error);
-    return internalError(res, error);
+    return handleScopeOrInternalError(res, error);
   }
 };
 
@@ -344,16 +367,21 @@ export const getServiceAvailability = async (req, res) => {
  */
 export const deleteServiceAvailability = async (req, res) => {
   try {
+    if (String(req.user?.role || "").toLowerCase() !== "owner") {
+      return res.status(403).json({ success: false, message: "Owner access only" });
+    }
     const { id } = req.params;
     const adminId = req.user?.userId;
 
     if (!isValidObjectId(id)) {
       return res.status(400).json({ success: false, message: "Invalid configuration id", code: "INVALID_ID" });
     }
-    const existing = await ServiceAvailability.findByIdAndDelete(id);
+    const existing = await ServiceAvailability.findById(id);
     if (!existing) {
       return res.status(404).json({ success: false, message: "Configuration not found" });
     }
+    assertDistrictInScope(req, existing.districtId, "district");
+    await ServiceAvailability.deleteOne({ _id: existing._id });
 
     // Removing a zone/city grant must also remove the mandatory mapping.
     // Otherwise the mapping alone would let the resolver fall through to a
@@ -399,7 +427,7 @@ export const deleteServiceAvailability = async (req, res) => {
         message: error.message,
       });
     }
-    return internalError(res, error);
+    return handleScopeOrInternalError(res, error);
   }
 };
 
@@ -435,6 +463,13 @@ export const dispatchDiagnostics = async (req, res) => {
 
     if (!tech) {
       return res.status(404).json({ success: false, message: "Technician profile not found" });
+    }
+    if (booking?.districtId) {
+      assertDistrictInScope(req, booking.districtId, "booking");
+    } else if (districtId) {
+      assertDistrictInScope(req, districtId, "district");
+    } else {
+      await assertTechnicianInAdminDistrict(req, tech);
     }
 
     // Build a synthetic booking when only adhoc coords/service are supplied —
@@ -479,7 +514,7 @@ export const dispatchDiagnostics = async (req, res) => {
     return ok(res, 200, "Dispatch diagnostic", { diagnostic }, { diagnostic });
   } catch (error) {
     console.error("dispatchDiagnostics error:", error);
-    return internalError(res, error);
+    return handleScopeOrInternalError(res, error);
   }
 };
 
@@ -508,7 +543,14 @@ export const getServiceZoneMatrix = async (req, res) => {
     const snapshot = await getAvailabilitySnapshot({
       serviceIds: services.map((srv) => srv._id),
     });
-    const districts = snapshot.districts;
+    const scopedDistrictIds = resolveScopedDistrictIds(
+      req,
+      districtId && districtId !== "ALL" ? districtId : null
+    );
+    const scopedSet = scopedDistrictIds ? new Set(scopedDistrictIds.map(String)) : null;
+    const districts = scopedSet
+      ? snapshot.districts.filter((d) => scopedSet.has(String(d._id)))
+      : snapshot.districts;
     const cityZones = snapshot.zones;
 
     const result = services.map((srv) => {
@@ -577,7 +619,7 @@ export const getServiceZoneMatrix = async (req, res) => {
     });
   } catch (error) {
     console.error("getServiceZoneMatrix error:", error);
-    return internalError(res, error);
+    return handleScopeOrInternalError(res, error);
   }
 };
 
@@ -603,7 +645,12 @@ export const getServiceZoneDetail = async (req, res) => {
     const snapshot = await getAvailabilitySnapshot({
       serviceIds: [service._id],
     });
-    const districts = snapshot.districts.sort((a, b) => String(a.name || "").localeCompare(String(b.name || "")));
+    const scopedDistrictIds = resolveScopedDistrictIds(req);
+    const scopedSet = scopedDistrictIds ? new Set(scopedDistrictIds.map(String)) : null;
+    const districts = (scopedSet
+      ? snapshot.districts.filter((d) => scopedSet.has(String(d._id)))
+      : snapshot.districts
+    ).sort((a, b) => String(a.name || "").localeCompare(String(b.name || "")));
     const cityZones = snapshot.zones.sort((a, b) => String(a.name || "").localeCompare(String(b.name || "")));
 
     const districtDetails = districts.map((dist) => {
@@ -693,7 +740,7 @@ export const getServiceZoneDetail = async (req, res) => {
     );
   } catch (error) {
     console.error("getServiceZoneDetail error:", error);
-    return internalError(res, error);
+    return handleScopeOrInternalError(res, error);
   }
 };
 
@@ -717,6 +764,7 @@ export const toggleZoneAvailability = async (req, res) => {
     if (cityZoneId && cityZoneId !== "DISTRICT" && !isValidObjectId(cityZoneId)) {
       return res.status(400).json({ success: false, message: "Invalid cityZoneId", code: "INVALID_ID" });
     }
+    assertDistrictInScope(req, districtId, "district");
 
     const finalStatus = status === "DISABLED" ? "DISABLED" : "ENABLED";
     const isDistrictScope = !cityZoneId || cityZoneId === "DISTRICT";
@@ -801,7 +849,7 @@ export const toggleZoneAvailability = async (req, res) => {
     });
   } catch (error) {
     console.error("toggleZoneAvailability error:", error);
-    return internalError(res, error);
+    return handleScopeOrInternalError(res, error);
   }
 };
 
@@ -826,6 +874,7 @@ export const bulkToggleZoneAvailability = async (req, res) => {
     if (malformedBulk.length) {
       return res.status(400).json({ success: false, message: "One or more zone IDs are invalid", code: "INVALID_ID" });
     }
+    assertDistrictInScope(req, districtId, "district");
 
     const requestedZoneIds = cityZoneIds.filter(
       (z) => z && z !== "DISTRICT" && isValidObjectId(z)
@@ -928,7 +977,7 @@ export const bulkToggleZoneAvailability = async (req, res) => {
     });
   } catch (error) {
     console.error("bulkToggleZoneAvailability error:", error);
-    return internalError(res, error);
+    return handleScopeOrInternalError(res, error);
   }
 };
 
@@ -949,6 +998,7 @@ export const clearDistrictZoneAvailability = async (req, res) => {
     if (!isValidObjectId(districtId)) {
       return res.status(400).json({ success: false, message: "Invalid districtId", code: "INVALID_ID" });
     }
+    assertDistrictInScope(req, districtId, "district");
 
     await ServiceAvailability.updateMany(
       { serviceId, districtId },
@@ -990,7 +1040,7 @@ export const clearDistrictZoneAvailability = async (req, res) => {
     });
   } catch (error) {
     console.error("clearDistrictZoneAvailability error:", error);
-    return internalError(res, error);
+    return handleScopeOrInternalError(res, error);
   }
 };
 
@@ -1046,6 +1096,6 @@ export const toggleServiceStatus = async (req, res) => {
     });
   } catch (error) {
     console.error("toggleServiceStatus error:", error);
-    return internalError(res, error);
+    return handleScopeOrInternalError(res, error);
   }
 };

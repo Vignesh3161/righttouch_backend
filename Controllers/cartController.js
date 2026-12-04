@@ -20,6 +20,10 @@ import {
   isDuplicateKeyError,
 } from "../Utils/bookingService.js";
 import { prepareScheduledBooking } from "../Services/slotCapacityService.js";
+import {
+    checkInstantAvailability,
+    buildInstantUnavailableResponse,
+} from "../Services/instantAvailabilityService.js";
 import { resolveCartItemSchedule } from "../Utils/scheduleIntent.js";
 import {
   validateScheduledAtUtc,
@@ -1465,6 +1469,31 @@ export const checkout = async (req, res) => {
                 });
             }
 
+            // ⚡ Instant cart lines need live supply before any booking row is
+            // created; one unavailable instant line blocks the whole checkout.
+            if (schedule.bookingType !== "schedule") {
+                const instantAvailability = await checkInstantAvailability({
+                    serviceId: cartItem.itemId,
+                    latitude: resolvedLocation.latitude,
+                    longitude: resolvedLocation.longitude,
+                    cityZoneId: resolvedZoneId,
+                });
+                if (!instantAvailability.available) {
+                    await session.abortTransaction();
+                    const unavailable = buildInstantUnavailableResponse({
+                        serviceId: cartItem.itemId,
+                        serviceName: service.serviceName,
+                        availability: instantAvailability,
+                    });
+                    return res.status(409).json({
+                        success: false,
+                        message: unavailable.message,
+                        code: unavailable.code,
+                        result: unavailable.result,
+                    });
+                }
+            }
+
             // 💰 SERVER-SIDE SPLIT — canonical financial snapshot per cart item.
             const doc = await buildServiceBookingDoc({
                 service,
@@ -1619,9 +1648,12 @@ export const checkout = async (req, res) => {
                 : (error?.statusCode || 500);
         res.status(statusCode).json({
             success: false,
+            code: error?.code || undefined,
             message: isWriteConflict
                 ? "Checkout already in progress. Please retry."
-                : "Checkout failed",
+                : error?.code === "SLOT_BUSY"
+                    ? error.message
+                    : "Checkout failed",
             result: { reason: getErrorMessage(error) },
         });
     } finally {

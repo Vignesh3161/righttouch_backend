@@ -58,13 +58,23 @@ export const SOCKET_EVENTS = {
 
     // 👑 Admin Events
     NEW_BOOKING: "new_booking",
+    BOOKING_ASSIGNED: "booking_assigned",
+    BOOKING_PAYMENT_OVERDUE: "booking:payment_overdue",
+    CUSTOMER_NO_SHOW_REPORTED: "customer_no_show_reported",
+    CUSTOMER_NO_SHOW_CONFIRMED: "customer_no_show_confirmed",
+    DISPATCH_UPDATED: "dispatch:updated",
     ADMIN_UNREAD_COUNTS_UPDATED: "admin:unread_counts_updated",
+    ADMIN_INBOX_UPDATED: "admin:inbox_updated",
+    ADMIN_ACCESS_UPDATED: "admin:access_updated",
     SCHEDULED_POOL_ASSIGNED: "scheduled_pool_assigned",
     SCHEDULED_POOL_REASSIGNED: "scheduled_pool_reassigned",
     SCHEDULED_POOL_ESCALATED: "scheduled_pool_escalated",
     SCHEDULED_POOL_OVERDUE: "scheduled_pool_overdue",
+    SCHEDULED_POOL_JOB_AVAILABLE: "scheduled_pool_job_available",
     BOOKING_RESCHEDULED: "booking_rescheduled",
     BOOKING_OVERDUE_RESCHEDULE_OFFER: "booking_overdue_reschedule_offer",
+    TECHNICIAN_CHANGED: "technician:changed",
+    RATING_CHANGED: "rating:changed",
 
     // 🛒 Product quote → quotation → booking flow (admin dashboard)
     PRODUCT_QUOTE_REQUEST_CHANGED: "product_quote_request:changed",
@@ -82,6 +92,7 @@ export const SOCKET_EVENTS = {
     COMPLAINT_RECEIVED: "complaint:received",
     COMPLAINT_UNDER_REVIEW: "complaint:under_review",
     COMPLAINT_REJECTED: "complaint:rejected",
+    COMPLAINT_REOPENED: "complaint:reopened",
     COMPLAINT_FILED_AGAINST_YOU: "complaint:filed_against_you",
     COMPLAINT_SLA_BREACH: "complaint:sla_breach",
     COMPLAINT_SLA_ESCALATED: "complaint:sla_escalated",

@@ -147,7 +147,7 @@ const applyPenaltyTransaction = async ({ reportId, note, adminUser }) => {
       const report = await Report.findOneAndUpdate(
         {
           _id: reportId,
-          penaltyStatus: "pending_owner_approval",
+          penaltyStatus: { $in: ["pending_owner_approval", "pending_investigation"] },
         },
         {
           $set: {
@@ -170,7 +170,7 @@ const applyPenaltyTransaction = async ({ reportId, note, adminUser }) => {
         if (existing.penaltyStatus === "applied") {
           return { report: existing, noChange: true };
         }
-        if (existing.penaltyStatus === "pending_investigation" || existing.penaltyStatus === "none") {
+        if (existing.penaltyStatus === "none") {
           fail("Admin recommendation is required before applying the penalty", 409);
         }
         if (existing.penaltyStatus === "applying") {
@@ -411,7 +411,7 @@ const decidePenalty = async ({ reportId, note, adminUser, decision }) => {
   const report = await Report.findOneAndUpdate(
     {
       _id: reportId,
-      penaltyStatus: "pending_owner_approval",
+      penaltyStatus: { $in: ["pending_owner_approval", "pending_investigation"] },
     },
     {
       $set: {

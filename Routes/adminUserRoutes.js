@@ -15,7 +15,7 @@ import {
  */
 const router = express.Router();
 
-router.use(Auth, authorizeRoles("Owner"));
+router.use("/users", Auth, authorizeRoles("Owner"));
 
 // GET /api/admin/users/access-catalog — canonical Admin module & action metadata
 router.get("/users/access-catalog", async (req, res) => {

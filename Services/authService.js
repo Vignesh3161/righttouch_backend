@@ -14,6 +14,8 @@ import {
 } from "../Utils/token.js";
 import sendSms from "../Utils/sendSMS.js";
 import { broadcastAdminUnreadCounts } from "../Controllers/adminNotificationController.js";
+import { emitAdminDashboardEvent } from "../Utils/adminRealtime.js";
+import { SOCKET_EVENTS } from "../Utils/socketConstants.js";
 import { getIo } from "../Utils/ioAccess.js";
 import { sendWelcomeNotification } from "../Utils/sendNotification.js";
 import {
@@ -645,6 +647,10 @@ export const verifyOtpInternal = async ({
 
     if (record.role === "Technician") {
       broadcastAdminUnreadCounts(getIo());
+      emitAdminDashboardEvent(SOCKET_EVENTS.TECHNICIAN_CHANGED, {
+        action: "registered",
+        technicianProfileId: technicianProfile?._id ? String(technicianProfile._id) : null,
+      });
     }
 
     // 🔔 Welcome notification (socket + FCM; best-effort)

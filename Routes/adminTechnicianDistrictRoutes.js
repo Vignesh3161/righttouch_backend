@@ -1,5 +1,9 @@
 import express from "express";
-import { Auth, authorizeRoles } from "../Middleware/Auth.js";
+import {
+  Auth,
+  authorizeRoles,
+  requireAnyScreenPermission,
+} from "../Middleware/Auth.js";
 import {
   getTechnicianDistricts,
   addTechnicianDistrictPermission,
@@ -157,8 +161,17 @@ router.use(Auth, authorizeRoles("Admin", "Owner"));
  *       403:
  *         description: Owner/Admin access only
  */
-router.get("/technicians/:technicianId/districts", getTechnicianDistricts);
-router.post("/technicians/:technicianId/districts", addTechnicianDistrictPermission);
+const canReadCoverage = requireAnyScreenPermission([
+  ["technicians", "view"],
+  ["city_zones", "view"],
+]);
+const canManageCoverage = requireAnyScreenPermission([
+  ["technicians", "manage_district_coverage"],
+  ["city_zones", "manage_tech_coverage"],
+]);
+
+router.get("/technicians/:technicianId/districts", canReadCoverage, getTechnicianDistricts);
+router.post("/technicians/:technicianId/districts", canManageCoverage, addTechnicianDistrictPermission);
 
 /**
  * @openapi
@@ -244,8 +257,8 @@ router.post("/technicians/:technicianId/districts", addTechnicianDistrictPermiss
  *       403:
  *         description: Owner/Admin access only
  */
-router.patch("/technicians/:technicianId/districts/:districtId", toggleTechnicianDistrictPermission);
-router.delete("/technicians/:technicianId/districts/:districtId", removeTechnicianDistrictPermission);
+router.patch("/technicians/:technicianId/districts/:districtId", canManageCoverage, toggleTechnicianDistrictPermission);
+router.delete("/technicians/:technicianId/districts/:districtId", canManageCoverage, removeTechnicianDistrictPermission);
 
 /* ================= ADMIN TECHNICIAN CITY ZONE PERMISSIONS ================= */
 
@@ -368,11 +381,11 @@ router.delete("/technicians/:technicianId/districts/:districtId", removeTechnici
  *       400:
  *         description: Missing technicianId or zoneIds
  */
-router.get("/technicians/:technicianId/city-zones", getTechnicianZonePermissions);
-router.get("/technicians/:technicianId/zones", getTechnicianZonePermissions);
+router.get("/technicians/:technicianId/city-zones", canReadCoverage, getTechnicianZonePermissions);
+router.get("/technicians/:technicianId/zones", canReadCoverage, getTechnicianZonePermissions);
 
-router.post("/technicians/:technicianId/city-zones", enableTechnicianZonePermission);
-router.post("/technicians/:technicianId/zones/:zoneId/enable", enableTechnicianZonePermission);
+router.post("/technicians/:technicianId/city-zones", canManageCoverage, enableTechnicianZonePermission);
+router.post("/technicians/:technicianId/zones/:zoneId/enable", canManageCoverage, enableTechnicianZonePermission);
 
 /**
  * @openapi
@@ -400,10 +413,10 @@ router.post("/technicians/:technicianId/zones/:zoneId/enable", enableTechnicianZ
  *       400:
  *         description: Missing technicianId or zoneId
  */
-router.delete("/technicians/:technicianId/city-zones/:zoneId", disableTechnicianZonePermission);
-router.delete("/technicians/:technicianId/city-zones", disableTechnicianZonePermission);
-router.post("/technicians/:technicianId/city-zones/remove", disableTechnicianZonePermission);
-router.post("/technicians/:technicianId/zones/:zoneId/disable", disableTechnicianZonePermission);
+router.delete("/technicians/:technicianId/city-zones/:zoneId", canManageCoverage, disableTechnicianZonePermission);
+router.delete("/technicians/:technicianId/city-zones", canManageCoverage, disableTechnicianZonePermission);
+router.post("/technicians/:technicianId/city-zones/remove", canManageCoverage, disableTechnicianZonePermission);
+router.post("/technicians/:technicianId/zones/:zoneId/disable", canManageCoverage, disableTechnicianZonePermission);
 
 export default router;
 

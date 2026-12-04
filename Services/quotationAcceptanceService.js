@@ -17,6 +17,7 @@ import ProductBooking from "../Schemas/ProductBooking.js";
 import { convertQuotationSnapshot } from "./quotationPricingService.js";
 import { enqueueDeliveries } from "./quotationDeliveryService.js";
 import { assertCustomerCanBook } from "./strikeService.js";
+import { resolveDistrictAndZoneFromCoordinates } from "../Utils/resolveZoneFromCoordinates.js";
 import { writeAuditLog } from "../Utils/audit.js";
 import {
   emitProductBookingChanged,
@@ -168,6 +169,25 @@ export const acceptQuotation = async ({ quotationId, customerId, acceptedItemIds
       const location = buildLocation(address);
       const locationType = location ? "gps" : "saved";
 
+      let resolvedDistrict = null;
+      let resolvedZone = null;
+      if (address?.latitude != null && address?.longitude != null) {
+        try {
+          const resolved = await resolveDistrictAndZoneFromCoordinates(
+            address.latitude,
+            address.longitude,
+            { session }
+          );
+          resolvedDistrict = resolved.district;
+          resolvedZone = resolved.zone;
+        } catch (resolveErr) {
+          console.error(
+            "Product booking district resolution failed:",
+            resolveErr.message
+          );
+        }
+      }
+
       const isPaidOnQuote = quote.paymentStatus === "paid";
       const itemSnap = item?.financialSnapshot || quote.financialSnapshot || {};
       const totalPaise = itemSnap.totalAmountPaise ?? quote.financialSnapshot?.totalAmountPaise ?? 0;
@@ -187,6 +207,8 @@ export const acceptQuotation = async ({ quotationId, customerId, acceptedItemIds
         addressSnapshot: address,
         location,
         locationType,
+        districtId: resolvedDistrict?._id || null,
+        cityZoneId: resolvedZone?._id || null,
         paymentStatus: isPaidOnQuote ? "paid" : "pending",
         paidAmount: isPaidOnQuote ? amountRupees : 0,
         paidAmountPaise: isPaidOnQuote ? finalPaise : 0,

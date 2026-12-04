@@ -84,7 +84,45 @@ export const atomicWalletDebit = async ({
   if (total === 0) return { reserve: 0, available: 0, dues: 0, transactionIds: [] };
   const opts = session ? { session } : {};
 
-  const profileExists = await TechnicianProfile.exists({ _id: technicianId });
+  // Idempotency MUST be checked before any balance mutation. The old flow
+  // debited the wallet first and only then discovered an existing ledger row
+  // from a retried request — permanently double-debiting the technician.
+  // Return the already-applied split (and original transaction ids) instead.
+  const idempotencyKeys = idempotencyKey
+    ? ["reserve", "available", "dues"].map((step) => `${idempotencyKey}:${step}`)
+    : [];
+  if (idempotencyKeys.length > 0) {
+    const existing = await WalletTransaction.find({
+      technicianId,
+      idempotencyKey: { $in: idempotencyKeys },
+    })
+      .select("_id amountPaise idempotencyKey")
+      .session(session || null)
+      .lean();
+    if (existing.length > 0) {
+      const byStep = new Map(existing.map((row) => [row.idempotencyKey, row]));
+      const sum = (step) => Math.max(0, Math.round(byStep.get(`${idempotencyKey}:${step}`)?.amountPaise || 0));
+      const current = await TechnicianProfile.findById(technicianId)
+        .select("availableBalancePaise outstandingDuesPaise")
+        .session(session || null)
+        .lean();
+      return {
+        reserve: sum("reserve"),
+        available: sum("available"),
+        dues: sum("dues"),
+        netBalancePaise:
+          (Math.round(current?.availableBalancePaise) || 0) -
+          (Math.round(current?.outstandingDuesPaise) || 0),
+        transactionIds: existing.map((row) => row._id),
+        alreadyApplied: true,
+      };
+    }
+  }
+
+  const profileExists = await TechnicianProfile.findById(technicianId)
+    .select("_id")
+    .session(session || null)
+    .lean();
   if (!profileExists) return { reserve: 0, available: 0, dues: 0, transactionIds: [] };
 
   let remaining = total;

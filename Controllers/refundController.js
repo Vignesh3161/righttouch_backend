@@ -1,5 +1,7 @@
 import Refund from "../Schemas/Refund.js";
+import CreditNote from "../Schemas/CreditNote.js";
 import CustomerRefundPayout from "../Schemas/CustomerRefundPayout.js";
+import AuditLog from "../Schemas/AuditLog.js";
 import RefundOutbox from "../Schemas/RefundOutbox.js";
 import ApprovalRequest from "../Schemas/ApprovalRequest.js";
 import { getRefundPolicy } from "../Utils/refundPolicy.js";
@@ -10,8 +12,11 @@ import {
   approveRefund,
   rejectRefund,
   queueRefundExecution,
-  executeManualCustomerPayout,
+  ensureRefundFundsHeld,
+  recordManualCustomerPayout,
   retryRefund,
+  requestRefundAbandonment,
+  approveRefundAbandonment,
 } from "../Utils/refundEngine.js";
 import { writeAuditLog } from "../Utils/audit.js";
 import { assertDistinctActors } from "../Middleware/separationOfDuties.js";
@@ -178,6 +183,52 @@ export const adminRetryRefund = async (req, res) => {
   }
 };
 
+export const adminRequestRefundAbandonment = async (req, res) => {
+  try {
+    if (!requireStaff(req, res)) return;
+    const { reason } = req.body || {};
+    const result = await requestRefundAbandonment({
+      refundId: req.params.id,
+      reason,
+      requestedBy: req.user.userId,
+      actorRole: req.user.role,
+    });
+    return ok(
+      res,
+      result.idempotent ? 200 : 201,
+      result.idempotent
+        ? "Refund abandonment request already pending"
+        : "Refund abandonment requested — awaiting Finance approval",
+      { refund: result.refund, approval: result.approval, idempotent: Boolean(result.idempotent) }
+    );
+  } catch (e) {
+    return fail(res, e.statusCode || 500, e.message, e.code ? { code: e.code } : undefined);
+  }
+};
+
+export const adminApproveRefundAbandonment = async (req, res) => {
+  try {
+    if (!isApproverStaff(req.user?.role)) {
+      return fail(res, 403, "Owner or Finance Approver access required");
+    }
+    const { note, reason } = req.body || {};
+    const result = await approveRefundAbandonment({
+      refundId: req.params.id,
+      approvedBy: req.user.userId,
+      actorRole: req.user.role,
+      note: note || reason || null,
+    });
+    return ok(
+      res,
+      200,
+      result.alreadyAbandoned ? "Refund already abandoned" : "Refund abandoned",
+      result
+    );
+  } catch (e) {
+    return fail(res, e.statusCode || 500, e.message, e.code ? { code: e.code } : undefined);
+  }
+};
+
 export const adminListRefunds = async (req, res) => {
   try {
     if (!requireStaff(req, res)) return;
@@ -210,6 +261,13 @@ export const adminCreateCustomerPayoutRefund = async (req, res) => {
       return fail(res, 409, `Refund must be approved before switching to manual_bank rail (current: ${refund.status})`);
     }
     if (refund.rail === "manual_bank") {
+      const existingPayout = await CustomerRefundPayout.findOne({ refundId: refund._id }).lean();
+      if (existingPayout) {
+        return ok(res, 200, "Customer manual bank payout already exists", {
+          payout: existingPayout,
+          idempotent: true,
+        });
+      }
       return fail(res, 409, "Customer manual bank payout refund already created");
     }
     if (refund.providerRefundId) {
@@ -244,9 +302,32 @@ export const adminCreateCustomerPayoutRefund = async (req, res) => {
       });
     }
 
+    try {
+      await ensureRefundFundsHeld(refund);
+    } catch (holdError) {
+      return fail(
+        res,
+        holdError.statusCode || 409,
+        holdError.message,
+        holdError.code ? { code: holdError.code } : undefined
+      );
+    }
+
     const policy = await getRefundPolicy();
     if (refund.netRefundPaise > policy.MAX_CUSTOMER_PAYOUT_REFUND_PAISE) {
       return fail(res, 422, "Amount exceeds manual finance threshold");
+    }
+
+    const preExisting = await CustomerRefundPayout.findOne({ refundId: refund._id }).lean();
+    if (preExisting) {
+      await Refund.updateOne(
+        { _id: refund._id },
+        { $set: { rail: "manual_bank", status: "manual_review" } }
+      );
+      return ok(res, 200, "Customer manual bank payout already exists", {
+        payout: preExisting,
+        idempotent: true,
+      });
     }
 
     const customer = await (await import("../Schemas/User.js")).default.findById(refund.customerId).lean();
@@ -265,6 +346,15 @@ export const adminCreateCustomerPayoutRefund = async (req, res) => {
     });
 
     await Refund.updateOne({ _id: refund._id }, { $set: { rail: "manual_bank", status: "manual_review" } });
+    await import("../Utils/cancellationSettlement.js")
+      .then(({ syncCancellationRefundStatus }) =>
+        syncCancellationRefundStatus({
+          bookingId: refund.bookingId,
+          refundId: refund._id,
+          status: "manual_review",
+        })
+      )
+      .catch(() => {});
     if (reverseOutbox && reverseOutbox.status === "new") {
       await RefundOutbox.updateOne(
         { _id: reverseOutbox._id, status: "new" },
@@ -294,6 +384,11 @@ export const adminCreateCustomerPayoutRefund = async (req, res) => {
 
     return ok(res, 201, "Customer manual bank refund payout pending approval", { payout });
   } catch (e) {
+    if (e?.code === 11000) {
+      return fail(res, 409, "Customer manual bank payout already exists", {
+        code: "PAYOUT_ALREADY_EXISTS",
+      });
+    }
     return fail(res, e.statusCode || 500, e.message);
   }
 };
@@ -322,6 +417,7 @@ export const adminApproveCustomerPayoutRefund = async (req, res) => {
 
     payout.status = "approved";
     payout.approvedBy = req.user.userId;
+    payout.approvedAt = new Date();
     if (!payout.dualApprovedBy.includes(req.user.userId)) {
       payout.dualApprovedBy.push(req.user.userId);
     }
@@ -349,22 +445,84 @@ export const adminApproveCustomerPayoutRefund = async (req, res) => {
   }
 };
 
-export const adminExecuteCustomerPayoutRefund = async (req, res) => {
+export const adminRecordCustomerPayoutRefund = async (req, res) => {
   try {
-    if (!isApproverStaff(req.user?.role)) {
-      return fail(res, 403, "Owner or Finance Approver access required");
-    }
-    const { utr, payoutMode = "NEFT", proofUrl, note } = req.body || {};
-    const payout = await executeManualCustomerPayout({
+    const { utr, payoutMode, mode, proofUrl, proof, transferDate, note } = req.body || {};
+    const result = await recordManualCustomerPayout({
       payoutId: req.params.payoutId,
       utr,
-      payoutMode,
-      proofUrl,
-      executedBy: req.user.userId,
+      payoutMode: payoutMode || mode || "NEFT",
+      proofUrl: proofUrl || proof,
+      transferDate,
+      recordedBy: req.user.userId,
       actorRole: req.user.role,
       note,
     });
-    return ok(res, 200, "Customer manual bank refund marked paid", { payout });
+    return ok(
+      res,
+      200,
+      result.idempotent
+        ? "Customer manual bank refund already recorded with this UTR"
+        : "Customer manual bank refund transfer recorded",
+      {
+        payout: result.payout,
+        refund: result.refund,
+        idempotent: Boolean(result.idempotent),
+      }
+    );
+  } catch (e) {
+    return fail(
+      res,
+      e.statusCode || 500,
+      e.message,
+      e.code ? { code: e.code } : undefined
+    );
+  }
+};
+
+// Deprecated endpoint alias: now records (never initiates) the external
+// transfer and enforces the new recorder separation-of-duties rules.
+export const adminExecuteCustomerPayoutRefund = async (req, res) => {
+  res.set("Deprecation", "true");
+  res.set("Link", '</api/admin/refunds/customer-payout/:payoutId/record-transfer>; rel="successor-version"');
+  return adminRecordCustomerPayoutRefund(req, res);
+};
+
+export const adminGetRefundDetail = async (req, res) => {
+  try {
+    if (!requireStaff(req, res)) return;
+    const refund = await Refund.findById(req.params.id)
+      .populate({ path: "customerId", select: "fname lname mobileNumber email" })
+      .populate({
+        path: "paymentId",
+        select:
+          "bookingId status mode providerPaymentId totalAmountPaise capturedAmountPaise amountRefundedPaise createdAt",
+      })
+      .lean();
+    if (!refund) return fail(res, 404, "Refund not found");
+
+    const payout = await CustomerRefundPayout.findOne({ refundId: refund._id }).lean();
+    const creditNote = await CreditNote.findOne({ refundId: refund._id }).lean();
+    const abandonmentApproval = refund.abandonApprovalRequestId
+      ? await ApprovalRequest.findById(refund.abandonApprovalRequestId).lean()
+      : null;
+    const auditTrail = await AuditLog.find({
+      $or: [
+        { targetType: "Refund", targetId: refund._id },
+        ...(payout ? [{ targetType: "CustomerRefundPayout", targetId: payout._id }] : []),
+      ],
+    })
+      .sort({ createdAt: -1 })
+      .limit(200)
+      .lean();
+
+    return ok(res, 200, "Refund detail", {
+      refund,
+      payout,
+      creditNote,
+      abandonmentApproval,
+      auditTrail,
+    });
   } catch (e) {
     return fail(res, e.statusCode || 500, e.message);
   }

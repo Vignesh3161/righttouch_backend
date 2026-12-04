@@ -18,6 +18,8 @@ import { normalizeBookingStatus } from "./bookingStatus.js";
 import JobBroadcast from "../Schemas/TechnicianBroadcast.js";
 import { notifyTechnicianOfNewJob } from "./sendNotification.js";
 import { recordDispatch } from "./broadcastMetrics.js";
+import { emitAdminDashboardEvent } from "./adminRealtime.js";
+import { SOCKET_EVENTS } from "./socketConstants.js";
 import mongoose from "mongoose";
 
 const POLL_INTERVAL_MS = 1500;
@@ -267,6 +269,7 @@ export const poll = async () => {
       running += batch.length;
       await Promise.allSettled(batch.map(processRow));
       running -= batch.length;
+      emitAdminDashboardEvent(SOCKET_EVENTS.DISPATCH_UPDATED, { count: batch.length });
     }
   } catch (err) {
     console.error("[DispatchQueue] poll error:", err.message);

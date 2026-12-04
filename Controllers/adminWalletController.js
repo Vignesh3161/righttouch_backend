@@ -19,6 +19,7 @@ import { fingerprintBankDetails } from "../Utils/kycPrivacy.js";
 import { postPayoutLedgerEntry, postLedgerEntry } from "../Utils/ledger.js";
 import { sendPushNotification } from "../Utils/sendNotification.js";
 import { SOCKET_ROOMS, SOCKET_EVENTS } from "../Utils/socketConstants.js";
+import { emitAdminDashboardEvent } from "../Utils/adminRealtime.js";
 import {
   AUTO_PAYOUT_EXECUTION_ENABLED,
   DEFAULT_DUAL_APPROVAL_THRESHOLD_PAISE,
@@ -1091,6 +1092,13 @@ export const approveWithdrawal = async (req, res) => {
       reason: adminNote || null,
     });
 
+    emitAdminDashboardEvent(SOCKET_EVENTS.WITHDRAWAL_STATE, {
+      action: "approved",
+      withdrawalId: String(withdrawal._id),
+      technicianId: String(withdrawal.technicianId),
+      status: "approved",
+    });
+
     res.json({
       success: true,
       message:
@@ -1283,6 +1291,12 @@ export const rejectWithdrawal = async (req, res) => {
       console.warn("[rejectWithdrawal] technician notify failed:", notifyErr.message);
     }
 
+    emitAdminDashboardEvent(SOCKET_EVENTS.WITHDRAWAL_STATE, {
+      action: "rejected",
+      withdrawalId: String(req.params.id),
+      status: "rejected",
+    });
+
     res.json({
       success: true,
       message: "Withdrawal rejected and balance refunded",
@@ -1465,6 +1479,12 @@ export const cancelWithdrawal = async (req, res) => {
     } catch (notifyErr) {
       console.warn("[cancelWithdrawal] technician notify failed:", notifyErr.message);
     }
+
+    emitAdminDashboardEvent(SOCKET_EVENTS.WITHDRAWAL_STATE, {
+      action: "cancelled",
+      withdrawalId: String(req.params.id),
+      status: "cancelled",
+    });
 
     res.json({
       success: true,
@@ -1945,6 +1965,13 @@ export const markWithdrawalPaid = async (req, res) => {
     } catch (notifyErr) {
       console.warn("[markWithdrawalPaid] technician notify failed:", notifyErr.message);
     }
+
+    emitAdminDashboardEvent(SOCKET_EVENTS.WITHDRAWAL_STATE, {
+      action: "paid",
+      withdrawalId: String(existing._id),
+      technicianId: String(existing.technicianId),
+      status: "paid",
+    });
 
     return res.status(200).json({
       success: true,
@@ -3661,6 +3688,11 @@ export const createTechnicianPenaltyHandler = async (req, res) => {
       gstApplicable: body.gstApplicable === true || body.gstApplicable === "true",
       description: body.description || body.reason,
       adminUser: req.user,
+    });
+
+    emitAdminDashboardEvent(SOCKET_EVENTS.WALLET_UPDATED, {
+      action: "penalty_created",
+      technicianId: String(technicianId),
     });
 
     return res.status(201).json({

@@ -28,12 +28,16 @@ import {
   getAllowedZoneIds,
   getTechnicianOrigin,
 } from "./technicianEligibilityService.js";
-import { evaluateJobFeasibility, loadCommittedQueues } from "../Utils/technicianMatching.js";
+import { evaluateJobFeasibility, loadCommittedQueues, matchAndBroadcastBooking } from "../Utils/technicianMatching.js";
+import { computeBookingSlaState, buildSlaMongoClauses } from "../Utils/bookingSla.js";
+import { emitAdminDashboardEvent } from "../Utils/adminRealtime.js";
+import { SOCKET_EVENTS } from "../Utils/socketConstants.js";
 import {
   confirmScheduledSlot,
   confirmSlotCapacity,
   releaseScheduledSlot,
 } from "./slotCapacityService.js";
+import { resolveServiceAvailability } from "./serviceAvailabilityService.js";
 
 const DISPATCH_LOCK_MS = 10000;
 
@@ -58,6 +62,44 @@ const poolListFilter = (now) => ({
   "scheduledPool.overdueAt": null,
   "scheduledPool.adminReviewStatus": "none",
 });
+
+const ELIGIBILITY_CHUNK_SIZE = 25;
+
+const bookingServiceAvailabilityKey = (booking) => {
+  const serviceId = booking?.serviceId?._id || booking?.serviceId;
+  const districtId = booking?.districtId?._id || booking?.districtId;
+  if (!serviceId || !districtId) return null;
+  const cityZoneId = booking?.cityZoneId?._id || booking?.cityZoneId;
+  return {
+    serviceId: String(serviceId),
+    districtId: String(districtId),
+    cityZoneId: cityZoneId ? String(cityZoneId) : null,
+  };
+};
+
+const resolveBookingsServiceAvailability = async (bookings) => {
+  const byKey = new Map();
+  return Promise.all(
+    bookings.map((booking) => {
+      const key = bookingServiceAvailabilityKey(booking);
+      if (!key) return null;
+      const cacheKey = `${key.serviceId}|${key.districtId}|${key.cityZoneId || ""}`;
+      if (!byKey.has(cacheKey)) {
+        byKey.set(cacheKey, resolveServiceAvailability(key));
+      }
+      return byKey.get(cacheKey);
+    })
+  );
+};
+
+const mapEligibilityInChunks = async (items, evaluate) => {
+  const results = [];
+  for (let start = 0; start < items.length; start += ELIGIBILITY_CHUNK_SIZE) {
+    const chunk = items.slice(start, start + ELIGIBILITY_CHUNK_SIZE);
+    results.push(...(await Promise.all(chunk.map(evaluate))));
+  }
+  return results;
+};
 
 const publicPoolJob = (booking, eligibility, now) => {
   const service = booking.serviceId || {};
@@ -177,6 +219,14 @@ export const listScheduledPoolJobs = async ({ technicianProfileId, now = new Dat
   const query = poolListFilter(now);
   query.serviceId = { $in: serviceIds };
 
+  const declinedBookingIds = await TechnicianBookingOffer.find({
+    technicianId: technicianProfileId,
+    decision: "declined",
+  }).distinct("bookingId");
+  if (declinedBookingIds.length > 0) {
+    query._id = { $nin: declinedBookingIds };
+  }
+
   const allowedZones = getAllowedZoneIds(technician);
   const allowedDistricts = getAllowedDistrictIds(technician);
   if (allowedZones.length > 0) {
@@ -198,18 +248,36 @@ export const listScheduledPoolJobs = async ({ technicianProfileId, now = new Dat
       .lean(),
   ]);
 
+  const serviceAvailabilityList = await resolveBookingsServiceAvailability(bookings);
   const jobs = [];
-  for (const booking of bookings) {
-    const eligibility = await checkTechnicianEligibility({
-      technician,
-      booking,
-      mode: "FETCH",
-      context: { technicianKyc: kyc },
-    });
-    if (!eligibility.eligible) continue;
-    jobs.push(publicPoolJob(booking, eligibility, now));
+  const maxJobs = 50;
+
+  for (let start = 0; start < bookings.length; start += ELIGIBILITY_CHUNK_SIZE) {
+    const chunk = bookings.slice(start, start + ELIGIBILITY_CHUNK_SIZE);
+    const eligibilityList = await Promise.all(
+      chunk.map((booking, offset) => {
+        const serviceAvailability = serviceAvailabilityList[start + offset];
+        return checkTechnicianEligibility({
+          technician,
+          booking,
+          mode: "FETCH",
+          context: {
+            technicianKyc: kyc,
+            ...(serviceAvailability ? { serviceAvailability } : {}),
+          },
+        });
+      })
+    );
+
+    for (let offset = 0; offset < chunk.length; offset += 1) {
+      const eligibility = eligibilityList[offset];
+      if (eligibility.eligible) {
+        jobs.push(publicPoolJob(chunk[offset], eligibility, now));
+      }
+    }
+    if (jobs.length >= maxJobs) break;
   }
-  return jobs.slice(0, 50);
+  return jobs.slice(0, maxJobs);
 };
 
 const assertPoolClaimWindow = (booking, now) => {
@@ -506,6 +574,14 @@ export const claimScheduledPoolBooking = async ({
 
     await session.commitTransaction();
 
+    if (confirmedHold?.capacityKeys?.length) {
+      await confirmSlotCapacity(confirmedHold.capacityKeys).catch((error) => {
+        console.warn(
+          `[SCHEDULED_POOL_CLAIM] capacity confirm failed booking=${bookingId}: ${error.message}`
+        );
+      });
+    }
+
     const customerId = booking.customerId?._id || booking.customerId;
     if (io && customerId) {
       await notifyCustomerJobAccepted(io, customerId, {
@@ -560,6 +636,7 @@ export const listAdminScheduledPool = async ({
   reviewStatus = null,
   search = null,
   districtId = null,
+  scopedDistrictIds = null,
   page = 1,
   limit = 20,
   from = null,
@@ -569,7 +646,7 @@ export const listAdminScheduledPool = async ({
   const safeLimit = Math.max(1, Math.min(100, Number(limit) || 20));
   const now = new Date();
 
-  // Base query: match any non-archived scheduled booking
+  // Base query: match any non-archived scheduled booking (and Admin's district scope if provided)
   const baseScheduled = {
     isArchived: { $ne: true },
     $or: [
@@ -579,6 +656,10 @@ export const listAdminScheduledPool = async ({
       { slotKey: { $ne: null } },
     ],
   };
+  if (Array.isArray(scopedDistrictIds) && scopedDistrictIds.length > 0) {
+    baseScheduled.districtId =
+      scopedDistrictIds.length === 1 ? scopedDistrictIds[0] : { $in: scopedDistrictIds };
+  }
 
   // Compute KPI counts across all scheduled bookings
   const PRE_START_ACTIVE_STATUSES = ["pending", "broadcasted", "accepted", "open"];
@@ -592,66 +673,74 @@ export const listAdminScheduledPool = async ({
     "in_progress",
     "started",
   ];
-
-  const [
-    countInReview,
-    countUnassigned,
-    countAssigned,
-    countOverdue,
-    countAll,
-  ] = await Promise.all([
-    ServiceBooking.countDocuments({
-      ...baseScheduled,
-      status: { $in: ACTIVE_UNCLOSED_STATUSES },
-      $or: [
-        { "scheduledPool.adminReviewStatus": "open" },
-        {
-          status: { $in: ["pending", "broadcasted", "open"] },
-          technicianId: null,
-          scheduledAt: { $lt: new Date(Date.now() + 2 * 60 * 60 * 1000) },
-        },
-      ],
-    }),
-    ServiceBooking.countDocuments({
-      ...baseScheduled,
-      technicianId: null,
+  const HISTORY_STATUSES = ["completed", "cancelled", "canceled", "expired"];
+  // The scheduled pool is a pre-start work queue: assigned jobs already in
+  // motion (on_the_way/reached/in_progress) belong to the live dashboard, not
+  // to pool review/overdue counts.
+  const PRE_START_SLA_CLAUSES = buildSlaMongoClauses(now).filter((clause) => {
+    if (clause.bookingType === "instant") return false;
+    const statuses = clause.status?.$in || [clause.status];
+    return statuses.every((status) => PRE_START_ACTIVE_STATUSES.includes(status));
+  });
+  const inReviewOrClause = [
+    { "scheduledPool.adminReviewStatus": "open" },
+    {
       status: { $in: ["pending", "broadcasted", "open"] },
-    }),
-    ServiceBooking.countDocuments({
-      ...baseScheduled,
-      technicianId: { $ne: null },
-      status: { $in: ["accepted", "on_the_way", "reached", "in_progress", "started"] },
-    }),
-    ServiceBooking.countDocuments({
-      ...baseScheduled,
+      technicianId: null,
+      scheduledAt: { $lt: new Date(now.getTime() + 2 * 60 * 60 * 1000) },
+    },
+    ...PRE_START_SLA_CLAUSES,
+  ];
+  const overdueOrClause = [
+    {
       scheduledAt: { $lt: now },
       status: { $in: PRE_START_ACTIVE_STATUSES },
-    }),
-    ServiceBooking.countDocuments(baseScheduled),
+    },
+    ...PRE_START_SLA_CLAUSES,
+  ];
+
+  // Single $facet aggregation replaces 5 separate countDocuments scans
+  const [facetCounts = {}] = await ServiceBooking.aggregate([
+    { $match: { ...baseScheduled, status: { $in: ACTIVE_UNCLOSED_STATUSES } } },
+    {
+      $facet: {
+        all: [{ $count: "c" }],
+        in_review: [{ $match: { $or: inReviewOrClause } }, { $count: "c" }],
+        unassigned: [
+          { $match: { technicianId: null, status: { $in: ["pending", "broadcasted", "open"] } } },
+          { $count: "c" },
+        ],
+        assigned: [
+          {
+            $match: {
+              technicianId: { $ne: null },
+              status: { $in: ["accepted", "on_the_way", "reached", "in_progress", "started"] },
+            },
+          },
+          { $count: "c" },
+        ],
+        overdue: [{ $match: { $or: overdueOrClause } }, { $count: "c" }],
+      },
+    },
   ]);
 
+  const pickCount = (arr) => (Array.isArray(arr) && arr[0]?.c ? arr[0].c : 0);
   const counts = {
-    in_review: countInReview,
-    unassigned: countUnassigned,
-    assigned: countAssigned,
-    overdue: countOverdue,
-    all: countAll,
+    in_review: pickCount(facetCounts.in_review),
+    unassigned: pickCount(facetCounts.unassigned),
+    assigned: pickCount(facetCounts.assigned),
+    overdue: pickCount(facetCounts.overdue),
+    all: pickCount(facetCounts.all),
   };
 
-  // Build filter query for current view
+  // Build filter query for current view ("all" cleanly defaults to active unclosed work)
   const query = { ...baseScheduled };
 
   const normStatus = String(status || "").trim().toLowerCase();
   if (normStatus === "in_review") {
     query.status = { $in: ACTIVE_UNCLOSED_STATUSES };
-    query.$or = [
-      { "scheduledPool.adminReviewStatus": "open" },
-      {
-        status: { $in: ["pending", "broadcasted", "open"] },
-        technicianId: null,
-        scheduledAt: { $lt: new Date(Date.now() + 2 * 60 * 60 * 1000) },
-      },
-    ];
+    query.$and = query.$and || [];
+    query.$and.push({ $or: inReviewOrClause });
   } else if (normStatus === "unassigned") {
     query.technicianId = null;
     query.status = { $in: ["pending", "broadcasted", "open"] };
@@ -659,9 +748,14 @@ export const listAdminScheduledPool = async ({
     query.technicianId = { $ne: null };
     query.status = { $in: ["accepted", "on_the_way", "reached", "in_progress", "started"] };
   } else if (normStatus === "overdue") {
-    query.scheduledAt = { $lt: now };
-    query.status = { $in: PRE_START_ACTIVE_STATUSES };
-  } else if (normStatus && normStatus !== "all") {
+    query.status = { $in: ACTIVE_UNCLOSED_STATUSES };
+    query.$and = query.$and || [];
+    query.$and.push({ $or: overdueOrClause });
+  } else if (normStatus === "history") {
+    query.status = { $in: HISTORY_STATUSES };
+  } else if (!normStatus || normStatus === "all") {
+    query.status = { $in: ACTIVE_UNCLOSED_STATUSES };
+  } else if (normStatus !== "all_including_history") {
     query.status = normStatus;
   }
 
@@ -669,7 +763,10 @@ export const listAdminScheduledPool = async ({
     query["scheduledPool.adminReviewStatus"] = reviewStatus;
   }
 
-  if (districtId && districtId !== "ALL") {
+  if (Array.isArray(scopedDistrictIds) && scopedDistrictIds.length > 0) {
+    query.districtId =
+      scopedDistrictIds.length === 1 ? scopedDistrictIds[0] : { $in: scopedDistrictIds };
+  } else if (districtId && districtId !== "ALL") {
     query.districtId = districtId;
   }
 
@@ -769,6 +866,12 @@ export const listAdminScheduledPool = async ({
         enabled: true,
         adminReviewStatus: booking.status === "pending" && !booking.technicianId ? "open" : "none",
       },
+      durationMinutes: booking.serviceId?.durationMinutes || booking.estimatedDurationMinutes || 60,
+      assignedAt: booking.assignedAt || null,
+      onTheWayAt: booking.onTheWayAt || null,
+      reachedAt: booking.reachedAt || null,
+      inProgressAt: booking.inProgressAt || null,
+      slaState: computeBookingSlaState(booking, now),
       createdAt: booking.createdAt,
     };
   });
@@ -867,27 +970,49 @@ export const getAdminEligibleTechniciansForBooking = async ({
   }
 
   const candidateIds = candidates.map((c) => c._id);
-  const [kycDocs, queueMap] = await Promise.all([
+  const [kycDocs, queueMap, activeImmediateRows, serviceAvailability] = await Promise.all([
     TechnicianKyc.find({ technicianId: { $in: candidateIds } })
       .select("technicianId verificationStatus bankVerified bankVerificationStatus kycVerified")
       .lean(),
     isInstant ? Promise.resolve(new Map()) : loadCommittedQueues(candidateIds),
+    ServiceBooking.find({
+      technicianId: { $in: candidateIds },
+      $or: [
+        { status: { $in: ["on_the_way", "reached", "in_progress"] } },
+        { status: { $in: ["accepted", "ACCEPTED"] }, bookingType: "instant" },
+      ],
+    })
+      .select("technicianId _id status")
+      .lean(),
+    serviceId && targetDistrictId
+      ? resolveServiceAvailability({ serviceId, districtId: targetDistrictId, cityZoneId: targetZoneId })
+      : Promise.resolve(null),
   ]);
 
   const kycMap = new Map(kycDocs.map((k) => [String(k.technicianId), k]));
+  const activeImmediateSet = new Set(
+    activeImmediateRows.map((row) => String(row.technicianId))
+  );
+
+  const eligibilityList = await mapEligibilityInChunks(candidates, (tech) =>
+    checkTechnicianEligibility({
+      technician: tech,
+      booking,
+      mode: isInstant ? "ACCEPT" : "FETCH",
+      context: {
+        technicianKyc: kycMap.get(String(tech._id)),
+        ...(serviceAvailability ? { serviceAvailability } : {}),
+      },
+    })
+  );
 
   const eligible = [];
   const ineligible = [];
 
-  for (const tech of candidates) {
+  for (let index = 0; index < candidates.length; index += 1) {
+    const tech = candidates[index];
     const techIdStr = String(tech._id);
-    const kyc = kycMap.get(techIdStr);
-    const eligibility = await checkTechnicianEligibility({
-      technician: tech,
-      booking,
-      mode: isInstant ? "ACCEPT" : "FETCH",
-      context: { technicianKyc: kyc },
-    });
+    const eligibility = eligibilityList[index];
 
     const user = tech.userId || {};
     const techName = `${user.fname || ""} ${user.lname || ""}`.trim() || "Technician";
@@ -902,13 +1027,7 @@ export const getAdminEligibleTechniciansForBooking = async ({
       }
     }
 
-    const activeImmediate = await ServiceBooking.findOne({
-      technicianId: tech._id,
-      $or: [
-        { status: { $in: ["on_the_way", "reached", "in_progress"] } },
-        { status: { $in: ["accepted", "ACCEPTED"] }, bookingType: "instant" },
-      ],
-    }).select("_id status").lean();
+    const hasActiveImmediate = activeImmediateSet.has(techIdStr);
 
     const offlineReason =
       isInstant && tech.availability?.isOnline !== true && !eligibility.reasons.includes("TECHNICIAN_OFFLINE")
@@ -918,7 +1037,7 @@ export const getAdminEligibleTechniciansForBooking = async ({
     const isFullyEligible =
       eligibility.eligible &&
       feasibilityResult.feasible &&
-      !activeImmediate &&
+      !hasActiveImmediate &&
       offlineReason.length === 0;
 
     const summary = {
@@ -930,7 +1049,7 @@ export const getAdminEligibleTechniciansForBooking = async ({
       distanceKm: eligibility.details?.distanceKm ?? null,
       serviceRadiusKm: tech.serviceRadiusKm || 10,
       activeJobsCount: (queue?.schedules || []).length,
-      hasActiveImmediateJob: Boolean(activeImmediate),
+      hasActiveImmediateJob: hasActiveImmediate,
       locationUpdatedAt: tech.locationUpdatedAt || null,
       gpsAgeSeconds: eligibility.details?.gpsAgeSeconds ?? null,
       feasibility: feasibilityResult,
@@ -939,7 +1058,7 @@ export const getAdminEligibleTechniciansForBooking = async ({
         ...eligibility.reasons,
         ...offlineReason,
         ...(feasibilityResult.feasible ? [] : [feasibilityResult.reason]),
-        ...(activeImmediate ? ["ACTIVE_JOB_IN_PROGRESS"] : []),
+        ...(hasActiveImmediate ? ["ACTIVE_JOB_IN_PROGRESS"] : []),
       ],
     };
 
@@ -1101,13 +1220,15 @@ export const adminAssignScheduledPoolBooking = async ({
       throw httpError(409, "Booking assignment conflict", "BOOKING_ASSIGNMENT_CONFLICT");
     }
 
+    let confirmedHold = null;
     try {
-      await confirmScheduledSlot({
+      const confirmed = await confirmScheduledSlot({
         bookingId,
         technicianId: technicianProfileId,
         session,
         adjustCapacity: false,
       });
+      confirmedHold = confirmed.hold;
     } catch (slotError) {
       if (slotError.code === "SLOT_HOLD_MISSING") {
         await createDirectSlotForLegacyHold({
@@ -1157,6 +1278,14 @@ export const adminAssignScheduledPoolBooking = async ({
     });
 
     await session.commitTransaction();
+
+    if (confirmedHold?.capacityKeys?.length) {
+      await confirmSlotCapacity(confirmedHold.capacityKeys).catch((error) => {
+        console.warn(
+          `[ADMIN_SCHEDULED_POOL_ASSIGN] capacity confirm failed booking=${bookingId}: ${error.message}`
+        );
+      });
+    }
 
     const customerId = booking.customerId?._id || booking.customerId;
     if (io && customerId) {
@@ -1209,24 +1338,49 @@ export const adminAssignScheduledPoolBooking = async ({
  * Releases previous technician's active slot, validates replacement technician,
  * creates new slot and updates assignment history within a transaction.
  */
-export const adminReassignScheduledPoolBooking = async ({
+/**
+ * Unified transactional Admin Reassign / Recover for BOTH Instant and Scheduled bookings.
+ * Handles active assigned bookings (accepted, on_the_way, reached, in_progress, started)
+ * as well as recovering non-refunded cancelled/expired bookings or unassigned bookings.
+ */
+export const adminReassignBooking = async ({
   bookingId,
   toTechnicianId,
   reason = null,
   adminUser,
   io = null,
   now = new Date(),
+  allowReactivate = true,
 }) => {
   const current = await ServiceBooking.findById(bookingId).lean();
   if (!current) throw httpError(404, "Booking not found", "BOOKING_NOT_FOUND");
-  if (!current.technicianId) {
-    throw httpError(400, "Booking is not currently assigned. Use manual assign instead.", "BOOKING_NOT_ASSIGNED");
+  const isInstant = current.bookingType === "instant";
+  if (!["instant", "schedule"].includes(current.bookingType)) {
+    throw httpError(400, "Unsupported booking type for technician reassignment", "INVALID_BOOKING_TYPE");
   }
-  if (!["accepted", "pending", "broadcasted"].includes(current.status)) {
-    throw httpError(400, `Cannot reassign booking in status ${current.status}`, "INVALID_STATUS_FOR_REASSIGN");
+  if (current.status === "completed") {
+    throw httpError(409, "Completed booking cannot be reassigned", "BOOKING_COMPLETED");
   }
-  const oldTechnicianId = current.technicianId;
-  if (String(oldTechnicianId) === String(toTechnicianId)) {
+
+  const isClosedRecoverable = ["cancelled", "canceled", "expired"].includes(current.status);
+  if (isClosedRecoverable) {
+    if (!allowReactivate) {
+      throw httpError(400, `Cannot reassign booking in status ${current.status}`, "INVALID_STATUS_FOR_REASSIGN");
+    }
+    if (String(current.paymentStatus || "").toLowerCase() === "refunded") {
+      throw httpError(409, "Refunded booking cannot be reactivated — create a new booking.", "BOOKING_REFUNDED");
+    }
+  }
+
+  // Unassigned pending/broadcasted -> delegate to clean assign path
+  if (!current.technicianId && ["pending", "broadcasted", "open"].includes(current.status)) {
+    return isInstant
+      ? adminAssignInstantBooking({ bookingId, technicianProfileId: toTechnicianId, reason, adminUser, io, now })
+      : adminAssignScheduledPoolBooking({ bookingId, technicianProfileId: toTechnicianId, reason, adminUser, io, now });
+  }
+
+  const oldTechnicianId = current.technicianId || null;
+  if (oldTechnicianId && String(oldTechnicianId) === String(toTechnicianId)) {
     throw httpError(400, "Replacement technician must be different from current technician", "SAME_TECHNICIAN");
   }
 
@@ -1235,20 +1389,29 @@ export const adminReassignScheduledPoolBooking = async ({
     .lean();
   if (!replacementTech) throw httpError(404, "Replacement technician not found", "TECHNICIAN_NOT_FOUND");
 
+  if (isInstant) {
+    if (replacementTech.availability?.isOnline !== true) {
+      throw httpError(409, "Replacement technician is currently offline for instant jobs.", "TECHNICIAN_OFFLINE");
+    }
+    await assertNoActiveImmediateJob(toTechnicianId);
+  }
+
   const candidateForEligibility = { ...current, technicianId: null };
   const [queueMap, eligibility] = await Promise.all([
-    loadCommittedQueues([toTechnicianId]),
+    isInstant ? Promise.resolve(new Map()) : loadCommittedQueues([toTechnicianId]),
     checkTechnicianEligibility({ technician: replacementTech, booking: candidateForEligibility, mode: "ACCEPT" }),
   ]);
   if (!eligibility.eligible) {
     throw httpError(403, `Replacement technician is not eligible: ${eligibility.reasons.join(", ")}`, "NOT_ELIGIBLE");
   }
 
-  ensureQueueFeasible({
-    candidate: current,
-    queue: queueMap.get(String(toTechnicianId)),
-    technician: replacementTech,
-  });
+  if (!isInstant) {
+    ensureQueueFeasible({
+      candidate: current,
+      queue: queueMap.get(String(toTechnicianId)),
+      technician: replacementTech,
+    });
+  }
 
   const dispatchLockAt = new Date(Date.now() + DISPATCH_LOCK_MS);
   const locked = await TechnicianProfile.findOneAndUpdate(
@@ -1271,39 +1434,46 @@ export const adminReassignScheduledPoolBooking = async ({
     session = await mongoose.startSession();
     session.startTransaction();
 
-    await TechnicianSlot.updateMany(
-      { bookingId, technicianId: oldTechnicianId, active: true },
-      { $set: { active: false, releasedAt: now, releaseReason: "admin_reassigned" } },
-      { session }
-    );
+    if (!isInstant && oldTechnicianId) {
+      await TechnicianSlot.updateMany(
+        { bookingId, technicianId: oldTechnicianId, active: true },
+        { $set: { active: false, releasedAt: now, releaseReason: "admin_reassigned" } },
+        { session }
+      );
+    }
 
-    const slot = current.slotKey
-      ? {
-          slotKey: current.slotKey,
-          slotValue: current.slotValue,
-          slotLabel: current.slotLabel,
-          slotStartAt: current.slotStartAt,
-          slotEndAt: current.slotEndAt,
-        }
-      : getSlotForTime(current.scheduledAt);
+    if (!isInstant) {
+      const derivedSlot = getSlotForTime(current.scheduledAt || now);
+      const fallbackStart = derivedSlot?.slotStartAt || current.scheduledAt || now;
+      const fallbackEnd =
+        derivedSlot?.slotEndAt || new Date(new Date(fallbackStart).getTime() + 3 * 60 * 60 * 1000);
+      const slotKey = current.slotKey || derivedSlot?.slotKey || null;
+      const slot = {
+        slotKey,
+        slotValue: current.slotValue || derivedSlot?.slotValue || slotKey?.split("|")[1] || null,
+        slotLabel: current.slotLabel || derivedSlot?.slotLabel || null,
+        slotStartAt: current.slotStartAt || fallbackStart,
+        slotEndAt: current.slotEndAt || fallbackEnd,
+      };
 
-    await TechnicianSlot.create(
-      [
-        {
-          technicianId: toTechnicianId,
-          bookingId,
-          slotKey: slot.slotKey,
-          slotStartAt: slot.slotStartAt,
-          slotEndAt: slot.slotEndAt,
-          role: "primary",
-          active: true,
-          source: "replacement",
-          assignedAt: now,
-          metadata: { reassignedBy: adminUser?.userId, reason },
-        },
-      ],
-      { session }
-    );
+      await TechnicianSlot.create(
+        [
+          {
+            technicianId: toTechnicianId,
+            bookingId,
+            slotKey: slot.slotKey,
+            slotStartAt: slot.slotStartAt,
+            slotEndAt: slot.slotEndAt,
+            role: "primary",
+            active: true,
+            source: "replacement",
+            assignedAt: now,
+            metadata: { reassignedBy: adminUser?.userId, reason },
+          },
+        ],
+        { session }
+      );
+    }
 
     const user = await User.findById(replacementTech.userId)
       .session(session)
@@ -1314,59 +1484,90 @@ export const adminReassignScheduledPoolBooking = async ({
       deleted: false,
     };
     const attemptCount = Array.isArray(current.assignmentAttempts) ? current.assignmentAttempts.length : 0;
+    const cleanReason = reason ? String(reason).trim() : "Reassigned by admin";
+    const pushEntries = [];
+    if (oldTechnicianId) {
+      pushEntries.push({
+        technicianId: oldTechnicianId,
+        attemptNumber: attemptCount + 1,
+        status: "released",
+        releasedAt: now,
+        releaseReason: `admin_reassigned: ${cleanReason}`,
+        assignedBy: adminUser?.userId || null,
+        assignedByRole: adminUser?.role || "Admin",
+      });
+    }
+    pushEntries.push({
+      technicianId: toTechnicianId,
+      attemptNumber: attemptCount + pushEntries.length + 1,
+      status: "assigned",
+      acceptedAt: now,
+      reason: cleanReason,
+      assignedBy: adminUser?.userId || null,
+      assignedByRole: adminUser?.role || "Admin",
+    });
+
+    const setFields = {
+      technicianId: toTechnicianId,
+      status: "accepted",
+      assignmentStatus: "assigned",
+      assignedAt: now,
+      onTheWayAt: null,
+      reachedAt: null,
+      inProgressAt: null,
+      completionPinnedAt: null,
+      completionOtpRequestedAt: null,
+      slaAlertSentAt: null,
+      slaAlertReason: null,
+      customerStatusLabel: null,
+      cancellationStatus: "active",
+      cancelledBy: null,
+      cancelledAt: null,
+      cancelReason: null,
+      technicianSnapshot,
+      autoCancelAt: isInstant ? new Date(now.getTime() + 30 * 60 * 1000) : null,
+    };
+
+    if (!isInstant) {
+      setFields["scheduledPool.claimedAt"] = now;
+      setFields["scheduledPool.claimedBy"] = toTechnicianId;
+      setFields["scheduledPool.claimedVia"] = "admin";
+      setFields["scheduledPool.assignedBy"] = adminUser?.userId || null;
+      setFields["scheduledPool.adminReviewStatus"] = "closed";
+    }
 
     const updatedBooking = await ServiceBooking.findOneAndUpdate(
       { _id: bookingId },
       {
-        $set: {
-          technicianId: toTechnicianId,
-          status: "accepted",
-          assignmentStatus: "assigned",
-          assignedAt: now,
-          technicianSnapshot,
-          "scheduledPool.claimedAt": now,
-          "scheduledPool.claimedBy": toTechnicianId,
-          "scheduledPool.claimedVia": "admin",
-          "scheduledPool.assignedBy": adminUser?.userId || null,
-          "scheduledPool.adminReviewStatus": "closed",
-        },
+        $set: setFields,
         $inc: { version: 1 },
-        $push: {
-          assignmentAttempts: {
-            $each: [
-              {
-                technicianId: oldTechnicianId,
-                attemptNumber: attemptCount + 1,
-                status: "released",
-                releasedAt: now,
-                releaseReason: `admin_reassigned: ${reason || "Reassigned by admin"}`,
-                assignedBy: adminUser?.userId || null,
-              },
-              {
-                technicianId: toTechnicianId,
-                attemptNumber: attemptCount + 2,
-                status: "assigned",
-                acceptedAt: now,
-                assignedBy: adminUser?.userId || null,
-              },
-            ],
-          },
-        },
+        $push: { assignmentAttempts: { $each: pushEntries } },
       },
       { new: true, session }
     )
       .populate("customerId")
       .populate({ path: "serviceId", populate: { path: "categoryId" } });
 
+    await JobBroadcast.updateMany(
+      { bookingId, status: "sent" },
+      { $set: { status: "expired", respondedAt: now, expiredAt: now, expiredReason: "admin_reassign" } },
+      { session }
+    );
+    await DispatchOutbox.updateMany(
+      { bookingId, status: { $in: ["pending", "inflight"] } },
+      { $set: { status: "done", completedAt: now, lastError: "admin_reassign" } },
+      { session }
+    );
+
     await writeAuditLog({
       actor: adminUser?.userId || null,
       actorRole: adminUser?.role || "Admin",
-      action: "ADMIN_SCHEDULED_POOL_REASSIGN",
+      action: isInstant ? "ADMIN_INSTANT_REASSIGN" : "ADMIN_SCHEDULED_POOL_REASSIGN",
       targetType: "ServiceBooking",
       targetId: bookingId,
-      before: { technicianId: String(oldTechnicianId) },
-      after: { technicianId: String(toTechnicianId), reason },
-      reason: reason || "Admin reassigned technician",
+      before: { status: current.status, technicianId: oldTechnicianId ? String(oldTechnicianId) : null },
+      after: { status: "accepted", technicianId: String(toTechnicianId), reason: cleanReason },
+      reason: cleanReason,
       session,
     });
 
@@ -1382,20 +1583,26 @@ export const adminReassignScheduledPoolBooking = async ({
           status: "accepted",
         });
       }
-      emitJobsChanged(io, oldTechnicianId, {
-        action: "job_reassigned_away",
-        bookingId: updatedBooking._id,
-      });
+      if (oldTechnicianId) {
+        emitJobsChanged(io, oldTechnicianId, {
+          action: "job_reassigned_away",
+          bookingId: updatedBooking._id,
+        });
+      }
       emitJobsChanged(io, toTechnicianId, {
         action: "job_assigned",
         bookingId: updatedBooking._id,
       });
-      io.to("admin_dashboard").emit("scheduled_pool_reassigned", {
-        bookingId: String(updatedBooking._id),
-        fromTechnicianId: String(oldTechnicianId),
-        toTechnicianId: String(toTechnicianId),
-        adminUserId: String(adminUser?.userId || ""),
-      });
+      io.to("admin_dashboard").emit(
+        isInstant ? "booking_assigned" : "scheduled_pool_reassigned",
+        {
+          bookingId: String(updatedBooking._id),
+          fromTechnicianId: oldTechnicianId ? String(oldTechnicianId) : null,
+          toTechnicianId: String(toTechnicianId),
+          bookingType: current.bookingType,
+          adminUserId: String(adminUser?.userId || ""),
+        }
+      );
     }
 
     return updatedBooking;
@@ -1423,6 +1630,153 @@ export const adminReassignScheduledPoolBooking = async ({
       { $set: { dispatchLockUntil: new Date() } }
     ).catch(() => {});
   }
+};
+
+export const adminReassignScheduledPoolBooking = async (params) =>
+  adminReassignBooking(params);
+
+/**
+ * Unassign an unresponsive or stalled technician cleanly and reopen the job
+ * to nearby technicians (Instant -> fresh broadcast; Scheduled -> Scheduled Pool).
+ */
+export const adminReleaseTechnicianBooking = async ({
+  bookingId,
+  reason = null,
+  adminUser,
+  io = null,
+  now = new Date(),
+}) => {
+  const current = await ServiceBooking.findById(bookingId).lean();
+  if (!current) throw httpError(404, "Booking not found", "BOOKING_NOT_FOUND");
+  if (!current.technicianId) {
+    throw httpError(400, "No technician is currently assigned to release.", "BOOKING_NOT_ASSIGNED");
+  }
+  if (["completed", "cancelled", "canceled", "expired"].includes(current.status)) {
+    throw httpError(409, `Booking is already ${current.status}.`, "BOOKING_CLOSED");
+  }
+
+  const oldTechnicianId = current.technicianId;
+  const isInstant = current.bookingType === "instant";
+  const cleanReason = reason ? String(reason).trim() : "Technician released by admin";
+  const attemptCount = Array.isArray(current.assignmentAttempts) ? current.assignmentAttempts.length : 0;
+
+  let session = null;
+  let updatedBooking = null;
+  try {
+    session = await mongoose.startSession();
+    session.startTransaction();
+
+    if (!isInstant) {
+      await TechnicianSlot.updateMany(
+        { bookingId, technicianId: oldTechnicianId, active: true },
+        { $set: { active: false, releasedAt: now, releaseReason: "admin_released" } },
+        { session }
+      );
+    }
+
+    const setFields = {
+      technicianId: null,
+      status: "pending",
+      assignmentStatus: "unassigned",
+      assignedAt: null,
+      onTheWayAt: null,
+      reachedAt: null,
+      inProgressAt: null,
+      completionPinnedAt: null,
+      completionOtpRequestedAt: null,
+      slaAlertSentAt: null,
+      slaAlertReason: null,
+      autoCancelAt: isInstant ? new Date(now.getTime() + 15 * 60 * 1000) : null,
+      customerStatusLabel: isInstant
+        ? "Finding a new nearby technician"
+        : "Awaiting scheduled job pool claim",
+    };
+
+    if (!isInstant) {
+      setFields["scheduledPool.enabled"] = true;
+      setFields["scheduledPool.adminReviewStatus"] = "open";
+      setFields["scheduledPool.claimedAt"] = null;
+      setFields["scheduledPool.claimedBy"] = null;
+      setFields["scheduledPool.claimedVia"] = null;
+      setFields["scheduledPool.adminEscalationReason"] = cleanReason;
+    }
+
+    updatedBooking = await ServiceBooking.findOneAndUpdate(
+      { _id: bookingId, technicianId: oldTechnicianId },
+      {
+        $set: setFields,
+        $inc: { version: 1 },
+        $push: {
+          assignmentAttempts: {
+            technicianId: oldTechnicianId,
+            attemptNumber: attemptCount + 1,
+            status: "released",
+            acceptedAt: current.assignedAt || null,
+            releasedAt: now,
+            releaseReason: `admin_released: ${cleanReason}`,
+            reason: cleanReason,
+            assignedBy: adminUser?.userId || null,
+            assignedByRole: adminUser?.role || "Admin",
+          },
+        },
+      },
+      { new: true, session }
+    ).lean();
+
+    await JobBroadcast.updateMany(
+      { bookingId, status: "sent" },
+      { $set: { status: "expired", respondedAt: now, expiredAt: now, expiredReason: "admin_released" } },
+      { session }
+    );
+
+    await writeAuditLog({
+      actor: adminUser?.userId || null,
+      actorRole: adminUser?.role || "Admin",
+      action: "ADMIN_RELEASE_TECHNICIAN",
+      targetType: "ServiceBooking",
+      targetId: bookingId,
+      before: { status: current.status, technicianId: String(oldTechnicianId) },
+      after: { status: "pending", technicianId: null, reason: cleanReason },
+      reason: cleanReason,
+      session,
+    });
+
+    await session.commitTransaction();
+  } catch (err) {
+    try {
+      if (session?.inTransaction()) await session.abortTransaction();
+    } catch {
+      /* already aborted */
+    }
+    throw err;
+  } finally {
+    session?.endSession();
+  }
+
+  let matchResult = null;
+  if (isInstant) {
+    matchResult = await matchAndBroadcastBooking(bookingId, io).catch((err) => ({
+      error: err?.message,
+    }));
+  }
+
+  if (io) {
+    emitJobsChanged(io, oldTechnicianId, {
+      action: "job_released_by_admin",
+      bookingId: String(bookingId),
+    });
+  }
+
+  emitAdminDashboardEvent(
+    isInstant ? SOCKET_EVENTS.BOOKING_RESCHEDULED : "scheduled_pool_reopened",
+    {
+      bookingId: String(bookingId),
+      action: "technician_released",
+      releasedTechnicianId: String(oldTechnicianId),
+    }
+  );
+
+  return { booking: updatedBooking, matchResult };
 };
 
 /**
@@ -2031,11 +2385,16 @@ export const adminNotifyScheduledPoolBooking = async ({
  * Operations telemetry metrics for scheduled job pool:
  * unclaimed pool age, time to assign, overdue count, and release counts per technician.
  */
-export const getScheduledPoolMetrics = async () => {
+export const getScheduledPoolMetrics = async ({ scopedDistrictIds = null } = {}) => {
   const now = new Date();
   const thirtyDaysAgo = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
+  const districtScope =
+    Array.isArray(scopedDistrictIds) && scopedDistrictIds.length > 0
+      ? { districtId: scopedDistrictIds.length === 1 ? scopedDistrictIds[0] : { $in: scopedDistrictIds } }
+      : {};
   const baseQuery = {
     isArchived: { $ne: true },
+    ...districtScope,
     $or: [{ "scheduledPool.enabled": true }, { bookingType: "schedule" }],
   };
 
@@ -2057,7 +2416,7 @@ export const getScheduledPoolMetrics = async () => {
       .limit(500)
       .lean(),
     ServiceBooking.aggregate([
-      { $match: { isArchived: { $ne: true }, "assignmentAttempts.status": "released" } },
+      { $match: { isArchived: { $ne: true }, ...districtScope, "assignmentAttempts.status": "released" } },
       { $unwind: "$assignmentAttempts" },
       { $match: { "assignmentAttempts.status": "released" } },
       {
@@ -2144,6 +2503,8 @@ export const scheduledPoolService = {
   adminAssignInstantBooking,
   adminNotifyScheduledPoolBooking,
   getScheduledPoolMetrics,
+  adminReassignBooking,
+  adminReleaseTechnicianBooking,
   adminReassignScheduledPoolBooking,
   adminReopenScheduledPoolBooking,
   runScheduledPoolWatchdog,

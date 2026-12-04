@@ -323,10 +323,10 @@ export const evaluateTechnicianEligibility = async ({
   const isScheduled = booking.bookingType === "schedule";
 
   // 4. TECHNICIAN ONLINE STATUS
-  // Scheduled offers may be pushed to offline technicians. Online presence is
-  // still required when accepting a job (and for the instant feed).
+  // Scheduled pool jobs are claimable while offline; only instant jobs require
+  // live online presence.
   details.online = tech.availability?.isOnline === true;
-  const requireOnline = !isScheduled || mode === "ACCEPT";
+  const requireOnline = !isScheduled;
   if (requireOnline && !details.online) reasons.push("TECHNICIAN_OFFLINE");
 
   // 5. SERVICE SKILL CHECK
@@ -341,17 +341,16 @@ export const evaluateTechnicianEligibility = async ({
   }
 
   // 6. GPS VALIDITY & FRESHNESS (mode-dependent threshold)
-  // Scheduled matching is based on the registered service area and the stable
-  // service base location; stale live GPS must not block an offer.
+  // Scheduled eligibility is based on approved service-area permissions
+  // (city/zone) and skill rather than live GPS or customer-to-tech distance.
   const origin = getTechnicianOrigin(tech, booking.bookingType);
   details.originSource = origin?.source || null;
   if (isScheduled) {
     details.validGps = Boolean(origin);
     details.gpsFresh = true;
-    details.gpsReason = origin ? "SCHEDULED_ORIGIN" : "NO_SCHEDULED_ORIGIN";
+    details.gpsReason = origin ? "SCHEDULED_ORIGIN" : "SCHEDULED_AREA_PERMISSION_ONLY";
     details.gpsAgeSeconds = null;
     details.gpsThresholdSeconds = 0;
-    if (!origin) reasons.push("MISSING_LOCATION");
   } else {
     const redisPingMs = hasShared("redisPingMs")
       ? shared.redisPingMs
@@ -415,22 +414,25 @@ export const evaluateTechnicianEligibility = async ({
     }
   }
 
-  // 12. DYNAMIC RADIUS GATE (single canonical haversine)
-  // Scheduled: distance is measured from the service base location (or
-  // last-known GPS fallback) instead of requiring a fresh live ping.
-  if (details.validGps && hasJobCoords) {
+  // 12. DYNAMIC RADIUS GATE (instant only — scheduled uses approved city/zone)
+  if (!isScheduled && details.validGps && hasJobCoords) {
     const distMeters = calculateDistanceMeters(origin?.location, booking.location);
     details.distanceMeters = distMeters;
     details.distanceKm = distMeters != null ? Number((distMeters / 1000).toFixed(2)) : null;
-    
+
     const maxRadiusMeters = getEffectiveRadiusMeters(tech);
     details.effectiveRadiusMeters = maxRadiusMeters;
-    
+
     details.radiusPassed = distMeters != null && distMeters <= maxRadiusMeters;
     if (!details.radiusPassed) {
       reasons.push("RADIUS_EXCEEDED");
       reasons.push("TECHNICIAN_OUTSIDE_RADIUS");
     }
+  } else if (isScheduled && origin?.location && hasJobCoords) {
+    const distMeters = calculateDistanceMeters(origin.location, booking.location);
+    details.distanceMeters = distMeters;
+    details.distanceKm = distMeters != null ? Number((distMeters / 1000).toFixed(2)) : null;
+    details.radiusPassed = true;
   }
 
   // 13. JOB ALREADY ASSIGNED CHECK

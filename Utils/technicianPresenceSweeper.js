@@ -3,6 +3,7 @@ import ServiceBooking from "../Schemas/ServiceBooking.js";
 import JobBroadcast from "../Schemas/TechnicianBroadcast.js";
 import { geoRemove, getTechLastPings } from "./technicianGeo.js";
 import { emitJobsChanged } from "./sendNotification.js";
+import { emitAdminDashboardEvent } from "./adminRealtime.js";
 import { SOCKET_EVENTS, SOCKET_ROOMS } from "./socketConstants.js";
 import { STALENESS_SECONDS, checkGpsValid } from "./locationConfig.js";
 import { METRIC_KEYS, recordMetric } from "./broadcastMetrics.js";
@@ -156,6 +157,12 @@ export const runTechnicianPresenceSweep = async (io = ioRef, nowOverride = null)
     }
 
     const offline = offlineTechs.length;
+    if (offline > 0) {
+      emitAdminDashboardEvent(SOCKET_EVENTS.TECHNICIAN_CHANGED, {
+        action: "presence_offline",
+        count: offline,
+      });
+    }
     recordMetric(METRIC_KEYS.TECHS_AUTO_OFFLINE, offline);
     console.log(`[PresenceSweeper] auto-offline ${offline}/${staleTechs.length} stale technicians`);
     return { offline, checked: staleTechs.length };

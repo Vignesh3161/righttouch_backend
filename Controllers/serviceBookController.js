@@ -25,12 +25,22 @@ import { checkTechnicianActivation } from "../Utils/technicianActivation.js";
 import { canTransition, normalizeBookingStatus } from "../Utils/bookingStatus.js";
 import { resolveCommissionSnapshot } from "../Utils/commission.js";
 import { paiseToRupees, percentageOf, rupeesToPaise, splitInclusiveGst, toPaise, isPayableTotalPaise } from "../Utils/money.js";
+import { computeCancellationQuote } from "../Utils/cancellationPolicy.js";
+import { settleCancellationPayment } from "../Utils/cancellationSettlement.js";
 import { failLegacy } from "../Utils/apiResponse.js";
 import { toBookingCreatedDTO, toBookingCancelledDTO } from "../Utils/socketDTO.js";
 import { buildJobScheduleFields } from "../Utils/jobPayload.js";
 import { coerceTipAmountPaise } from "../Utils/tip.js";
 import { assertCustomerCanBook } from "../Services/strikeService.js";
 import { notifyCustomerOfRebroadcast } from "../Utils/sendReminder.js";
+import { emitAdminDashboardEvent } from "../Utils/adminRealtime.js";
+import { SOCKET_EVENTS } from "../Utils/socketConstants.js";
+import { computeBookingSlaState, buildSlaMongoClauses } from "../Utils/bookingSla.js";
+import {
+  assertDistrictInScope,
+  resolveScopedDistrictIds,
+  shouldEnforceDistrictScope,
+} from "../Utils/districtScope.js";
 import {
   resolveScheduleInput,
   resolveServiceZoneAvailability,
@@ -65,6 +75,10 @@ import {
 } from "../Utils/schedulingConfig.js";
 import { checkTechnicianEligibility, getTechnicianOrigin } from "../Services/technicianEligibilityService.js";
 import { getSlotAvailability, assertServiceFitsSlot } from "../Services/slotAvailabilityService.js";
+import {
+  checkInstantAvailability,
+  buildInstantUnavailableResponse,
+} from "../Services/instantAvailabilityService.js";
 import {
   prepareScheduledBooking,
   releaseScheduledSlot,
@@ -180,6 +194,11 @@ export const fireBookingCompletedSideEffects = async (booking, technicianProfile
         type: "BOOKING_COMPLETED",
       });
     }
+    emitAdminDashboardEvent(SOCKET_EVENTS.BOOKING_COMPLETED, {
+      bookingId: String(booking._id),
+      districtId: booking.districtId ? String(booking.districtId) : null,
+      status: "completed",
+    });
   }
 
   // Re-broadcast pending jobs to this technician only
@@ -305,6 +324,30 @@ export const createBooking = async (req, res) => {
         code: "SERVICE_NOT_AVAILABLE",
         result: { reason: "LOCATION_REQUIRED" },
       });
+    }
+
+    // ⚡ Instant bookings require at least one eligible technician *before* any
+    // booking row is created. Scheduled bookings use Admin slot capacity instead.
+    if (bookingType === "instant") {
+      const instantAvailability = await checkInstantAvailability({
+        serviceId,
+        latitude: resolvedLocation.latitude,
+        longitude: resolvedLocation.longitude,
+        cityZoneId: resolvedZoneId,
+      });
+      if (!instantAvailability.available) {
+        const unavailable = buildInstantUnavailableResponse({
+          serviceId,
+          serviceName: service.serviceName,
+          availability: instantAvailability,
+        });
+        return res.status(409).json({
+          success: false,
+          message: unavailable.message,
+          code: unavailable.code,
+          result: unavailable.result,
+        });
+      }
     }
 
     // 💰 SERVER-SIDE SPLIT — commission on service amount only; GST separate;
@@ -1024,10 +1067,9 @@ export const getBookingSchedule = async (req, res) => {
     await refreshSlotConfigIfStale();
 
     const { serviceId, addressId } = req.query;
-    let availability = {
-      enabled: false,
-      reason: "service_required",
-    };
+    let availability = null;
+    let districtId = null;
+    let cityZoneId = null;
 
     if (serviceId) {
       if (!mongoose.Types.ObjectId.isValid(serviceId)) {
@@ -1058,39 +1100,139 @@ export const getBookingSchedule = async (req, res) => {
             }
           }
 
-          if (!location) {
-            availability = { enabled: false, reason: "location_required" };
-          } else {
+          if (location) {
             const zoneCheck = await resolveServiceZoneAvailability({
               service,
               latitude: location.latitude,
               longitude: location.longitude,
             });
-            if (!zoneCheck.ok) {
+            if (zoneCheck.ok) {
+              districtId = zoneCheck.districtId;
+              cityZoneId = zoneCheck.zoneId;
+            } else {
               availability = {
                 enabled: true,
                 available: false,
                 reason: zoneCheck.reason || "SERVICE_NOT_AVAILABLE",
                 days: {},
               };
-            } else {
-              availability = await getSlotAvailability({
-                serviceId,
-                districtId: zoneCheck.districtId,
-                cityZoneId: zoneCheck.zoneId,
-                latitude: location.latitude,
-                longitude: location.longitude,
-              }) || { enabled: false, reason: "disabled" };
             }
           }
         }
       }
     }
 
+    if (!availability) {
+      availability = await getSlotAvailability({
+        serviceId: serviceId || null,
+        districtId,
+        cityZoneId,
+        checkTechnicianAvailability: false,
+      }) || { enabled: false, reason: "disabled" };
+    }
+
     return res.status(200).json({
       success: true,
       message: "Booking schedule options",
       result: getBookingSchedulePayload(new Date(), undefined, availability),
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: error.message,
+      result: { error: error.message },
+    });
+  }
+};
+
+
+/* =====================================================
+   GET INSTANT AVAILABILITY (STRICT SUPPLY PRE-CHECK)
+===================================================== */
+export const getInstantAvailability = async (req, res) => {
+  try {
+    const serviceId = req.query.serviceId || req.body?.serviceId;
+    if (!serviceId || !mongoose.Types.ObjectId.isValid(serviceId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid serviceId format",
+        code: "INVALID_SERVICE_ID",
+        result: {},
+      });
+    }
+
+    const service = await Service.findById(serviceId).select("_id serviceName isActive durationMinutes").lean();
+    if (!service || service.isActive === false) {
+      return res.status(404).json({
+        success: false,
+        message: "Service not found or inactive",
+        code: "SERVICE_UNAVAILABLE",
+        result: {},
+      });
+    }
+
+    const latitude = toFiniteNumber(req.query.latitude ?? req.query.lat);
+    const longitude = toFiniteNumber(req.query.longitude ?? req.query.lng ?? req.query.lon);
+    let location = null;
+
+    if (Number.isFinite(latitude) && Number.isFinite(longitude)) {
+      location = { latitude, longitude };
+    } else if (req.query.addressId && req.user?.userId) {
+      const resolved = await resolveUserLocation({
+        locationType: "saved",
+        addressId: req.query.addressId,
+        userId: req.user.userId,
+      });
+      if (resolved?.success) {
+        location = { latitude: resolved.latitude, longitude: resolved.longitude };
+      }
+    }
+
+    if (!location) {
+      return res.status(400).json({
+        success: false,
+        message: "A valid location (latitude/longitude or addressId) is required",
+        code: "LOCATION_REQUIRED",
+        result: {},
+      });
+    }
+
+    const zoneCheck = await resolveServiceZoneAvailability({
+      service,
+      latitude: location.latitude,
+      longitude: location.longitude,
+    });
+    if (!zoneCheck.ok) {
+      return res.status(400).json({
+        success: false,
+        message: zoneCheck.error,
+        code: zoneCheck.code || "SERVICE_NOT_AVAILABLE",
+        result: { reason: zoneCheck.reason },
+      });
+    }
+
+    const availability = await checkInstantAvailability({
+      serviceId,
+      latitude: location.latitude,
+      longitude: location.longitude,
+      cityZoneId: zoneCheck.zoneId,
+      limit: req.query.limit,
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: availability.available
+        ? "Technician available for instant booking"
+        : "No technicians are currently available for this service",
+      result: {
+        serviceId: String(serviceId),
+        serviceName: service.serviceName,
+        available: availability.available,
+        eligibleCount: availability.eligibleCount,
+        reason: availability.reason,
+        cityZoneId: zoneCheck.zoneId,
+        districtId: zoneCheck.districtId,
+      },
     });
   } catch (error) {
     return res.status(500).json({
@@ -2202,6 +2344,18 @@ export const updateBookingStatus = async (req, res) => {
     const { baseAmount, ...bookingWithoutBaseAmount } = bookingData;
     bookingWithoutBaseAmount.technicianAmount = bookingData.serviceId?.technicianAmount || bookingData.technicianAmount || 0;
 
+    const statusEventMap = {
+      on_the_way: SOCKET_EVENTS.TECHNICIAN_STARTED_TRAVEL,
+      reached: SOCKET_EVENTS.BOOKING_ARRIVED,
+      in_progress: SOCKET_EVENTS.BOOKING_STARTED,
+      completed: SOCKET_EVENTS.BOOKING_COMPLETED,
+    };
+    emitAdminDashboardEvent(statusEventMap[status] || SOCKET_EVENTS.BOOKING_STARTED, {
+      bookingId: String(booking._id),
+      districtId: booking.districtId ? String(booking.districtId) : null,
+      status,
+    });
+
     return res.status(200).json({
       success: true,
       message: "Status updated",
@@ -2565,6 +2719,10 @@ export const reportCustomerNoShow = async (req, res) => {
         message: "Your technician reported that you were not available. Please respond within 10 minutes.",
       });
     }
+    emitAdminDashboardEvent(SOCKET_EVENTS.CUSTOMER_NO_SHOW_REPORTED, {
+      bookingId: String(updated._id),
+      districtId: updated.districtId ? String(updated.districtId) : null,
+    });
     const { sendPushNotification } = await import("../Utils/sendNotification.js");
     await sendPushNotification(updated.customerId.toString(), {
       title: "Technician waiting",
@@ -2643,6 +2801,11 @@ export const respondToCustomerNoShow = async (req, res) => {
         compensationStatus: updated.customerNoShowCompensationStatus,
       });
     }
+    emitAdminDashboardEvent(SOCKET_EVENTS.CUSTOMER_NO_SHOW_CONFIRMED, {
+      bookingId: String(id),
+      districtId: updated.districtId ? String(updated.districtId) : null,
+      compensationStatus: updated.customerNoShowCompensationStatus,
+    });
     return res.status(200).json({
       success: true,
       message: "No-show confirmed. Compensation is recorded for admin review; no automatic payout is made.",
@@ -2684,39 +2847,23 @@ export const cancelBooking = async (req, res) => {
     if (booking.status === "cancelled" || booking.status === "completed") {
       return res.status(400).json({ success: false, message: "Booking cannot be cancelled in current status" });
     }
+    if (booking.status === "in_progress") {
+      return res.status(409).json({
+        success: false,
+        code: "CANCELLATION_CLOSED",
+        message: "Service work has already started. Contact support for assistance.",
+        result: { status: booking.status },
+      });
+    }
 
     const now = new Date();
-    let fee = 0;
-    const isLate = booking.assignedAt && (now - new Date(booking.assignedAt)) > 20 * 60 * 1000 && ["accepted"].includes(booking.status);
-    const isScheduledLate = booking.scheduledAt && now > new Date(booking.scheduledAt.getTime() + 15 * 60 * 1000) && ["accepted", "on_the_way"].includes(booking.status);
 
-    // 🏆 RULE 3: Free cancellation if technician is late > 15-20 mins
-    if (isLate || isScheduledLate) {
-      fee = 0;
-    } else {
-      if (booking.bookingType === "schedule") {
-        const timeToSlot = (new Date(booking.scheduledAt) - now) / (1000 * 60 * 60);
-
-        if (booking.status === "reached") {
-          fee = 120; // At-Door Cancellation
-        } else if (timeToSlot < 2) {
-          fee = 100; // Late Cancellation (< 2 hours)
-        } else if (timeToSlot < 3) {
-          fee = 50; // Intermediate (implied between 3 and 2) or custom rule
-        } else {
-          fee = 0; // Free Cancellation (> 3 hours)
-        }
-      } else {
-        // Instant Booking
-        if (["accepted", "on_the_way"].includes(booking.status)) {
-          fee = 50;
-        } else if (booking.status === "reached") {
-          fee = 120;
-        } else {
-          fee = 0; // Still pending
-        }
-      }
-    }
+    // Policy-driven fee — computed from the booking's policy snapshot (or the
+    // current published policy for legacy bookings). Technician-late and
+    // technician-fault cancellations are always free.
+    const quote = await computeCancellationQuote({ booking, now });
+    const feePaise = quote.feePaise;
+    const fee = paiseToRupees(feePaise);
 
     // 🎯 ATOMIC CANCEL CLAIM — only one cancellation can win. Status must be
     // cancellable per the canonical transition table and not already cancelled.
@@ -2740,10 +2887,12 @@ export const cancelBooking = async (req, res) => {
           cancelReason: reason || "customer_cancel",
           cancellationStatus: "customer_cancelled",
           cancellationFee: fee,
-          cancellationFeePaise: Math.round(fee * 100),
-          // Recorded fees are NOT collected revenue until a real collection
-          // mechanism exists — flag it explicitly for reports.
-          cancellationFeeStatus: fee > 0 ? "not_collected" : "waived",
+          cancellationFeePaise: feePaise,
+          cancellationFeeRule: quote.rule,
+          cancellationFeeComputedAt: now,
+          // Recorded fees are NOT collected revenue until the owner marks them
+          // collected; the cancellation management screen closes that loop.
+          cancellationFeeStatus: feePaise > 0 ? "not_collected" : "waived",
           assignmentStatus: "released",
           autoCancelAt: null,
           "scheduledPool.adminReviewStatus": "closed",
@@ -2793,6 +2942,10 @@ export const cancelBooking = async (req, res) => {
       { bookingId: id, decision: "offered" },
       { $set: { decision: "superseded" } }
     );
+    await DispatchOutbox.updateMany(
+      { bookingId: id, status: { $in: ["pending", "inflight"] } },
+      { $set: { status: "done", completedAt: now, lastError: "customer_cancel" } }
+    );
 
     // Notify the assigned technician (if any) that the job was cancelled
     if (cancelled.technicianId && req.io) {
@@ -2803,20 +2956,57 @@ export const cancelBooking = async (req, res) => {
       });
     }
 
-    // NOTE: Customer cancellation fee is recorded for audit but not collected
-    // until a customer wallet system is implemented. Do NOT claim the fee will
-    // be charged until the deduction logic exists.
-    // TODO: Implement customer wallet hold/deduction when wallet system is added.
+    let settlement = null;
+    let settlementFailed = false;
+    try {
+      settlement = await settleCancellationPayment({
+        booking: cancelled,
+        feePaise,
+        reason: "customer_cancellation",
+      });
+    } catch (settlementError) {
+      settlementFailed = true;
+      console.error("cancelBooking settlement failed:", settlementError.message);
+      await ServiceBooking.updateOne(
+        { _id: id, cancellationSettlementAt: null },
+        { $set: { cancellationRefundStatus: "retry_pending" } }
+      ).catch(() => {});
+    }
+
+    const refundAmountPaise = settlement?.refundAmountPaise || 0;
+    const refundAmount = paiseToRupees(refundAmountPaise);
+    const refundQueued = ["executing", "processed", "draft", "verified", "approved"].includes(
+      settlement?.status
+    );
+
+    let message = "Booking cancelled successfully.";
+    if (feePaise > 0 && refundAmountPaise > 0 && refundQueued) {
+      message = `Booking cancelled. A cancellation fee of ₹${fee} applies and ₹${refundAmount} will be refunded to your original payment method.`;
+    } else if (feePaise > 0) {
+      message = `Booking cancelled. A cancellation fee of ₹${fee} has been noted on your account.`;
+    } else if (refundAmountPaise > 0 && refundQueued) {
+      message = `Booking cancelled. ₹${refundAmount} will be refunded to your original payment method.`;
+    } else if (settlementFailed) {
+      message = "Booking cancelled. Any refund due will be processed automatically; no action is needed.";
+    }
 
     return res.status(200).json({
       success: true,
-      message: fee > 0
-        ? `Booking cancelled. A cancellation fee of ₹${fee} has been noted on your account.`
-        : "Booking cancelled successfully.",
+      message,
       result: {
         bookingId: cancelled._id,
+        bookingType: quote.bookingType,
         cancellationFee: fee,
-        cancellationFeeStatus: cancelled.cancellationFeeStatus,
+        cancellationFeePaise: feePaise,
+        cancellationFeeRule: quote.rule,
+        cancellationFeeStatus: settlement?.feeStatus || cancelled.cancellationFeeStatus,
+        refundAmountPaise,
+        refundAmount,
+        cancellationRefundStatus: settlementFailed
+          ? "retry_pending"
+          : settlement?.refundStatus || null,
+        settlementPending: settlementFailed,
+        policyVersion: quote.policyVersion,
         status: "cancelled"
       }
     });
@@ -2847,6 +3037,8 @@ export const technicianCancelBooking = async (req, res) => {
       await session.abortTransaction();
       return res.status(403).json({ success: false, message: "Not authorized to cancel this booking" });
     }
+
+    const originalStatus = booking.status;
 
     // ✅ Cancellable states only (canonical transition table)
     if (!["accepted", "on_the_way", "reached", "in_progress"].includes(booking.status) ||
@@ -2923,6 +3115,11 @@ export const technicianCancelBooking = async (req, res) => {
         {
           $set: {
             cancellationStatus: "technician_cancelled",
+            cancellationFee: 0,
+            cancellationFeePaise: 0,
+            cancellationFeeStatus: "waived",
+            cancellationFeeRule: "technician_cancelled_free",
+            cancellationFeeComputedAt: now,
             technicianPenaltyPaise: penaltyPaise,
             technicianPenaltyDebitedPaise: debitedPaise,
           },
@@ -3110,6 +3307,20 @@ export const technicianCancelBooking = async (req, res) => {
       await releaseScheduledSlot({ bookingId: id, reason: "technician_cancel" }).catch(() => {});
     }
 
+    let settlement = null;
+    if (booking.status === "cancelled") {
+      try {
+        settlement = await settleCancellationPayment({
+          booking,
+          feePaise: 0,
+          reason: "technician_cancellation",
+          autoRefund: originalStatus !== "in_progress",
+        });
+      } catch (settlementError) {
+        console.error("technicianCancelBooking settlement failed:", settlementError.message);
+      }
+    }
+
     // 8. Notify customer + re-dispatch (outside transaction for socket/perf)
     if (req.io) {
       if (isPooled && isSlotStillFuture) {
@@ -3154,6 +3365,8 @@ export const technicianCancelBooking = async (req, res) => {
         penaltyOutstandingPaise: penaltyPaise - debitedPaise,
         walletBalance: (technician?.availableBalancePaise || 0) / 100,
         redisplay: isSlotStillFuture,
+        refundAmountPaise: settlement?.refundAmountPaise || 0,
+        cancellationRefundStatus: settlement?.refundStatus || null,
       }
     });
   } catch (error) {
@@ -3237,6 +3450,7 @@ export const acceptCancelledJob = async (req, res) => {
     if (!booking) {
       return res.status(404).json({ success: false, message: "Booking not found" });
     }
+    assertDistrictInScope(req, booking.districtId, "booking");
 
     // ✅ Only a CANCELLED job that was assigned to this technician can be re-accepted.
     if (booking.status !== "cancelled") {
@@ -3716,6 +3930,8 @@ export const getOwnerAllBookings = async (req, res) => {
       technicianMobile,
       archived,
       includeArchived,
+      skipSummary,
+      sla,
       page,
       limit = 50,
       skip = 0,
@@ -3751,7 +3967,27 @@ export const getOwnerAllBookings = async (req, res) => {
       query.bookingType = normalizedType;
     }
 
-    if (districtId && String(districtId).toLowerCase() !== "all") {
+    const adminEnforcedScope = shouldEnforceDistrictScope(req);
+    let scopedSummaryFilter = {};
+    if (adminEnforcedScope) {
+      if (String(districtId || "").toUpperCase() === "UNASSIGNED") {
+        return res.status(403).json({
+          success: false,
+          code: "DISTRICT_ACCESS_DENIED",
+          message: "Admins cannot access unassigned-district bookings.",
+          result: {},
+        });
+      }
+      const scopedIds = resolveScopedDistrictIds(
+        req,
+        districtId && String(districtId).toLowerCase() !== "all" ? districtId : null
+      );
+      if (scopedIds) {
+        const distFilter = scopedIds.length === 1 ? scopedIds[0] : { $in: scopedIds };
+        query.districtId = distFilter;
+        scopedSummaryFilter = { districtId: distFilter };
+      }
+    } else if (districtId && String(districtId).toLowerCase() !== "all") {
       if (String(districtId).toUpperCase() === "UNASSIGNED") {
         query.districtId = null;
       } else if (mongoose.Types.ObjectId.isValid(districtId)) {
@@ -3780,7 +4016,13 @@ export const getOwnerAllBookings = async (req, res) => {
 
     // 📌 Scope & Status Filtering
     const normScope = String(scope || "").trim().toLowerCase();
-    if (status && String(status).toLowerCase() !== "all") {
+    const normStatusUpper = String(status || "").trim().toUpperCase();
+    const wantsSlaStuck = normStatusUpper === "STUCK_SLA" || String(sla || "").trim().toLowerCase() === "stuck";
+    if (wantsSlaStuck) {
+      query.status = { $in: ACTIVE_STATUSES };
+      query.$and = query.$and || [];
+      query.$and.push({ $or: buildSlaMongoClauses(new Date()) });
+    } else if (status && String(status).toLowerCase() !== "all") {
       const statuses = String(status).split(",").map((s) => s.trim()).filter(Boolean);
       query.status = statuses.length > 1 ? { $in: statuses } : statuses[0];
     } else if (normScope === "active" || normScope === "needs_action") {
@@ -3836,51 +4078,108 @@ export const getOwnerAllBookings = async (req, res) => {
     }
 
     const now = new Date();
-    const [
-      bookings,
-      total,
-      liveInstantCount,
-      liveScheduledCount,
-      awaitingInstantCount,
-      awaitingScheduledCount,
-      historyCount,
-      noShowPendingCount,
-      missedScheduledCount,
-    ] = await Promise.all([
-      ServiceBooking.find(query)
-        .populate("customerId", "fname lname mobileNumber email")
-        .populate("serviceId", "serviceName serviceType serviceCost serviceDiscountPercentage discountedPrice sellingPricePaise durationMinutes")
-        .populate("districtId", "name districtName")
-        .populate({
-          path: "technicianId",
-          select: "userId profileImage technicianName",
-          populate: {
-            path: "userId",
-            select: "mobileNumber fname lname",
+    const shouldSkipSummary = String(skipSummary).toLowerCase() === "true";
+
+    const bookingsPromise = ServiceBooking.find(query)
+      .populate("customerId", "fname lname mobileNumber email")
+      .populate("serviceId", "serviceName serviceType serviceCost serviceDiscountPercentage discountedPrice sellingPricePaise durationMinutes")
+      .populate("districtId", "name districtName")
+      .populate({
+        path: "technicianId",
+        select: "userId profileImage technicianName",
+        populate: {
+          path: "userId",
+          select: "mobileNumber fname lname",
+        },
+      })
+      .sort({ createdAt: -1 })
+      .skip(safeSkip)
+      .limit(safeLimit)
+      .lean();
+
+    const totalPromise = ServiceBooking.countDocuments(query);
+
+    const summaryPromise = shouldSkipSummary
+      ? Promise.resolve(null)
+      : ServiceBooking.aggregate([
+          { $match: { ...baseNonArchived, ...scopedSummaryFilter } },
+          {
+            $facet: {
+              liveInstantCount: [
+                { $match: { bookingType: "instant", status: { $in: ACTIVE_STATUSES } } },
+                { $count: "c" },
+              ],
+              liveScheduledCount: [
+                { $match: { bookingType: "schedule", status: { $in: ACTIVE_STATUSES } } },
+                { $count: "c" },
+              ],
+              awaitingInstantCount: [
+                {
+                  $match: {
+                    bookingType: "instant",
+                    technicianId: null,
+                    status: { $in: ["pending", "broadcasted"] },
+                  },
+                },
+                { $count: "c" },
+              ],
+              awaitingScheduledCount: [
+                {
+                  $match: {
+                    bookingType: "schedule",
+                    technicianId: null,
+                    status: { $in: ["pending", "broadcasted"] },
+                  },
+                },
+                { $count: "c" },
+              ],
+              historyCount: [
+                { $match: { status: { $in: HISTORY_STATUSES } } },
+                { $count: "c" },
+              ],
+              noShowPendingCount: [
+                {
+                  $match: {
+                    customerNoShowStatus: { $in: ["reported", "awaiting_customer", "confirmed"] },
+                    customerNoShowCompensationStatus: { $in: ["none", "recorded", null] },
+                  },
+                },
+                { $count: "c" },
+              ],
+              missedScheduledCount: [
+                {
+                  $match: {
+                    bookingType: "schedule",
+                    scheduledAt: { $lt: now },
+                    status: { $in: ["pending", "broadcasted", "accepted"] },
+                  },
+                },
+                { $count: "c" },
+              ],
+            },
           },
-        })
-        .sort({ createdAt: -1 })
-        .skip(safeSkip)
-        .limit(safeLimit)
-        .lean(),
-      ServiceBooking.countDocuments(query),
-      ServiceBooking.countDocuments({ ...baseNonArchived, bookingType: "instant", status: { $in: ACTIVE_STATUSES } }),
-      ServiceBooking.countDocuments({ ...baseNonArchived, bookingType: "schedule", status: { $in: ACTIVE_STATUSES } }),
-      ServiceBooking.countDocuments({ ...baseNonArchived, bookingType: "instant", technicianId: null, status: { $in: ["pending", "broadcasted"] } }),
-      ServiceBooking.countDocuments({ ...baseNonArchived, bookingType: "schedule", technicianId: null, status: { $in: ["pending", "broadcasted"] } }),
-      ServiceBooking.countDocuments({ ...baseNonArchived, status: { $in: HISTORY_STATUSES } }),
-      ServiceBooking.countDocuments({
-        ...baseNonArchived,
-        customerNoShowStatus: { $in: ["reported", "awaiting_customer", "confirmed"] },
-        customerNoShowCompensationStatus: { $in: ["none", "recorded", null] },
-      }),
-      ServiceBooking.countDocuments({
-        ...baseNonArchived,
-        bookingType: "schedule",
-        scheduledAt: { $lt: now },
-        status: { $in: ["pending", "broadcasted", "accepted"] },
-      }),
+        ]);
+
+    const [rawBookings, total, summaryAgg] = await Promise.all([
+      bookingsPromise,
+      totalPromise,
+      summaryPromise,
     ]);
+
+    const bookings = rawBookings.map((b) => ({
+      ...b,
+      slaState: computeBookingSlaState(b, now),
+    }));
+
+    const facetRow = Array.isArray(summaryAgg) ? summaryAgg[0] || {} : null;
+    const pickCount = (arr) => (Array.isArray(arr) && arr[0]?.c ? arr[0].c : 0);
+    const liveInstantCount = facetRow ? pickCount(facetRow.liveInstantCount) : 0;
+    const liveScheduledCount = facetRow ? pickCount(facetRow.liveScheduledCount) : 0;
+    const awaitingInstantCount = facetRow ? pickCount(facetRow.awaitingInstantCount) : 0;
+    const awaitingScheduledCount = facetRow ? pickCount(facetRow.awaitingScheduledCount) : 0;
+    const historyCount = facetRow ? pickCount(facetRow.historyCount) : 0;
+    const noShowPendingCount = facetRow ? pickCount(facetRow.noShowPendingCount) : 0;
+    const missedScheduledCount = facetRow ? pickCount(facetRow.missedScheduledCount) : 0;
 
     const liveActiveCount = liveInstantCount + liveScheduledCount;
     const awaitingAssignmentCount = awaitingInstantCount + awaitingScheduledCount;
@@ -3898,17 +4197,21 @@ export const getOwnerAllBookings = async (req, res) => {
         customers: [],
         totalBookings: total,
         totalCustomers: 0,
-        summary: {
-          liveActiveCount,
-          liveInstantCount,
-          liveScheduledCount,
-          awaitingAssignmentCount,
-          awaitingInstantCount,
-          awaitingScheduledCount,
-          historyCount,
-          noShowPendingCount,
-          missedScheduledCount,
-        },
+        ...(facetRow
+          ? {
+              summary: {
+                liveActiveCount,
+                liveInstantCount,
+                liveScheduledCount,
+                awaitingAssignmentCount,
+                awaitingInstantCount,
+                awaitingScheduledCount,
+                historyCount,
+                noShowPendingCount,
+                missedScheduledCount,
+              },
+            }
+          : {}),
         pagination: {
           total,
           page: safePage,
@@ -3918,7 +4221,7 @@ export const getOwnerAllBookings = async (req, res) => {
       },
     });
   } catch (error) {
-    return res.status(500).json({ success: false, message: error.message });
+    return res.status(error?.statusCode || 500).json({ success: false, code: error?.code, message: error.message });
   }
 };
 
@@ -3944,6 +4247,7 @@ export const getOwnerBookingById = async (req, res) => {
     if (!booking) {
       return res.status(404).json({ success: false, message: "Booking not found" });
     }
+    assertDistrictInScope(req, booking.districtId, "booking");
 
     const out = booking.toObject ? booking.toObject() : { ...booking };
     const snap = out.financialSnapshot || {};
@@ -3960,7 +4264,7 @@ export const getOwnerBookingById = async (req, res) => {
       result: out,
     });
   } catch (error) {
-    return res.status(500).json({ success: false, message: error.message });
+    return res.status(error?.statusCode || 500).json({ success: false, code: error?.code, message: error.message });
   }
 };
 
@@ -3989,6 +4293,7 @@ export const getCustomerBookingById = async (req, res) => {
     if (!booking) {
       return res.status(404).json({ success: false, message: "Booking not found" });
     }
+    assertDistrictInScope(req, booking.districtId, "booking");
 
     return res.status(200).json({
       success: true,
@@ -4177,6 +4482,7 @@ export const adminCancelBooking = async (req, res) => {
     const { id } = req.params;
     const rawReason = req.body?.reason;
     const cleanReason = String(rawReason || "").trim();
+    const feeMode = String(req.body?.feeMode || "waive").trim().toLowerCase();
 
     if (!mongoose.Types.ObjectId.isValid(id)) {
       return res.status(400).json({ success: false, code: "INVALID_ID", message: "Invalid booking ID", result: {} });
@@ -4189,11 +4495,21 @@ export const adminCancelBooking = async (req, res) => {
         result: {},
       });
     }
+    if (!["waive", "policy"].includes(feeMode)) {
+      return res.status(400).json({
+        success: false,
+        code: "INVALID_FEE_MODE",
+        message: "feeMode must be 'waive' or 'policy'.",
+        result: {},
+      });
+    }
 
     const now = new Date();
     let idempotentBooking = null;
     let cancelledBooking = null;
     let releasedTechId = null;
+    let effectiveFeePaise = 0;
+    let feeRule = null;
 
     await session.withTransaction(async () => {
       const live = await ServiceBooking.findById(id).session(session);
@@ -4203,12 +4519,15 @@ export const adminCancelBooking = async (req, res) => {
         err.code = "BOOKING_NOT_FOUND";
         throw err;
       }
+      assertDistrictInScope(req, live.districtId, "booking");
 
       if (
         ["cancelled", "canceled"].includes(live.status) &&
         live.cancellationStatus === "admin_cancelled"
       ) {
         idempotentBooking = live;
+        effectiveFeePaise = Math.max(0, toPaise(live.cancellationFeePaise));
+        feeRule = live.cancellationFeeRule || null;
         return;
       }
 
@@ -4218,6 +4537,16 @@ export const adminCancelBooking = async (req, res) => {
         err.code = "BOOKING_CLOSED";
         throw err;
       }
+
+      if (feeMode === "policy") {
+        const quote = await computeCancellationQuote({ booking: live, now });
+        effectiveFeePaise = Math.max(0, toPaise(quote.feePaise));
+        feeRule = quote.rule || null;
+      } else {
+        effectiveFeePaise = 0;
+        feeRule = "admin_waived";
+      }
+      const effectiveFee = paiseToRupees(effectiveFeePaise);
 
       releasedTechId = live.technicianId || null;
       const attemptCount = Array.isArray(live.assignmentAttempts) ? live.assignmentAttempts.length : 0;
@@ -4229,9 +4558,11 @@ export const adminCancelBooking = async (req, res) => {
           cancelledAt: now,
           cancelReason: "admin_cancel",
           cancellationStatus: "admin_cancelled",
-          cancellationFee: 0,
-          cancellationFeePaise: 0,
-          cancellationFeeStatus: "waived",
+          cancellationFee: effectiveFee,
+          cancellationFeePaise: effectiveFeePaise,
+          cancellationFeeRule: feeRule,
+          cancellationFeeComputedAt: now,
+          cancellationFeeStatus: effectiveFeePaise > 0 ? "not_collected" : "waived",
           reacceptEligible: false,
           assignmentStatus: "released",
           autoCancelAt: null,
@@ -4296,11 +4627,30 @@ export const adminCancelBooking = async (req, res) => {
         targetType: "ServiceBooking",
         targetId: id,
         before: { status: live.status, technicianId: releasedTechId ? String(releasedTechId) : null },
-        after: { status: "cancelled", cancellationStatus: "admin_cancelled" },
+        after: {
+          status: "cancelled",
+          cancellationStatus: "admin_cancelled",
+          cancellationFeePaise: effectiveFeePaise,
+          feeMode,
+        },
         reason: cleanReason,
         session,
       });
     });
+
+    await closeActiveChallengesForBooking(id, { to: "cancelled" }).catch(() => {});
+
+    const settlementBooking = idempotentBooking || cancelledBooking;
+    let settlement = null;
+    try {
+      settlement = await settleCancellationPayment({
+        booking: settlementBooking,
+        feePaise: effectiveFeePaise,
+        reason: "admin_cancellation",
+      });
+    } catch (settlementError) {
+      console.error("adminCancelBooking settlement failed:", settlementError.message);
+    }
 
     if (idempotentBooking) {
       return res.status(200).json({
@@ -4310,13 +4660,17 @@ export const adminCancelBooking = async (req, res) => {
           bookingId: idempotentBooking._id,
           status: idempotentBooking.status,
           cancellationStatus: idempotentBooking.cancellationStatus,
+          cancellationFee: paiseToRupees(effectiveFeePaise),
+          cancellationFeePaise: effectiveFeePaise,
+          cancellationFeeRule: feeRule,
+          cancellationFeeStatus: settlement?.feeStatus || idempotentBooking.cancellationFeeStatus,
+          refundAmountPaise: settlement?.refundAmountPaise || 0,
+          cancellationRefundStatus: settlement?.refundStatus || null,
           idempotent: true,
           actionTaken: "admin_booking_cancelled",
         },
       });
     }
-
-    await closeActiveChallengesForBooking(id, { to: "cancelled" }).catch(() => {});
 
     const io = req.io || req.app?.get?.("io") || null;
     const customerId = cancelledBooking?.customerId?._id || cancelledBooking?.customerId;
@@ -4356,6 +4710,12 @@ export const adminCancelBooking = async (req, res) => {
         bookingId: cancelledBooking._id,
         status: cancelledBooking.status,
         cancellationStatus: cancelledBooking.cancellationStatus,
+        cancellationFee: paiseToRupees(effectiveFeePaise),
+        cancellationFeePaise: effectiveFeePaise,
+        cancellationFeeRule: feeRule,
+        cancellationFeeStatus: settlement?.feeStatus || cancelledBooking.cancellationFeeStatus,
+        refundAmountPaise: settlement?.refundAmountPaise || 0,
+        cancellationRefundStatus: settlement?.refundStatus || null,
         idempotent: false,
         actionTaken: "admin_booking_cancelled",
       },
@@ -4404,6 +4764,7 @@ export const adminRescheduleBooking = async (req, res) => {
     if (!booking) {
       return res.status(404).json({ success: false, code: "BOOKING_NOT_FOUND", message: "Booking not found", result: {} });
     }
+    assertDistrictInScope(req, booking.districtId, "booking");
     if (booking.bookingType !== "schedule") {
       return res.status(400).json({
         success: false,
@@ -4496,6 +4857,7 @@ export const adminRescheduleBooking = async (req, res) => {
         err.code = "BOOKING_NOT_FOUND";
         throw err;
       }
+      assertDistrictInScope(req, live.districtId, "booking");
 
       const willReleaseTech = Boolean(live.technicianId && releaseTechnician === true);
       if (live.technicianId && !willReleaseTech) {
@@ -4779,6 +5141,7 @@ export const adminArchiveBooking = async (req, res) => {
     if (!booking) {
       return res.status(404).json({ success: false, code: "BOOKING_NOT_FOUND", message: "Booking not found", result: {} });
     }
+    assertDistrictInScope(req, booking.districtId, "booking");
     if (booking.isArchived) {
       return res.status(200).json({
         success: true,
@@ -4838,11 +5201,97 @@ export const adminArchiveBooking = async (req, res) => {
       },
     });
   } catch (error) {
-    return res.status(500).json({
+    return res.status(error?.statusCode || 500).json({
       success: false,
+      code: error?.code,
       message: error?.message || "Failed to archive booking",
       result: {},
     });
   }
 };
+
+/* =====================================================
+   ADMIN FORCE-COMPLETE BOOKING (STUCK OVERTIME RESOLUTION)
+   ===================================================== */
+export const adminForceCompleteBooking = async ({
+  bookingId,
+  reason,
+  adminUser,
+  io = null,
+}) => {
+  const cleanReason = String(reason || "").trim() || "Marked completed by admin";
+  if (!mongoose.Types.ObjectId.isValid(bookingId)) {
+    const err = new Error("Invalid booking ID");
+    err.statusCode = 400;
+    err.code = "INVALID_ID";
+    throw err;
+  }
+
+  const booking = await ServiceBooking.findById(bookingId);
+  if (!booking) {
+    const err = new Error("Booking not found");
+    err.statusCode = 404;
+    err.code = "BOOKING_NOT_FOUND";
+    throw err;
+  }
+  if (booking.status === "completed") {
+    return booking;
+  }
+  if (["cancelled", "canceled", "expired"].includes(booking.status)) {
+    const err = new Error(`Cannot complete a ${booking.status} booking.`);
+    err.statusCode = 409;
+    err.code = "BOOKING_CLOSED";
+    throw err;
+  }
+  if (!booking.technicianId) {
+    const err = new Error("Cannot complete a booking with no assigned technician.");
+    err.statusCode = 409;
+    err.code = "BOOKING_NOT_ASSIGNED";
+    throw err;
+  }
+
+  const now = new Date();
+  const prevStatus = booking.status;
+  const updated = await ServiceBooking.findOneAndUpdate(
+    { _id: bookingId, status: prevStatus },
+    {
+      $set: {
+        status: "completed",
+        completedAt: now,
+        assignmentStatus: "released",
+        autoCancelAt: null,
+        "scheduledPool.adminReviewStatus": "closed",
+        "scheduledPool.reviewNote": cleanReason,
+      },
+      $inc: { version: 1 },
+    },
+    { new: true }
+  );
+
+  if (!updated) {
+    const err = new Error("Booking state changed concurrently. Refresh and retry.");
+    err.statusCode = 409;
+    err.code = "CONCURRENT_MODIFICATION";
+    throw err;
+  }
+
+  if (updated.bookingType === "schedule") {
+    await releaseScheduledSlot({ bookingId, reason: "admin_force_complete" }).catch(() => {});
+  }
+
+  await writeAuditLog({
+    actor: adminUser?.userId || null,
+    actorRole: adminUser?.role || "Admin",
+    action: "ADMIN_FORCE_COMPLETE_BOOKING",
+    targetType: "ServiceBooking",
+    targetId: bookingId,
+    before: { status: prevStatus },
+    after: { status: "completed", completedAt: now },
+    reason: cleanReason,
+  });
+
+  await fireBookingCompletedSideEffects(updated, updated.technicianId, io);
+  return updated;
+};
+
 

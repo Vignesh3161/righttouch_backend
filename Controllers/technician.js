@@ -20,11 +20,19 @@ import { getAvailabilitySnapshot } from "../Services/serviceAvailabilityService.
 import CityZone from "../Schemas/CityZone.js";
 import { okLegacy } from "../Utils/apiResponse.js";
 import { getIo } from "../Utils/ioAccess.js";
+import { emitAdminDashboardEvent } from "../Utils/adminRealtime.js";
+import { broadcastAdminUnreadCounts } from "./adminNotificationController.js";
 import { SOCKET_ROOMS, SOCKET_EVENTS } from "../Utils/socketConstants.js";
 import { getDekForKycDoc, decryptBankDetails } from "../Utils/kycFieldCrypto.js";
 import { maskAccount } from "../Utils/kycPrivacy.js";
 import { writeAuditLog } from "../Utils/audit.js";
 import { getAllowedDistrictIds, getAllowedZoneIds } from "../Services/technicianEligibilityService.js";
+import {
+  assertTechnicianInAdminDistrict,
+  buildTechnicianDistrictFilter,
+  resolveScopedDistrictIds,
+  shouldEnforceDistrictScope,
+} from "../Utils/districtScope.js";
 
 const getTechnicianPermissionZoneIds = (technician) =>
   [...new Set((technician?.enabledCityZoneIds || []).map((z) => String(z._id || z)).filter(Boolean))];
@@ -206,7 +214,7 @@ export const registerTechnicianFcmToken = async (req, res) => {
     return res.json({ success: true, message: "FCM token updated" });
   } catch (error) {
     console.error("registerTechnicianFcmToken Error:", error);
-    return res.status(500).json({ success: false, message: error.message, result: {} });
+    return res.status(error.statusCode || 500).json({ success: false, code: error.code, message: error.message, result: {} });
   }
 };
 
@@ -481,9 +489,10 @@ export const addTechnicianSkills = async (req, res) => {
       },
     });
   } catch (error) {
-    return res.status(500).json({
+    return res.status(error.statusCode || 500).json({
       success: false,
-      message: "Server error",
+      code: error.code,
+      message: error.statusCode ? error.message : "Server error",
       result: { error: error.message },
     });
   }
@@ -604,9 +613,10 @@ export const removeTechnicianSkills = async (req, res) => {
       },
     });
   } catch (error) {
-    return res.status(500).json({
+    return res.status(error.statusCode || 500).json({
       success: false,
-      message: "Server error",
+      code: error.code,
+      message: error.statusCode ? error.message : "Server error",
       result: { error: error.message },
     });
   }
@@ -685,9 +695,10 @@ export const getTechnicianSkills = async (req, res) => {
       },
     });
   } catch (error) {
-    return res.status(500).json({
+    return res.status(error.statusCode || 500).json({
       success: false,
-      message: "Server error",
+      code: error.code,
+      message: error.statusCode ? error.message : "Server error",
       result: { error: error.message },
     });
   }
@@ -1329,9 +1340,10 @@ export const createTechnician = async (req, res) => {
     });
   } catch (error) {
     console.error("createTechnician Error:", error);
-    return res.status(500).json({
+    return res.status(error.statusCode || 500).json({
       success: false,
-      message: "Server error",
+      code: error.code,
+      message: error.statusCode ? error.message : "Server error",
       result: { error: error.message },
     });
   }
@@ -1363,11 +1375,20 @@ export const getAllTechnicians = async (req, res) => {
       conditions.push({ workStatus: { $ne: "deleted" } });
     }
 
-    // 2. District / Operational City filter
+    // 2. District / Operational City filter (and Admin assignedDistricts enforcement)
     const targetDistrictId = districtId || cityId;
     const targetDistrictName = district || city;
 
-    if (targetDistrictId && mongoose.Types.ObjectId.isValid(targetDistrictId)) {
+    const scopedDistrictIds = resolveScopedDistrictIds(
+      req,
+      targetDistrictId && mongoose.Types.ObjectId.isValid(targetDistrictId) ? targetDistrictId : null
+    );
+    if (scopedDistrictIds) {
+      const scopeCondition = await buildTechnicianDistrictFilter(scopedDistrictIds);
+      if (scopeCondition) conditions.push(scopeCondition);
+    }
+
+    if (targetDistrictId && mongoose.Types.ObjectId.isValid(targetDistrictId) && !scopedDistrictIds) {
       const targetObjId = new mongoose.Types.ObjectId(targetDistrictId);
 
       const distPerms = await TechnicianDistrictPermission.find({
@@ -1487,9 +1508,10 @@ export const getAllTechnicians = async (req, res) => {
     });
   } catch (error) {
     console.error("getAllTechnicians Error:", error);
-    return res.status(500).json({
+    return res.status(error.statusCode || 500).json({
       success: false,
-      message: "Server error",
+      code: error.code,
+      message: error.statusCode ? error.message : "Server error",
       result: { error: error.message },
     });
   }
@@ -1538,6 +1560,9 @@ export const getTechnicianById = async (req, res) => {
         result: {},
       });
     }
+    if (!isSelf && isPrivileged && shouldEnforceDistrictScope(req)) {
+      await assertTechnicianInAdminDistrict(req, technician);
+    }
 
     // Enrich with activation status AND enforce online prerequisites
     const enrichedTechnician = await enrichTechnicianWithActivationStatus(technician, {
@@ -1551,9 +1576,10 @@ export const getTechnicianById = async (req, res) => {
       result: enforcedTechnician,
     });
   } catch (error) {
-    return res.status(500).json({
+    return res.status(error.statusCode || 500).json({
       success: false,
-      message: "Server error",
+      code: error.code,
+      message: error.statusCode ? error.message : "Server error",
       result: { error: error.message },
     });
   }
@@ -1601,9 +1627,10 @@ export const getMyTechnician = async (req, res) => {
       result: enforcedTechnician,
     });
   } catch (error) {
-    return res.status(500).json({
+    return res.status(error.statusCode || 500).json({
       success: false,
-      message: "Server error",
+      code: error.code,
+      message: error.statusCode ? error.message : "Server error",
       result: { error: error.message },
     });
   }
@@ -1941,6 +1968,12 @@ export const updateTechnician = async (req, res) => {
       .populate("skills.serviceId", "serviceName")
       .select("-password");
 
+    emitAdminDashboardEvent(SOCKET_EVENTS.TECHNICIAN_CHANGED, {
+      action: "profile_updated",
+      technicianId: String(technicianProfileId),
+      isOnline: Boolean(updatedProfile?.availability?.isOnline),
+    });
+
     // TODO(api-contract): remove legacy broadcast/gps mirrors after clients migrate.
     return okLegacy(
       res,
@@ -1998,10 +2031,10 @@ export const updateTechnicianStatus = async (req, res) => {
       });
     }
 
-    if (req.user?.role !== "Owner") {
+    if (!["Admin", "Owner"].includes(req.user?.role)) {
       return res.status(403).json({
         success: false,
-        message: "Owner access only",
+        message: "Owner or Admin access required",
       });
     }
 
@@ -2013,6 +2046,7 @@ export const updateTechnicianStatus = async (req, res) => {
         result: {},
       });
     }
+    await assertTechnicianInAdminDistrict(req, technician);
 
     let coverage = null;
 
@@ -2091,15 +2125,23 @@ export const updateTechnicianStatus = async (req, res) => {
     delete result.password;
     if (coverage) result.coverage = coverage;
 
+    emitAdminDashboardEvent(SOCKET_EVENTS.TECHNICIAN_CHANGED, {
+      action: "status_updated",
+      technicianId: String(technicianId),
+      workStatus: technician.workStatus,
+    });
+    broadcastAdminUnreadCounts(getIo());
+
     return res.status(200).json({
       success: true,
       message: "Technician status updated successfully",
       result,
     });
   } catch (error) {
-    return res.status(500).json({
+    return res.status(error.statusCode || 500).json({
       success: false,
-      message: "Server error",
+      code: error.code,
+      message: error.statusCode ? error.message : "Server error",
       result: { error: error.message },
     });
   }
@@ -2248,6 +2290,12 @@ export const deleteTechnician = async (req, res) => {
 
     console.log(`🗑️ Deleted technician ${id} (Profile: Hard, User: Soft/Anonymized)`);
 
+    emitAdminDashboardEvent(SOCKET_EVENTS.TECHNICIAN_CHANGED, {
+      action: "deleted",
+      technicianId: String(id),
+    });
+    broadcastAdminUnreadCounts(getIo());
+
     return res.status(200).json({
       success: true,
       message: "Technician deleted successfully",
@@ -2257,9 +2305,10 @@ export const deleteTechnician = async (req, res) => {
   } catch (error) {
     if (session.inTransaction()) await session.abortTransaction();
     console.error("deleteTechnician Error:", error);
-    return res.status(500).json({
+    return res.status(error.statusCode || 500).json({
       success: false,
-      message: "Server error",
+      code: error.code,
+      message: error.statusCode ? error.message : "Server error",
       result: { error: error.message },
     });
   } finally {
@@ -2307,6 +2356,7 @@ export const updateTechnicianTraining = async (req, res) => {
         result: {},
       });
     }
+    await assertTechnicianInAdminDistrict(req, technician);
 
     // Update training status
     technician.trainingCompleted = trainingCompleted;
@@ -2327,6 +2377,12 @@ export const updateTechnicianTraining = async (req, res) => {
       revokeSocketSession(req.io, technicianId, "trainingCompleted: false");
     }
 
+    emitAdminDashboardEvent(SOCKET_EVENTS.TECHNICIAN_CHANGED, {
+      action: "training_updated",
+      technicianId: String(technicianId),
+      trainingCompleted: technician.trainingCompleted,
+    });
+
     return res.status(200).json({
       success: true,
       message: `Training status updated to ${trainingCompleted ? 'completed' : 'incomplete'}`,
@@ -2339,9 +2395,10 @@ export const updateTechnicianTraining = async (req, res) => {
     });
   } catch (error) {
     console.error("Update training error:", error);
-    return res.status(500).json({
+    return res.status(error.statusCode || 500).json({
       success: false,
-      message: "Server error",
+      code: error.code,
+      message: error.statusCode ? error.message : "Server error",
       result: { error: error.message },
     });
   }
@@ -2398,9 +2455,10 @@ export const uploadProfileImage = async (req, res) => {
     });
   } catch (error) {
     console.error("Upload profile image error:", error);
-    return res.status(500).json({
+    return res.status(error.statusCode || 500).json({
       success: false,
-      message: "Server error",
+      code: error.code,
+      message: error.statusCode ? error.message : "Server error",
       result: { error: error.message },
     });
   }
@@ -2446,10 +2504,13 @@ export const getTechnicianServiceBaseLocation = async (req, res) => {
       return res.status(400).json({ success: false, message: "Invalid technician id", result: {} });
     }
     const technician = await TechnicianProfile.findById(technicianId)
-      .select("serviceBaseLocation serviceBaseLocationSource serviceBaseLocationUpdatedAt serviceBaseLocationVerified location enabledDistrictIds allowedCityIds enabledCityZoneIds")
+      .select("serviceBaseLocation serviceBaseLocationSource serviceBaseLocationUpdatedAt serviceBaseLocationVerified location primaryCityId primaryDistrictId enabledDistrictIds allowedCityIds enabledCityZoneIds")
       .lean();
     if (!technician) {
       return res.status(404).json({ success: false, message: "Technician not found", result: {} });
+    }
+    if (shouldEnforceDistrictScope(req)) {
+      await assertTechnicianInAdminDistrict(req, technician);
     }
     return res.status(200).json({
       success: true,
@@ -2462,7 +2523,7 @@ export const getTechnicianServiceBaseLocation = async (req, res) => {
     });
   } catch (error) {
     console.error("getTechnicianServiceBaseLocation Error:", error);
-    return res.status(500).json({ success: false, message: error.message, result: {} });
+    return res.status(error.statusCode || 500).json({ success: false, code: error.code, message: error.message, result: {} });
   }
 };
 
@@ -2536,10 +2597,11 @@ export const updateTechnicianServiceBaseLocation = async (req, res) => {
       return res.status(400).json({ success: false, message: input.error, result: {} });
     }
     const technician = await TechnicianProfile.findById(technicianId)
-      .select("serviceBaseLocation serviceBaseLocationSource serviceBaseLocationUpdatedAt serviceBaseLocationVerified location enabledDistrictIds allowedCityIds enabledCityZoneIds");
+      .select("serviceBaseLocation serviceBaseLocationSource serviceBaseLocationUpdatedAt serviceBaseLocationVerified location primaryCityId primaryDistrictId enabledDistrictIds allowedCityIds enabledCityZoneIds");
     if (!technician) {
       return res.status(404).json({ success: false, message: "Technician not found", result: {} });
     }
+    await assertTechnicianInAdminDistrict(req, technician);
 
     const result = await applyServiceBaseLocation({
       technician,
@@ -2629,8 +2691,13 @@ export const listTechniciansMissingServiceBaseLocation = async (req, res) => {
         { serviceBaseLocationSource: "last_known" },
       ],
     };
-    if (req.query.districtId && mongoose.Types.ObjectId.isValid(req.query.districtId)) {
-      filter.enabledDistrictIds = new mongoose.Types.ObjectId(req.query.districtId);
+    if (req.query.districtId && !mongoose.Types.ObjectId.isValid(req.query.districtId)) {
+      return res.status(400).json({ success: false, message: "Invalid districtId", result: {} });
+    }
+    const scopedDistrictIds = resolveScopedDistrictIds(req, req.query.districtId || null);
+    if (scopedDistrictIds) {
+      const scopeCond = await buildTechnicianDistrictFilter(scopedDistrictIds);
+      if (scopeCond) filter.$and = [scopeCond];
     }
 
     const [technicians, total] = await Promise.all([
@@ -2682,6 +2749,6 @@ export const listTechniciansMissingServiceBaseLocation = async (req, res) => {
     });
   } catch (error) {
     console.error("listTechniciansMissingServiceBaseLocation Error:", error);
-    return res.status(500).json({ success: false, message: error.message, result: {} });
+    return res.status(error.statusCode || 500).json({ success: false, code: error.code, message: error.message, result: {} });
   }
 };

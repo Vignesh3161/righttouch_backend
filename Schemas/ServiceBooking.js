@@ -54,7 +54,6 @@ const serviceBookingSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.ObjectId,
       ref: "TechnicianProfile",
       default: null,
-      index: true,
     },
 
     // 👨‍🔧 TECHNICIAN SNAPSHOT (preserved after deletion)
@@ -184,6 +183,7 @@ const serviceBookingSchema = new mongoose.Schema(
       enteredAt: { type: Date, default: null },
       escalationAt: { type: Date, default: null, index: true },
       escalatedAt: { type: Date, default: null },
+      poolNotifiedAt: { type: Date, default: null },
       adminReviewStatus: {
         type: String,
         enum: ["none", "open", "reviewed", "closed"],
@@ -626,7 +626,6 @@ const serviceBookingSchema = new mongoose.Schema(
     isArchived: {
       type: Boolean,
       default: false,
-      index: true,
     },
     archivedAt: {
       type: Date,
@@ -663,6 +662,104 @@ const serviceBookingSchema = new mongoose.Schema(
       type: Number,
       default: 0,
       min: 0,
+    },
+
+    // 📜 Policy snapshot captured at booking creation. Cancellation fees are
+    // computed from this snapshot so later policy edits never reprice an
+    // existing booking retroactively.
+    cancellationPolicySnapshot: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null,
+    },
+
+    cancellationFeeRule: {
+      type: String,
+      default: null,
+    },
+
+    cancellationFeeComputedAt: {
+      type: Date,
+      default: null,
+    },
+
+    cancellationFeeWaivedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+    cancellationFeeWaivedAt: {
+      type: Date,
+      default: null,
+    },
+    cancellationFeeWaivedReason: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+
+    cancellationFeeCollectedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+    cancellationFeeCollectedAt: {
+      type: Date,
+      default: null,
+    },
+    cancellationFeeCollectionReference: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    cancellationFeeCollectedPaise: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    cancellationRefundId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Refund",
+      default: null,
+    },
+    cancellationRefundStatus: {
+      type: String,
+      default: null,
+    },
+    cancellationRefundAmountPaise: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    cancellationSettlementAt: {
+      type: Date,
+      default: null,
+    },
+    cancellationRecoveryAttempts: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    cancellationRecoveryLastAt: {
+      type: Date,
+      default: null,
+    },
+    cancellationRecoveryNextAt: {
+      type: Date,
+      default: null,
+    },
+    cancellationAdminNote: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    cancellationAdminNoteUpdatedAt: {
+      type: Date,
+      default: null,
+    },
+    cancellationAdminNoteUpdatedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
     },
 
     technicianPenalty: {
@@ -866,6 +963,16 @@ const serviceBookingSchema = new mongoose.Schema(
       type: Date,
       default: null,
       index: true,
+    },
+
+    // Live SLA / overtime escalation marker (cron emits once per stall)
+    slaAlertSentAt: {
+      type: Date,
+      default: null,
+    },
+    slaAlertReason: {
+      type: String,
+      default: null,
     },
 
     // 🏙 OPERATIONAL DISTRICT & 🏘 CITY ZONE — resolved at booking time from customer coordinates.

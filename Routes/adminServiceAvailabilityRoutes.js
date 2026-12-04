@@ -1,5 +1,10 @@
 import express from "express";
-import { Auth, authorizeRoles } from "../Middleware/Auth.js";
+import {
+  Auth,
+  authorizeRoles,
+  requireAnyScreenPermission,
+  requireScreenPermission,
+} from "../Middleware/Auth.js";
 import {
   createServiceAvailability,
   updateServiceAvailability,
@@ -26,20 +31,21 @@ router.get(
   "/settings/schedule-slots",
   Auth,
   authorizeRoles("Admin", "Owner"),
+  requireAnyScreenPermission([["scheduling", "view"], ["city_zones", "view"]]),
   getScheduleSlotSetting
 );
 
 router.put(
   "/settings/schedule-slots",
   Auth,
-  authorizeRoles("Admin", "Owner"),
+  authorizeRoles("Owner"),
   setScheduleSlotSetting
 );
 
 router.post(
   "/settings/schedule-slots/reset",
   Auth,
-  authorizeRoles("Admin", "Owner"),
+  authorizeRoles("Owner"),
   resetScheduleSlotSetting
 );
 
@@ -48,6 +54,7 @@ router.get(
   "/service-availability/matrix",
   Auth,
   authorizeRoles("Admin", "Owner"),
+  requireScreenPermission("city_zones", "view"),
   getServiceZoneMatrix
 );
 
@@ -55,6 +62,7 @@ router.get(
   "/service-availability/service/:serviceId/detail",
   Auth,
   authorizeRoles("Admin", "Owner"),
+  requireScreenPermission("city_zones", "view"),
   getServiceZoneDetail
 );
 
@@ -62,6 +70,7 @@ router.post(
   "/service-availability/toggle-zone",
   Auth,
   authorizeRoles("Admin", "Owner"),
+  requireScreenPermission("city_zones", "manage_service_availability"),
   toggleZoneAvailability
 );
 
@@ -69,6 +78,7 @@ router.post(
   "/service-availability/bulk-toggle-zones",
   Auth,
   authorizeRoles("Admin", "Owner"),
+  requireScreenPermission("city_zones", "manage_service_availability"),
   bulkToggleZoneAvailability
 );
 
@@ -76,13 +86,14 @@ router.post(
   "/service-availability/clear-district-zones",
   Auth,
   authorizeRoles("Admin", "Owner"),
+  requireScreenPermission("city_zones", "manage_service_availability"),
   clearDistrictZoneAvailability
 );
 
 router.post(
   "/service-availability/toggle-service-status",
   Auth,
-  authorizeRoles("Admin", "Owner"),
+  authorizeRoles("Owner"),
   toggleServiceStatus
 );
 
@@ -91,6 +102,7 @@ router.post(
   "/service-availability",
   Auth,
   authorizeRoles("Admin", "Owner"),
+  requireScreenPermission("city_zones", "manage_service_availability"),
   createServiceAvailability
 );
 
@@ -98,6 +110,7 @@ router.get(
   "/service-availability",
   Auth,
   authorizeRoles("Admin", "Owner"),
+  requireScreenPermission("city_zones", "view"),
   getServiceAvailability
 );
 
@@ -105,13 +118,14 @@ router.put(
   "/service-availability/:id",
   Auth,
   authorizeRoles("Admin", "Owner"),
+  requireScreenPermission("city_zones", "manage_service_availability"),
   updateServiceAvailability
 );
 
 router.delete(
   "/service-availability/:id",
   Auth,
-  authorizeRoles("Admin", "Owner"),
+  authorizeRoles("Owner"),
   deleteServiceAvailability
 );
 
@@ -120,6 +134,7 @@ router.get(
   "/dispatch-debug",
   Auth,
   authorizeRoles("Admin", "Owner"),
+  requireScreenPermission("city_zones", "view"),
   dispatchDiagnostics
 );
 

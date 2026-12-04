@@ -4,6 +4,8 @@ import User from "../Schemas/User.js";
 import OperationalCity from "../Schemas/OperationalCity.js";
 import { normalizeIndianMobile } from "../Utils/phoneValidation.js";
 import { writeAuditLog } from "../Utils/audit.js";
+import { emitAdminDashboardEvent, emitAdminUserEvent } from "../Utils/adminRealtime.js";
+import { SOCKET_EVENTS } from "../Utils/socketConstants.js";
 import {
   ADMIN_MODULES,
   OWNER_ONLY_MODULES,
@@ -378,7 +380,13 @@ export const createPrivilegedUser = async ({ actor, body = {} }) => {
     reason: "Owner created a privileged user",
   });
 
-  return serializeUser(populatedUser || user);
+  const serialized = serializeUser(populatedUser || user);
+  emitAdminDashboardEvent(SOCKET_EVENTS.ADMIN_ACCESS_UPDATED, {
+    action: "user_created",
+    userId: String(user._id),
+    role: user.role,
+  });
+  return serialized;
 };
 
 /**
@@ -524,7 +532,19 @@ export const updatePrivilegedUserAccess = async ({
     metadata: { sessionsRevoked: shouldRevokeSessions },
   });
 
-  return serializeUser(populated || targetUser);
+  const serialized = serializeUser(populated || targetUser);
+  emitAdminDashboardEvent(SOCKET_EVENTS.ADMIN_ACCESS_UPDATED, {
+    action: "access_updated",
+    userId: String(targetUser._id),
+    role: targetUser.role,
+  });
+  emitAdminUserEvent(targetUser._id, SOCKET_EVENTS.ADMIN_ACCESS_UPDATED, {
+    action: "access_updated",
+    userId: String(targetUser._id),
+    role: targetUser.role,
+    sessionsRevoked: shouldRevokeSessions,
+  });
+  return serialized;
 };
 
 /**
@@ -648,5 +668,17 @@ export const changeUserRole = async ({
     metadata: { tokenVersionBumped: true, sessionsRevoked: true },
   });
 
-  return serializeUser(populated || targetUser);
+  const serialized = serializeUser(populated || targetUser);
+  emitAdminDashboardEvent(SOCKET_EVENTS.ADMIN_ACCESS_UPDATED, {
+    action: "role_changed",
+    userId: String(targetUser._id),
+    role: targetUser.role,
+  });
+  emitAdminUserEvent(targetUser._id, SOCKET_EVENTS.ADMIN_ACCESS_UPDATED, {
+    action: "role_changed",
+    userId: String(targetUser._id),
+    role: targetUser.role,
+    sessionsRevoked: true,
+  });
+  return serialized;
 };

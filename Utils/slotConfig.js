@@ -8,6 +8,7 @@ export const DEFAULT_SLOT_CONFIG = Object.freeze({
   windowStartHour: 9,
   windowEndHour: 21,
   slotCount: 4,
+  slotCapacity: 10,
 });
 
 const LIMITS = {
@@ -15,6 +16,7 @@ const LIMITS = {
   windowStartHour: { min: 0, max: 22 },
   windowEndHour: { min: 1, max: 23 },
   slotCount: { min: 1, max: 12 },
+  slotCapacity: { min: 1, max: 100 },
   minSlotMinutes: 30,
 };
 
@@ -40,6 +42,7 @@ export const validateSlotConfig = (input = {}, base = DEFAULT_SLOT_CONFIG) => {
     windowStartHour: input.windowStartHour ?? base.windowStartHour,
     windowEndHour: input.windowEndHour ?? base.windowEndHour,
     slotCount: input.slotCount ?? base.slotCount,
+    slotCapacity: input.slotCapacity ?? base.slotCapacity,
   };
 
   const config = {
@@ -47,6 +50,7 @@ export const validateSlotConfig = (input = {}, base = DEFAULT_SLOT_CONFIG) => {
     windowStartHour: toInteger(merged.windowStartHour),
     windowEndHour: toInteger(merged.windowEndHour),
     slotCount: toInteger(merged.slotCount),
+    slotCapacity: toInteger(merged.slotCapacity),
   };
 
   const errors = [];

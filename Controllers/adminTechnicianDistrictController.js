@@ -3,6 +3,10 @@ import TechnicianProfile from "../Schemas/TechnicianProfile.js";
 import OperationalCity from "../Schemas/OperationalCity.js";
 import TechnicianDistrictPermission from "../Schemas/TechnicianDistrictPermission.js";
 import technicianDistrictService from "../Services/technicianDistrictService.js";
+import {
+  assertDistrictInScope,
+  assertTechnicianInAdminDistrict,
+} from "../Utils/districtScope.js";
 
 const isOwnerOrAdmin = (req) => ["Owner", "Admin"].includes(req.user?.role);
 const isValidObjectId = (v) => mongoose.Types.ObjectId.isValid(v);
@@ -40,6 +44,7 @@ export const getTechnicianDistricts = async (req, res) => {
     if (!profile) {
       return res.status(404).json({ success: false, message: "Technician profile not found", result: {} });
     }
+    await assertTechnicianInAdminDistrict(req, profile);
 
     const permissions = await TechnicianDistrictPermission.find({ technicianId })
       .populate("districtId", "name city state country active isRegistrationEnabled isJobEnabled")
@@ -81,7 +86,7 @@ export const getTechnicianDistricts = async (req, res) => {
       },
     });
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message, result: {} });
+    return res.status(err.statusCode || 500).json({ success: false, code: err.code, message: err.message, result: {} });
   }
 };
 
@@ -106,6 +111,7 @@ export const addTechnicianDistrictPermission = async (req, res) => {
     if (!isValidObjectId(districtId)) {
       return idError(res, "INVALID_DISTRICT_ID", "Invalid district ID");
     }
+    assertDistrictInScope(req, districtId, "district");
 
     const result = await technicianDistrictService.addDistrictPermission({
       technicianId,
@@ -147,6 +153,7 @@ export const toggleTechnicianDistrictPermission = async (req, res) => {
     if (!isValidObjectId(districtId)) {
       return idError(res, "INVALID_DISTRICT_ID", "Invalid district ID");
     }
+    assertDistrictInScope(req, districtId, "district");
     if (isEnabled === undefined) {
       return res.status(400).json({ success: false, message: "isEnabled boolean parameter is required", result: {} });
     }
@@ -191,6 +198,7 @@ export const removeTechnicianDistrictPermission = async (req, res) => {
     if (!isValidObjectId(districtId)) {
       return idError(res, "INVALID_DISTRICT_ID", "Invalid district ID");
     }
+    assertDistrictInScope(req, districtId, "district");
 
     const result = await technicianDistrictService.removeDistrictPermission({
       technicianId,

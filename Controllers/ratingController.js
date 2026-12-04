@@ -1,4 +1,5 @@
 import Rating from "../Schemas/Rating.js";
+import ServiceBooking from "../Schemas/ServiceBooking.js";
 import {
   createServiceRating,
   createProductRating,
@@ -10,6 +11,13 @@ import {
   isValidObjectId,
 } from "../Services/ratingService.js";
 import { okLegacy } from "../Utils/apiResponse.js";
+import { emitAdminDashboardEvent } from "../Utils/adminRealtime.js";
+import { SOCKET_EVENTS } from "../Utils/socketConstants.js";
+import {
+  assertDistrictInScope,
+  resolveScopedDistrictIds,
+  shouldEnforceDistrictScope,
+} from "../Utils/districtScope.js";
 
 const requireUser = (req, res) => {
   const userId = req.user?.userId;
@@ -64,6 +72,12 @@ export const userRating = async (req, res) => {
       data.product = aggregates.product || null;
     }
 
+    emitAdminDashboardEvent(SOCKET_EVENTS.RATING_CHANGED, {
+      action: "created",
+      ratingId: String(rating._id),
+      bookingType,
+    });
+
     // TODO(api-contract): remove legacy top-level data mirror after clients migrate.
     return okLegacy(res, 201, successMessage, data, { data });
   } catch (error) {
@@ -104,6 +118,14 @@ export const getAllRatings = async (req, res) => {
       if (!isNaN(searchAsNumber)) query.$or.push({ rates: searchAsNumber });
     }
 
+    const scopedDistrictIds = resolveScopedDistrictIds(req);
+    if (scopedDistrictIds) {
+      const scopedBookingIds = await ServiceBooking.find({
+        districtId: { $in: scopedDistrictIds },
+      }).distinct("_id");
+      query.bookingId = { $in: scopedBookingIds };
+    }
+
     const ratings = await Rating.find(query)
       .populate("serviceId", "serviceName")
       .populate("productId", "productName")
@@ -120,7 +142,12 @@ export const getAllRatings = async (req, res) => {
 
     res.status(200).json({ success: true, message: "Ratings fetched successfully", result: ratings });
   } catch (error) {
-    res.status(500).json({ success: false, message: "Server Error", result: { error: error.message } });
+    res.status(error.statusCode || 500).json({
+      success: false,
+      code: error.code,
+      message: error.statusCode ? error.message : "Server Error",
+      result: { error: error.message },
+    });
   }
 };
 
@@ -152,7 +179,12 @@ export const getRatingById = async (req, res) => {
 
     res.status(200).json({ success: true, message: "Rating fetched successfully", result: rating });
   } catch (error) {
-    res.status(500).json({ success: false, message: "Server Error", result: { error: error.message } });
+    res.status(error.statusCode || 500).json({
+      success: false,
+      code: error.code,
+      message: error.statusCode ? error.message : "Server Error",
+      result: { error: error.message },
+    });
   }
 };
 
@@ -171,7 +203,12 @@ export const getMyRatings = async (req, res) => {
 
     res.status(200).json({ success: true, message: "My ratings fetched successfully", result: ratings });
   } catch (error) {
-    res.status(500).json({ success: false, message: "Server Error", result: { error: error.message } });
+    res.status(error.statusCode || 500).json({
+      success: false,
+      code: error.code,
+      message: error.statusCode ? error.message : "Server Error",
+      result: { error: error.message },
+    });
   }
 };
 
@@ -198,6 +235,11 @@ export const updateRatingController = async (req, res) => {
     } else {
       data.product = aggregates.product || null;
     }
+
+    emitAdminDashboardEvent(SOCKET_EVENTS.RATING_CHANGED, {
+      action: "updated",
+      ratingId: String(rating._id),
+    });
 
     // TODO(api-contract): remove legacy top-level data mirror after clients migrate.
     return okLegacy(res, 200, "Rating updated successfully", data, { data });
@@ -229,6 +271,11 @@ export const deleteRatingController = async (req, res) => {
       data.product = aggregates.product || { avg: 0, count: 0 };
     }
 
+    emitAdminDashboardEvent(SOCKET_EVENTS.RATING_CHANGED, {
+      action: "deleted",
+      ratingId: String(rating._id),
+    });
+
     // TODO(api-contract): remove legacy top-level data mirror after clients migrate.
     return okLegacy(res, 200, "Rating deleted successfully", data, { data });
   } catch (error) {
@@ -243,6 +290,15 @@ export const deleteRatingController = async (req, res) => {
 
 export const adminUpdateRatingController = async (req, res) => {
   try {
+    if (shouldEnforceDistrictScope(req) && isValidObjectId(req.params.id)) {
+      const existingRating = await Rating.findById(req.params.id).select("bookingId").lean();
+      if (existingRating?.bookingId) {
+        const booking = await ServiceBooking.findById(existingRating.bookingId).select("districtId").lean();
+        assertDistrictInScope(req, booking?.districtId, "rating");
+      } else if (existingRating) {
+        assertDistrictInScope(req, null, "rating");
+      }
+    }
     const { rates, comment } = req.body;
     const { rating, aggregates } = await adminUpdateRating(req.params.id, { rates, comment });
 
@@ -258,6 +314,11 @@ export const adminUpdateRatingController = async (req, res) => {
     } else {
       data.product = aggregates.product || null;
     }
+
+    emitAdminDashboardEvent(SOCKET_EVENTS.RATING_CHANGED, {
+      action: "updated",
+      ratingId: String(rating._id),
+    });
 
     // TODO(api-contract): remove legacy top-level data mirror after clients migrate.
     return okLegacy(res, 200, "Rating updated successfully", data, { data });
@@ -282,6 +343,11 @@ export const adminDeleteRatingController = async (req, res) => {
     } else {
       data.product = aggregates.product || { avg: 0, count: 0 };
     }
+
+    emitAdminDashboardEvent(SOCKET_EVENTS.RATING_CHANGED, {
+      action: "deleted",
+      ratingId: String(rating._id),
+    });
 
     // TODO(api-contract): remove legacy top-level data mirror after clients migrate.
     return okLegacy(res, 200, "Rating deleted successfully", data, { data });

@@ -1,6 +1,8 @@
 import Notification from "../Schemas/Notification.js";
 import { ok, fail, okLegacy } from "../Utils/apiResponse.js";
 import { sendPushNotification } from "../Utils/sendNotification.js";
+import { emitAdminUserEvent } from "../Utils/adminRealtime.js";
+import { SOCKET_EVENTS } from "../Utils/socketConstants.js";
 
 const getRecipient = (req) => {
   const role = (req.user?.role || "").toLowerCase();
@@ -162,6 +164,12 @@ export const markRead = async (req, res) => {
       { new: true }
     ).lean();
     if (!n) return fail(res, 404, "Notification not found or already read");
+    if (recipientType === "admin") {
+      emitAdminUserEvent(recipientId, SOCKET_EVENTS.ADMIN_INBOX_UPDATED, {
+        action: "mark_read",
+        id: String(req.params.id),
+      });
+    }
     ok(res, 200, "Marked read", { id: req.params.id });
   } catch (e) {
     fail(res, 500, e.message);
@@ -201,6 +209,11 @@ export const markReadAll = async (req, res) => {
       { recipientId, recipientType, readAt: null },
       { $set: { readAt: new Date() } }
     );
+    if (recipientType === "admin") {
+      emitAdminUserEvent(recipientId, SOCKET_EVENTS.ADMIN_INBOX_UPDATED, {
+        action: "mark_all_read",
+      });
+    }
     ok(res, 200, "Marked all read", { updated: r.modifiedCount });
   } catch (e) {
     fail(res, 500, e.message);

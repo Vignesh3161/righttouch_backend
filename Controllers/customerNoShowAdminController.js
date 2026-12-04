@@ -4,6 +4,7 @@ import PlatformLedgerEntry from "../Schemas/PlatformLedgerEntry.js";
 import { postLedgerEntry } from "../Utils/ledger.js";
 import { writeAuditLog } from "../Utils/audit.js";
 import { fail } from "../Utils/apiResponse.js";
+import { assertDistrictInScope } from "../Utils/districtScope.js";
 
 const compensationKey = (bookingId) => `customer-no-show-compensation:${bookingId}`;
 
@@ -23,6 +24,7 @@ export const reviewCustomerNoShowCompensation = async (req, res) => {
 
     const booking = await ServiceBooking.findById(id);
     if (!booking) return fail(res, 404, "Booking not found");
+    assertDistrictInScope(req, booking.districtId, "booking");
     if (booking.customerNoShowStatus !== "confirmed") {
       return fail(res, 409, "Only a confirmed customer no-show can be reviewed", {}, { code: "NO_SHOW_NOT_CONFIRMED" });
     }

@@ -5,8 +5,11 @@ import Payment from "../Schemas/Payment.js";
 import Refund from "../Schemas/Refund.js";
 import Report from "../Schemas/Report.js";
 import CreditNote from "../Schemas/CreditNote.js";
+import PlatformLedgerEntry from "../Schemas/PlatformLedgerEntry.js";
 import RefundOutbox from "../Schemas/RefundOutbox.js";
 import CustomerRefundPayout from "../Schemas/CustomerRefundPayout.js";
+import ApprovalRequest from "../Schemas/ApprovalRequest.js";
+import WithdrawalRequest from "../Schemas/WithdrawalRequest.js";
 import ServiceBooking from "../Schemas/ServiceBooking.js";
 import WalletTransaction from "../Schemas/WalletTransaction.js";
 import TechnicianProfile from "../Schemas/TechnicianProfile.js";
@@ -21,7 +24,7 @@ import {
   defaultFaultParty,
 } from "./refundPolicy.js";
 import { applyClawback, reverseClawback } from "./refundClawback.js";
-import { releaseOnResolution } from "./complaintFreeze.js";
+import { releaseOnResolution, restoreFinancialProtectionForReopen } from "./complaintFreeze.js";
 import { createRazorpayRefund, fetchRazorpayRefund } from "./razorpay.js";
 import { getIo } from "./ioAccess.js";
 import { sendPushNotification } from "./sendNotification.js";
@@ -43,6 +46,10 @@ const RefundError = (code, statusCode, message) => {
   e.statusCode = statusCode;
   return e;
 };
+
+const MANUAL_REFUND_MODES = ["NEFT", "IMPS", "RTGS", "UPI"];
+const MANUAL_UTR_RE = /^[A-Z0-9]{8,30}$/;
+const normalizeManualUtr = (value) => String(value || "").trim().toUpperCase();
 
 const runTxn = async (fn, meta = {}) => {
   let session;
@@ -113,14 +120,189 @@ const push = async (recipientId, title, body, data, opts) => {
  * hand the same reserved amount to two retries.
  * @returns {boolean} true if the release was applied.
  */
-export const releaseRefundReservation = async (paymentId, netPaise) => {
+export const releaseRefundReservation = async (paymentId, netPaise, session = null) => {
   const net = toPaise(netPaise || 0);
   if (!paymentId || !(net > 0)) return false;
   const res = await Payment.updateOne(
     { _id: paymentId, amountRefundedPaise: { $gte: net } },
-    { $inc: { amountRefundedPaise: -net } }
+    { $inc: { amountRefundedPaise: -net } },
+    session ? { session } : {}
   );
   return (res.modifiedCount || 0) > 0;
+};
+
+// A hold is active either because this version marked it explicitly, or
+// because the document predates the hold fields (legacy approved refund with
+// side effects applied but neither settled nor released). This keeps the new
+// exactly-once semantics safe while old in-flight refunds are drained.
+export const refundReservationIsHeld = (refund) =>
+  Boolean(refund?.reservationHeld) ||
+  (Boolean(refund?.sideEffectsApplied) &&
+    !refund?.reservationSettledAt &&
+    !refund?.reservationReleasedAt);
+
+export const refundClawbackIsHeld = (refund) =>
+  toPaise(refund?.clawbackRequiredPaise || 0) > 0 &&
+  (Boolean(refund?.clawbackHeld) ||
+    (Boolean(refund?.sideEffectsApplied) &&
+      !refund?.clawbackSettledAt &&
+      !refund?.clawbackReversedAt));
+
+/**
+ * Verify that the refund's payment ceiling reservation and (when required)
+ * technician clawback are still held before a manual bank transfer is recorded.
+ */
+export const ensureRefundFundsHeld = async (refundIdOrDoc, { session = null } = {}) => {
+  const refund =
+    typeof refundIdOrDoc === "object" && refundIdOrDoc?._id
+      ? refundIdOrDoc
+      : await Refund.findById(refundIdOrDoc)
+          .session(session || null)
+          .lean();
+  if (!refund) throw RefundError("REFUND_NOT_FOUND", 404);
+  if (!refundReservationIsHeld(refund)) {
+    throw RefundError(
+      "REFUND_FUNDS_NOT_HELD",
+      409,
+      "Refund reservation is not held; settle or re-establish the refund hold before recording a transfer"
+    );
+  }
+  const payment = await Payment.findById(refund.paymentId)
+    .select("amountRefundedPaise capturedAmountPaise totalAmountPaise")
+    .session(session || null)
+    .lean();
+  if (!payment) throw RefundError("PAYMENT_NOT_FOUND", 404);
+  const heldPaise = toPaise(payment.amountRefundedPaise || 0);
+  if (heldPaise < toPaise(refund.netRefundPaise || 0)) {
+    throw RefundError(
+      "REFUND_FUNDS_NOT_HELD",
+      409,
+      "Payment refund ceiling does not contain this refund's reserved amount"
+    );
+  }
+  if (
+    toPaise(refund.clawbackRequiredPaise || 0) > 0 &&
+    !refundClawbackIsHeld(refund)
+  ) {
+    throw RefundError(
+      "REFUND_CLAWBACK_NOT_HELD",
+      409,
+      "Technician clawback is no longer held for this refund"
+    );
+  }
+  return { refund, payment };
+};
+
+/**
+ * Confirmed completion: settle (not release) both holds. The payment's
+ * amountRefundedPaise stays permanently incremented — it is the cumulative
+ * refunded ceiling. Only an explicit abandonment may release it.
+ */
+export const settleRefundHolds = (refund, now = new Date()) => {
+  if (!refund) return refund;
+  refund.reservationHeld = false;
+  if (!refund.reservationSettledAt) refund.reservationSettledAt = now;
+  if (toPaise(refund.clawbackRequiredPaise || 0) > 0) {
+    refund.clawbackHeld = false;
+    if (!refund.clawbackSettledAt) refund.clawbackSettledAt = now;
+  }
+  return refund;
+};
+
+const syncCancellationRefundStatus = async ({ bookingId, refundId, status }) => {
+  if (!bookingId || !refundId) return;
+  try {
+    const { syncCancellationRefundStatus: sync } = await import("./cancellationSettlement.js");
+    await sync({ bookingId, refundId, status });
+  } catch (e) {
+    console.error(`[Refund] cancellation status sync failed for ${refundId}: ${e?.message || e}`);
+  }
+};
+
+const markPaymentRefundedIfFullySettled = async (paymentId, session = null) => {
+  const payment = await Payment.findById(paymentId)
+    .select("capturedAmountPaise totalAmountPaise")
+    .session(session || null)
+    .lean();
+  if (!payment) return false;
+  const captured = toPaise(payment.capturedAmountPaise ?? payment.totalAmountPaise);
+  const pipeline = Refund.aggregate([
+    { $match: { paymentId: new mongoose.Types.ObjectId(paymentId), status: "processed" } },
+    { $group: { _id: null, settledPaise: { $sum: "$netRefundPaise" } } },
+  ]);
+  const rows = await (session ? pipeline.session(session) : pipeline);
+  const settledPaise = toPaise(rows?.[0]?.settledPaise || 0);
+  if (settledPaise < captured) return false;
+  await Payment.updateOne(
+    { _id: paymentId, status: "success" },
+    { $set: { status: "refunded" } },
+    session ? { session } : {}
+  );
+  return true;
+};
+
+/**
+ * Claim and release this specific refund's payment reservation exactly once.
+ * The Refund document is the mutex: a second caller cannot release the same
+ * amount even when reconciliation / worker / webhook paths race.
+ */
+const releaseRefundReservationFor = async (refund, session = null) => {
+  if (!refund?._id) return false;
+  if (refund.reservationReleasedAt || refund.reservationSettledAt) return false;
+  if (!refundReservationIsHeld(refund)) return false;
+  const now = new Date();
+  const opts = session ? { session } : {};
+  const claimed = await Refund.findOneAndUpdate(
+    {
+      _id: refund._id,
+      reservationReleasedAt: null,
+      reservationSettledAt: null,
+      $or: [
+        { reservationHeld: true },
+        { reservationHeld: { $exists: false }, sideEffectsApplied: true },
+      ],
+    },
+    { $set: { reservationHeld: false, reservationReleasedAt: now } },
+    { new: true, ...opts }
+  );
+  if (!claimed) return false;
+
+  const released = await releaseRefundReservation(
+    refund.paymentId,
+    refund.netRefundPaise,
+    session
+  );
+  if (!released) {
+    // Roll the claim back so a later correct release attempt is not blocked.
+    await Refund.updateOne(
+      { _id: refund._id, reservationReleasedAt: now },
+      { $set: { reservationHeld: true, reservationReleasedAt: null } },
+      opts
+    );
+    return false;
+  }
+  refund.reservationHeld = false;
+  refund.reservationReleasedAt = now;
+  return true;
+};
+
+const releaseRefundClawbackFor = async (refund, session = null) => {
+  if (!refund?._id || !refundClawbackIsHeld(refund)) return false;
+  await reverseClawback({
+    technicianId: refund.technicianId,
+    refundId: refund._id,
+    session,
+  });
+  refund.clawbackHeld = false;
+  refund.clawbackReversedAt = new Date();
+  return true;
+};
+
+export const releaseRefundHolds = async (refund, { session = null } = {}) => {
+  if (!refund) return { reservationReleased: false, clawbackReversed: false };
+  const reservationReleased = await releaseRefundReservationFor(refund, session);
+  const clawbackReversed = await releaseRefundClawbackFor(refund, session);
+  return { reservationReleased, clawbackReversed };
 };
 
 export const computeRefundAllocation = async ({
@@ -227,6 +409,7 @@ export const createRefund = async ({
   actorRole = "Admin",
   note = null,
   idempotencyKey = null,
+  autoProcess = false,
 }) => {
   // H9: request-level dedupe — retried calls carrying the same
   // Idempotency-Key return the original refund instead of creating a duplicate.
@@ -262,6 +445,52 @@ export const createRefund = async ({
     const requiresDualApproval = alloc.netRefundPaise > policy.REFUND_DUAL_APPROVAL_ABOVE_PAISE;
     const parties = await getBookingParties(payment.bookingId, payment.itemType);
     const idem = idempotencyKey || `refund:${paymentId}:${randomUUID()}`;
+    const refundObjectId = new mongoose.Types.ObjectId();
+
+    // Linkage guard + atomic report claim. This is the mutex that prevents two
+    // concurrent refund drafts from being created against the same complaint.
+    if (reportId) {
+      const report = await Report.findById(reportId).session(session);
+      if (!report) throw RefundError("REPORT_NOT_FOUND", 404);
+      if (!["open", "under_review"].includes(report.status)) {
+        throw RefundError("REPORT_ALREADY_RESOLVED", 409, "Complaint is not open for a refund draft");
+      }
+      if (String(report.bookingId) !== String(payment.bookingId)) {
+        throw RefundError("REFUND_REPORT_MISMATCH", 422, "Complaint does not belong to this payment's booking");
+      }
+      if (report.bookingType && payment.itemType && report.bookingType !== payment.itemType) {
+        throw RefundError("REFUND_REPORT_MISMATCH", 422, "Complaint booking type does not match the payment");
+      }
+      if (
+        report.customerId &&
+        parties.customerId &&
+        String(report.customerId) !== String(parties.customerId)
+      ) {
+        throw RefundError("REFUND_REPORT_MISMATCH", 422, "Complaint customer does not match the payment");
+      }
+      if (report.refundId && String(report.refundId) !== String(refundObjectId)) {
+        throw RefundError("REFUND_ALREADY_ACTIVE", 409, "Another refund is already active for this complaint");
+      }
+      const claimed = await Report.findOneAndUpdate(
+        {
+          _id: reportId,
+          status: { $in: ["open", "under_review"] },
+          $or: [{ refundId: null }, { refundId: { $exists: false } }],
+        },
+        {
+          $set: {
+            subStatus: "pending_approval",
+            refundId: refundObjectId,
+            refundAmountPaise: alloc.netRefundPaise,
+            refundAmount: paiseToRupees(alloc.netRefundPaise),
+          },
+        },
+        { new: true, ...opts }
+      );
+      if (!claimed) {
+        throw RefundError("REFUND_ALREADY_ACTIVE", 409, "Another refund is already active for this complaint");
+      }
+    }
 
     // Draft-only creation: ZERO financial side effects occur here.
     // Clawback, ceiling reservation, ledger entries, credit note, and complaint
@@ -269,6 +498,7 @@ export const createRefund = async ({
     const [ref] = await Refund.create(
       [
         {
+          _id: refundObjectId,
           paymentId,
           bookingId: payment.bookingId,
           bookingType: payment.itemType,
@@ -292,6 +522,7 @@ export const createRefund = async ({
           gstRecoverable: alloc.gstRecoverable,
           rail: "razorpay_reverse",
           speed,
+          autoProcess: Boolean(autoProcess && !initiatedBy),
           idempotencyKey: idem,
           status: "draft",
           awaitingApproval: false,
@@ -317,21 +548,6 @@ export const createRefund = async ({
     ref.approvalRequestId = approval._id;
     await ref.save(opts);
 
-    if (reportId) {
-      await Report.updateOne(
-        { _id: reportId, status: { $in: ["open", "under_review"] } },
-        {
-          $set: {
-            subStatus: "pending_approval",
-            refundId: ref._id,
-            refundAmountPaise: alloc.netRefundPaise,
-            refundAmount: paiseToRupees(alloc.netRefundPaise),
-          },
-        },
-        opts
-      );
-    }
-
     await writeAuditLog({
       action: "REFUND_DRAFT_CREATED",
       targetType: "Refund",
@@ -356,8 +572,8 @@ export const createRefund = async ({
   return refund;
 };
 
-export const verifyRefund = async (refundId, verifiedBy, { note = null, actorRole = "Admin" } = {}) => {
-  if (!verifiedBy) throw RefundError("VERIFIER_REQUIRED", 401);
+export const verifyRefund = async (refundId, verifiedBy, { note = null, actorRole = "Admin", allowSystemActor = false } = {}) => {
+  if (!verifiedBy && !allowSystemActor) throw RefundError("VERIFIER_REQUIRED", 401);
 
   return runTxn(async (session) => {
     const opts = session ? { session } : {};
@@ -401,8 +617,8 @@ export const verifyRefund = async (refundId, verifiedBy, { note = null, actorRol
   }, { op: "verifyRefund", details: { refundId: String(refundId) } });
 };
 
-export const approveRefund = async (refundId, approvedBy, { note = null, actorRole = "Owner" } = {}) => {
-  if (!approvedBy) throw RefundError("APPROVER_REQUIRED", 401);
+export const approveRefund = async (refundId, approvedBy, { note = null, actorRole = "Owner", allowSystemActor = false } = {}) => {
+  if (!approvedBy && !allowSystemActor) throw RefundError("APPROVER_REQUIRED", 401);
 
   const policy = await getRefundPolicy();
 
@@ -442,6 +658,8 @@ export const approveRefund = async (refundId, approvedBy, { note = null, actorRo
       { new: true, ...opts }
     );
     if (!reserved) throw RefundError("REFUND_EXCEEDS_CAPTURED", 422);
+    doc.reservationHeld = true;
+    doc.reservationHeldAt = new Date();
 
     if (doc.clawbackRequiredPaise > 0 && doc.technicianId) {
       const r = await applyClawback({
@@ -453,6 +671,9 @@ export const approveRefund = async (refundId, approvedBy, { note = null, actorRo
       doc.clawbackAppliedPaise = r.appliedReserve + r.appliedAvailable;
       doc.clawbackFromReservePaise = r.appliedReserve;
       doc.clawbackToDuesPaise = r.toDues;
+      doc.clawbackHeld = true;
+      doc.clawbackAppliedAt = new Date();
+      doc.clawbackAttempts = (doc.clawbackAttempts || 0) + 1;
     }
 
     await postLedgerEntry({
@@ -521,10 +742,10 @@ export const approveRefund = async (refundId, approvedBy, { note = null, actorRo
     doc.sideEffectsApplied = true;
     await doc.save(opts);
 
-    if (reserved.amountRefundedPaise >= captured) {
-      payment.status = "refunded";
-      await payment.save(opts);
-    }
+    // Payment.status becomes "refunded" only when the refund is confirmed
+    // settled (gateway success or recorded manual bank transfer). Approval
+    // merely holds the ceiling, so a later provider failure cannot leave the
+    // payment looking fully refunded.
 
     if (doc.approvalRequestId) {
       await approveApproval({
@@ -549,6 +770,7 @@ export const approveRefund = async (refundId, approvedBy, { note = null, actorRo
             refundId: doc._id,
             refundAmountPaise: doc.netRefundPaise,
             refundAmount: paiseToRupees(doc.netRefundPaise),
+            resolvedAt: new Date(),
           },
         },
         opts
@@ -599,10 +821,7 @@ export const rejectRefund = async (refundId, rejectedBy, { reason = null, actorR
     doc.rejectionReason = String(reason).trim();
 
     if (doc.sideEffectsApplied) {
-      await releaseRefundReservation(doc.paymentId, doc.netRefundPaise);
-      if (doc.clawbackRequiredPaise > 0 && doc.technicianId) {
-        await reverseClawback({ technicianId: doc.technicianId, refundId: doc._id, session });
-      }
+      await releaseRefundHolds(doc, { session });
       doc.sideEffectsApplied = false;
     }
 
@@ -642,12 +861,446 @@ export const rejectRefund = async (refundId, rejectedBy, { reason = null, actorR
   }, { op: "rejectRefund", details: { refundId: String(refundId) } });
 };
 
+const ABANDONABLE_REFUND_STATUSES = [
+  "approved",
+  "pending_execution",
+  "failed",
+  "manual_review",
+  "unrefundable_source",
+];
+
+const ABANDONMENT_LEDGER_STEPS = [
+  { step: "customer", type: "customer_refund", amountKey: "netRefundPaise" },
+  { step: "commission", type: "commission_reversal", amountKey: "commissionReversedPaise" },
+  { step: "mdr", type: "mdr_loss", amountKey: "mdrLossPaise" },
+  { step: "processing", type: "refund_processing_fee", amountKey: "processingFeePaise" },
+];
+
+const assertRefundAbandonable = async (doc, session) => {
+  if (!doc) throw RefundError("REFUND_NOT_FOUND", 404);
+  if (doc.status === "abandoned") return;
+  if (!ABANDONABLE_REFUND_STATUSES.includes(doc.status)) {
+    throw RefundError(
+      "REFUND_NOT_ABANDONABLE",
+      409,
+      `Refund is in '${doc.status}' state and cannot be abandoned`
+    );
+  }
+  if (doc.providerRefundId || doc.manualReference) {
+    throw RefundError(
+      "REFUND_ALREADY_SETTLED",
+      409,
+      "Refund has a provider/manual settlement reference and cannot be abandoned"
+    );
+  }
+  const payment = await Payment.findById(doc.paymentId).session(session || null);
+  if (!payment) throw RefundError("PAYMENT_NOT_FOUND", 404);
+  if (payment.status === "refunded") {
+    throw RefundError("PAYMENT_ALREADY_REFUNDED", 409, "Payment is already fully refunded");
+  }
+
+  const outbox = await RefundOutbox.findOne({ refundId: doc._id })
+    .session(session || null)
+    .lean();
+  if (outbox?.status === "processing") {
+    throw RefundError(
+      "REFUND_IN_FLIGHT",
+      409,
+      "Refund outbox is processing; reconcile the provider attempt before abandoning"
+    );
+  }
+
+  const payout = await CustomerRefundPayout.findOne({ refundId: doc._id })
+    .session(session || null)
+    .lean();
+  if (payout && ["paid", "processing"].includes(payout.status)) {
+    throw RefundError(
+      "REFUND_ALREADY_SETTLED",
+      409,
+      `Customer refund payout is '${payout.status}' and cannot be abandoned`
+    );
+  }
+
+  const creditNote = await CreditNote.findOne({ refundId: doc._id })
+    .session(session || null)
+    .lean();
+  if (creditNote?.declared) {
+    throw RefundError(
+      "CREDIT_NOTE_DECLARED",
+      409,
+      "Credit Note is already declared; correct it through the GST reversal workflow"
+    );
+  }
+
+  if (doc.reportId) {
+    const report = await Report.findById(doc.reportId)
+      .select("appeal")
+      .session(session || null)
+      .lean();
+    if (report?.appeal?.status === "pending") {
+      throw RefundError(
+        "APPEAL_PENDING",
+        409,
+        "An appeal is pending on the linked complaint; resolve it before abandoning the refund"
+      );
+    }
+  }
+
+  return { payment, payout, creditNote };
+};
+
+/**
+ * Step 1 of the Finance abandonment workflow. Creates a pending
+ * ApprovalRequest only; NO financial side effects occur here.
+ */
+export const requestRefundAbandonment = async ({
+  refundId,
+  reason,
+  requestedBy,
+  actorRole = "Admin",
+}) => {
+  if (!requestedBy) throw RefundError("REQUESTER_REQUIRED", 401);
+  const cleanReason = String(reason || "").trim();
+  if (!cleanReason) throw RefundError("ABANDON_REASON_REQUIRED", 400, "Abandonment reason is required");
+
+  return runTxn(
+    async (session) => {
+      const opts = session ? { session } : {};
+      const doc = await Refund.findById(refundId).session(session);
+      if (!doc) throw RefundError("REFUND_NOT_FOUND", 404);
+      if (doc.status === "abandoned") {
+        return { refund: doc, approval: null, idempotent: true };
+      }
+
+      if (doc.abandonApprovalRequestId) {
+        const existing = await ApprovalRequest.findById(doc.abandonApprovalRequestId)
+          .session(session)
+          .lean();
+        if (existing && ["pending", "verified", "approved"].includes(existing.status)) {
+          return { refund: doc, approval: existing, idempotent: true };
+        }
+      }
+
+      const existingPending = await ApprovalRequest.findOne({
+        type: "refund_abandonment",
+        entityType: "Refund",
+        entityId: doc._id,
+        status: { $in: ["pending", "verified", "approved"] },
+      })
+        .session(session)
+        .lean();
+      if (existingPending) {
+        return { refund: doc, approval: existingPending, idempotent: true };
+      }
+
+      await assertRefundAbandonable(doc, session);
+
+      const approval = await requestApproval({
+        type: "refund_abandonment",
+        entityType: "Refund",
+        entityId: doc._id,
+        amountPaise: doc.netRefundPaise,
+        requestedBy,
+        actorRole,
+        note: cleanReason,
+        metadata: { reportId: doc.reportId ? String(doc.reportId) : null },
+        session,
+      });
+
+      doc.abandonRequestedBy = requestedBy;
+      doc.abandonRequestedAt = new Date();
+      doc.abandonApprovalRequestId = approval._id;
+      doc.abandonReason = cleanReason;
+      await doc.save(opts);
+
+      await writeAuditLog({
+        action: "REFUND_ABANDONMENT_REQUESTED",
+        targetType: "Refund",
+        targetId: doc._id,
+        actor: requestedBy,
+        actorRole,
+        after: {
+          approvalRequestId: approval._id,
+          reason: cleanReason,
+          netRefundPaise: doc.netRefundPaise,
+        },
+        reason: cleanReason,
+        session,
+      });
+
+      return { refund: doc, approval, idempotent: false };
+    },
+    { op: "requestRefundAbandonment", details: { refundId: String(refundId) } }
+  );
+};
+
+/**
+ * Step 2. Finance/Owner approval executes all compensating side effects in one
+ * transaction. The ApprovalRequest claim + Refund status CAS are the mutex.
+ */
+export const approveRefundAbandonment = async ({
+  refundId,
+  approvedBy,
+  actorRole = "Owner",
+  note = null,
+}) => {
+  if (!approvedBy) throw RefundError("APPROVER_REQUIRED", 401);
+
+  return runTxn(
+    async (session) => {
+      const opts = session ? { session } : {};
+      const doc = await Refund.findById(refundId).session(session);
+      if (!doc) throw RefundError("REFUND_NOT_FOUND", 404);
+      if (doc.status === "abandoned") {
+        return { refund: doc, alreadyAbandoned: true };
+      }
+
+      const approval = doc.abandonApprovalRequestId
+        ? await ApprovalRequest.findById(doc.abandonApprovalRequestId).session(session)
+        : null;
+      if (!approval) {
+        throw RefundError("ABANDONMENT_NOT_REQUESTED", 409, "No abandonment approval request exists");
+      }
+      if (approval.status === "executed") {
+        throw RefundError("ABANDONMENT_ALREADY_EXECUTED", 409);
+      }
+      if (!["pending", "verified"].includes(approval.status)) {
+        throw RefundError(
+          "ABANDONMENT_NOT_PENDING",
+          409,
+          `Abandonment approval is '${approval.status}'`
+        );
+      }
+
+      assertDistinctActors(
+        [["Approver", approvedBy, "Requester", approval.requestedBy]],
+        "Abandonment approver must be distinct from the requester"
+      );
+
+      const { payment, payout, creditNote } = await assertRefundAbandonable(doc, session);
+      const now = new Date();
+      const cleanReason = String(note || doc.abandonReason || "").trim() || "Refund abandoned by Finance";
+
+      const reversedLedgerKeys = [];
+      {
+        for (const step of ABANDONMENT_LEDGER_STEPS) {
+          const originalKey = `refund:${doc._id}:ledger:${step.step}`;
+          const original = await PlatformLedgerEntry.findOne({ idempotencyKey: originalKey })
+            .session(session)
+            .lean();
+          if (!original) continue;
+          const reversalKey = `${originalKey}:reversed`;
+          await postLedgerEntry({
+            type: original.type,
+            direction: original.direction === "debit" ? "credit" : "debit",
+            amountPaise: original.amountPaise,
+            idempotencyKey: reversalKey,
+            refs: {
+              bookingId: original.bookingId,
+              paymentId: original.paymentId,
+              withdrawalId: original.withdrawalId,
+              technicianId: original.technicianId,
+            },
+            description: `Compensating reversal for abandoned refund ${doc._id}: ${step.step}`,
+            metadata: {
+              refundId: String(doc._id),
+              reverses: originalKey,
+              abandonmentApprovalId: String(approval._id),
+              reason: cleanReason,
+            },
+            session,
+          });
+          reversedLedgerKeys.push(reversalKey);
+        }
+      }
+
+      if (creditNote && !creditNote.voided) {
+        await CreditNote.updateOne(
+          { _id: creditNote._id, voided: { $ne: true }, declared: { $ne: true } },
+          {
+            $set: {
+              voided: true,
+              voidedAt: now,
+              voidedBy: approvedBy,
+              voidReason: cleanReason,
+              reversedLedgerKeys,
+            },
+          },
+          opts
+        );
+      }
+
+      if (payout && ["pending_approval", "approved"].includes(payout.status)) {
+        await CustomerRefundPayout.updateOne(
+          { _id: payout._id, status: { $in: ["pending_approval", "approved"] } },
+          {
+            $set: {
+              status: "cancelled",
+              cancelledAt: now,
+              cancelledBy: approvedBy,
+              cancellationReason: cleanReason,
+              cancelApprovalRequestId: approval._id,
+            },
+          },
+          opts
+        );
+      }
+
+      // Ordering is deliberate: reopen the complaint first, then release refund
+      // holds (which may restore consumed holds to frozen), then re-apply
+      // complaint protection. Hold restoration is deferred until after release.
+      let reopened = null;
+      if (doc.reportId) {
+        const report = await Report.findById(doc.reportId)
+          .select("status")
+          .session(session)
+          .lean();
+        if (report && ["resolved_refunded", "resolved_no_refund", "withdrawn", "expired"].includes(report.status)) {
+          const { reopenComplaintCore } = await import("../Services/complaintService.js");
+          const result = await reopenComplaintCore({
+            reportId: doc.reportId,
+            reason: `Refund abandoned: ${cleanReason}`,
+            actorId: approvedBy,
+            actorRole,
+            source: "refund_abandonment",
+            session,
+            allowInFlightRefund: true,
+            skipHoldRestore: true,
+          });
+          reopened = result.report;
+        }
+      }
+
+      const reservationWasHeld = refundReservationIsHeld(doc);
+      const clawbackWasHeld = refundClawbackIsHeld(doc);
+      const released = await releaseRefundHolds(doc, { session });
+      if (reservationWasHeld && !released.reservationReleased) {
+        throw RefundError(
+          "REFUND_FUNDS_NOT_HELD",
+          409,
+          "Refund payment reservation could not be released exactly once"
+        );
+      }
+      if (clawbackWasHeld && !released.clawbackReversed) {
+        throw RefundError(
+          "REFUND_CLAWBACK_NOT_HELD",
+          409,
+          "Refund technician clawback could not be reversed exactly once"
+        );
+      }
+
+      if (reservationWasHeld) {
+        const freshPayment = await Payment.findById(doc.paymentId)
+          .select("amountRefundedPaise")
+          .session(session)
+          .lean();
+        const expected =
+          toPaise(payment.amountRefundedPaise || 0) - toPaise(doc.netRefundPaise || 0);
+        if (toPaise(freshPayment?.amountRefundedPaise || 0) !== Math.max(0, expected)) {
+          throw RefundError(
+            "REFUND_RESERVATION_MISMATCH",
+            409,
+            "Payment refund ceiling changed unexpectedly during abandonment"
+          );
+        }
+      }
+
+      let hold = { restored: false, reason: "NO_REPORT" };
+      if (doc.reportId) {
+        hold = await restoreFinancialProtectionForReopen({
+          bookingId: doc.bookingId,
+          reportId: doc.reportId,
+          session,
+        });
+      }
+
+      transition(doc, "status", REFUND_TRANSITIONS, "abandoned");
+      doc.abandonedAt = now;
+      doc.abandonedBy = approvedBy;
+      doc.abandonApprovedBy = approvedBy;
+      doc.abandonReason = cleanReason;
+      doc.abandonmentLedgerKeys = reversedLedgerKeys;
+      doc.creditNoteVoidedAt = creditNote ? now : doc.creditNoteVoidedAt;
+      doc.sideEffectsApplied = false;
+      await doc.save(opts);
+
+      await RefundOutbox.updateOne(
+        { refundId: doc._id, status: { $in: ["new", "processing"] } },
+        { $set: { status: "done", lastError: "refund abandoned" } },
+        opts
+      );
+      await syncCancellationRefundStatus({
+        bookingId: doc.bookingId,
+        refundId: doc._id,
+        status: "abandoned",
+      });
+
+      await approveApproval({
+        approvalId: approval._id,
+        approvedBy,
+        actorRole,
+        note: cleanReason,
+        session,
+      });
+      await ApprovalRequest.updateOne(
+        { _id: approval._id, status: "approved" },
+        {
+          $set: { status: "executed", executedBy: approvedBy, executedAt: now },
+          $push: {
+            decisions: {
+              step: "execute",
+              actorId: approvedBy,
+              actorRole,
+              note: cleanReason,
+              at: now,
+            },
+          },
+        },
+        opts
+      );
+
+      await writeAuditLog({
+        action: "REFUND_ABANDONED",
+        targetType: "Refund",
+        targetId: doc._id,
+        actor: approvedBy,
+        actorRole,
+        before: { status: "abandonable" },
+        after: {
+          status: "abandoned",
+          reason: cleanReason,
+          approvalRequestId: approval._id,
+          reversedLedgerKeys,
+          creditNoteVoided: Boolean(creditNote),
+          payoutCancelled: Boolean(payout),
+          complaintReopened: Boolean(reopened),
+          reservationReleased: released.reservationReleased,
+          clawbackReversed: released.clawbackReversed,
+          holdRestored: hold?.restored || false,
+        },
+        reason: cleanReason,
+        session,
+      });
+
+      return {
+        refund: doc,
+        approval,
+        reopened,
+        hold,
+        reversedLedgerKeys,
+        alreadyAbandoned: false,
+      };
+    },
+    { op: "approveRefundAbandonment", details: { refundId: String(refundId) } }
+  );
+};
+
 /**
  * Explicit human Execute click: transitions approved -> executing and enqueues RefundOutbox.
  * Enforces Maker != Approver != Executor.
  */
-export const queueRefundExecution = async (refundId, executedBy, { note = null, actorRole = "Owner" } = {}) => {
-  if (!executedBy) throw RefundError("EXECUTOR_REQUIRED", 401);
+export const queueRefundExecution = async (refundId, executedBy, { note = null, actorRole = "Owner", allowSystemActor = false } = {}) => {
+  if (!executedBy && !allowSystemActor) throw RefundError("EXECUTOR_REQUIRED", 401);
 
   const refund = await runTxn(async (session) => {
     const opts = session ? { session } : {};
@@ -715,79 +1368,335 @@ export const queueRefundExecution = async (refundId, executedBy, { note = null, 
   return refund;
 };
 
+export const autoProcessRefund = async (refundId) => {
+  const initial = await Refund.findById(refundId).lean();
+  if (!initial) throw RefundError("REFUND_NOT_FOUND", 404);
+  if (!initial.autoProcess || initial.initiatedBy) {
+    throw RefundError("AUTO_PROCESS_DISABLED", 409, "Refund is not eligible for automatic processing");
+  }
+
+  if (initial.status === "draft") {
+    await verifyRefund(refundId, null, {
+      actorRole: "System",
+      allowSystemActor: true,
+      note: "Automatically verified cancellation refund",
+    });
+  }
+
+  let current = await Refund.findById(refundId).lean();
+  if (current?.status === "verified") {
+    await approveRefund(refundId, null, {
+      actorRole: "System",
+      allowSystemActor: true,
+      note: "Automatically approved cancellation refund",
+    });
+  }
+
+  current = await Refund.findById(refundId).lean();
+  if (current?.status === "approved") {
+    await queueRefundExecution(refundId, null, {
+      actorRole: "System",
+      allowSystemActor: true,
+      note: "Automatically queued cancellation refund",
+    });
+  }
+
+  return Refund.findById(refundId).lean();
+};
+
 /**
- * Human execution for manual_bank CustomerRefundPayout with UTR and proof.
+ * Record an externally completed manual bank transfer for an approved customer
+ * refund payout. RightTouch never initiates the bank transfer: an Admin with
+ * complaints:record_manual_refund records the already-completed transfer.
+ *
+ * Separation of duties: recorder must be distinct from both the payout
+ * requester and Owner/Finance approver.
  */
-export const executeManualCustomerPayout = async ({
+export const recordManualCustomerPayout = async ({
   payoutId,
   utr,
   payoutMode = "NEFT",
   proofUrl = null,
+  transferDate = null,
+  recordedBy,
   executedBy,
-  actorRole = "Owner",
+  actorRole = "Admin",
   note = null,
 }) => {
-  if (!executedBy) throw RefundError("EXECUTOR_REQUIRED", 401);
-  const cleanUtr = String(utr || "").trim().toUpperCase();
-  if (!cleanUtr || cleanUtr.length < 6) {
-    throw RefundError("VALID_UTR_REQUIRED", 400, "Valid UTR reference is required");
+  const recorder = recordedBy || executedBy;
+  if (!recorder) throw RefundError("RECORDER_REQUIRED", 401);
+
+  const cleanUtr = normalizeManualUtr(utr);
+  if (!MANUAL_UTR_RE.test(cleanUtr)) {
+    throw RefundError(
+      "VALID_UTR_REQUIRED",
+      400,
+      "UTR must be 8-30 uppercase alphanumeric characters"
+    );
   }
-  if (!proofUrl || !String(proofUrl).trim()) {
+  const mode = String(payoutMode || "").trim().toUpperCase();
+  if (!MANUAL_REFUND_MODES.includes(mode)) {
+    throw RefundError(
+      "INVALID_PAYOUT_MODE",
+      400,
+      `payoutMode must be one of ${MANUAL_REFUND_MODES.join("|")}`
+    );
+  }
+  const cleanProof = String(proofUrl || "").trim().slice(0, 2048);
+  if (!cleanProof) {
     throw RefundError("PROOF_REQUIRED", 400, "Transfer proofUrl is required for manual bank refunds");
   }
+  const now = new Date();
+  const transferAt = transferDate ? new Date(transferDate) : now;
+  if (Number.isNaN(transferAt.getTime())) {
+    throw RefundError("INVALID_TRANSFER_DATE", 400, "transferDate must be a valid date");
+  }
+  if (transferAt.getTime() > now.getTime()) {
+    throw RefundError("INVALID_TRANSFER_DATE", 400, "transferDate cannot be in the future");
+  }
 
-  return runTxn(async (session) => {
-    const opts = session ? { session } : {};
-    const payout = await CustomerRefundPayout.findById(payoutId).session(session);
-    if (!payout) throw RefundError("CUSTOMER_PAYOUT_NOT_FOUND", 404);
-    if (payout.status === "paid") return payout;
-    if (payout.status !== "approved") {
-      throw RefundError("PAYOUT_NOT_APPROVED", 409, `Customer payout must be approved before execution (current: ${payout.status})`);
-    }
+  let result;
+  try {
+    result = await runTxn(async (session) => {
+      const opts = session ? { session } : {};
+      const payout = await CustomerRefundPayout.findById(payoutId).session(session);
+      if (!payout) throw RefundError("CUSTOMER_PAYOUT_NOT_FOUND", 404);
 
-    assertDistinctActors(
-      [["Executor", executedBy, "Approver", payout.approvedBy]],
-      "Manual refund executor cannot be the same user who approved it"
-    );
+      const refund = await Refund.findById(payout.refundId).session(session);
+      if (!refund) throw RefundError("REFUND_NOT_FOUND", 404);
 
-    payout.status = "paid";
-    payout.utr = cleanUtr;
-    payout.payoutMode = payoutMode;
-    payout.proofUrl = String(proofUrl).trim();
-    payout.executedBy = executedBy;
-    payout.executedAt = new Date();
-    await payout.save(opts);
+      // Idempotency: same payout + same UTR is a safe replay. A different UTR
+      // after payment is an ambiguity that must be surfaced, never overwritten.
+      if (payout.status === "paid") {
+        if (normalizeManualUtr(payout.utr) !== cleanUtr) {
+          throw RefundError(
+            "PAYOUT_ALREADY_PAID",
+            409,
+            "Customer refund payout is already paid with a different UTR"
+          );
+        }
+        return { payout, refund, idempotent: true };
+      }
+      if (payout.status !== "approved") {
+        throw RefundError(
+          "PAYOUT_NOT_APPROVED",
+          409,
+          `Customer payout must be approved before recording a transfer (current: ${payout.status})`
+        );
+      }
 
-    await Refund.updateOne(
-      { _id: payout.refundId },
-      {
-        $set: {
-          status: "processed",
-          rail: "manual_bank",
-          executedBy,
-          executedAt: new Date(),
-          processedAt: new Date(),
-          providerRefundId: cleanUtr,
-          providerStatus: "manual_bank_paid",
+      if (String(refund.customerId) !== String(payout.customerId)) {
+        throw RefundError("REFUND_PAYOUT_MISMATCH", 422, "Payout customer does not match the refund");
+      }
+      if (toPaise(refund.netRefundPaise) !== toPaise(payout.amountPaise)) {
+        throw RefundError("REFUND_PAYOUT_MISMATCH", 422, "Payout amount does not match the refund");
+      }
+      if (refund.providerRefundId) {
+        throw RefundError(
+          "RAIL_AUTHORITY_AMBIGUOUS",
+          409,
+          "Reverse refund already has a provider id; reconcile it before recording a manual transfer"
+        );
+      }
+
+      const approval = await ApprovalRequest.findOne({
+        entityType: "CustomerRefundPayout",
+        entityId: payout._id,
+      }).session(session);
+      assertDistinctActors(
+        [
+          ["Recorder", recorder, "Approver", payout.approvedBy || approval?.approvedBy],
+          ["Recorder", recorder, "Requester", approval?.requestedBy],
+        ],
+        "Manual refund recorder must be distinct from the payout requester and approver"
+      );
+
+      const approvedDecision = approval?.decisions?.find((d) => d.step === "approve");
+      const approvedAt = payout.approvedAt || approvedDecision?.at || approval?.updatedAt || payout.updatedAt;
+      if (approvedAt && transferAt.getTime() < new Date(approvedAt).getTime()) {
+        throw RefundError(
+          "INVALID_TRANSFER_DATE",
+          400,
+          "transferDate cannot be earlier than the payout approval"
+        );
+      }
+
+      await ensureRefundFundsHeld(refund, { session });
+
+      const outbox = await RefundOutbox.findOne({ refundId: refund._id })
+        .select("status")
+        .session(session)
+        .lean();
+      if (outbox && ["processing", "done"].includes(outbox.status)) {
+        throw RefundError(
+          "RAIL_AUTHORITY_AMBIGUOUS",
+          409,
+          `Reverse outbox is '${outbox.status}'; reconcile provider status before recording a manual transfer`
+        );
+      }
+
+      const [customerUtrClash, withdrawalUtrClash] = await Promise.all([
+        CustomerRefundPayout.findOne({ utr: cleanUtr, _id: { $ne: payout._id } })
+          .select("_id")
+          .session(session)
+          .lean(),
+        WithdrawalRequest.findOne({ utr: cleanUtr })
+          .select("_id")
+          .session(session)
+          .lean(),
+      ]);
+      if (customerUtrClash || withdrawalUtrClash) {
+        throw RefundError(
+          "UTR_ALREADY_RECORDED",
+          409,
+          "This UTR is already recorded on another payout"
+        );
+      }
+
+      const paid = await CustomerRefundPayout.findOneAndUpdate(
+        { _id: payout._id, status: "approved" },
+        {
+          $set: {
+            status: "paid",
+            utr: cleanUtr,
+            payoutMode: mode,
+            proofUrl: cleanProof,
+            transferDate: transferAt,
+            recordedAt: now,
+            executedBy: recorder,
+            executedAt: now,
+            failureReason: null,
+          },
         },
-      },
-      opts
-    );
-    await CreditNote.updateOne({ refundId: payout.refundId }, { $set: { declared: true } }, opts);
+        { new: true, ...opts }
+      );
+      if (!paid) {
+        throw RefundError(
+          "PAYOUT_STATE_CHANGED",
+          409,
+          "Customer refund payout changed concurrently; refresh and retry"
+        );
+      }
 
-    await writeAuditLog({
-      action: "CUSTOMER_REFUND_MANUAL_EXECUTED",
-      targetType: "CustomerRefundPayout",
-      targetId: payout._id,
-      actor: executedBy,
-      actorRole,
-      after: { utr: cleanUtr, payoutMode, proofUrl: payout.proofUrl, amountPaise: payout.amountPaise },
-      reason: note,
-      session,
+      refund.status = "processed";
+      refund.rail = "manual_bank";
+      refund.manualReference = cleanUtr;
+      refund.providerStatus = "manual_bank_paid";
+      refund.executedBy = recorder;
+      refund.executedAt = now;
+      refund.processedAt = now;
+      refund.sideEffectsApplied = true;
+      settleRefundHolds(refund, now);
+      await refund.save(opts);
+
+      await CreditNote.updateOne(
+        { refundId: refund._id },
+        { $set: { declared: true } },
+        opts
+      );
+      await RefundOutbox.updateOne(
+        { refundId: refund._id },
+        { $set: { status: "done", lastError: null } },
+        opts
+      );
+      await markPaymentRefundedIfFullySettled(refund.paymentId, session);
+
+      if (refund.reportId) {
+        await Report.updateOne(
+          { _id: refund.reportId, status: { $in: ["open", "under_review"] } },
+          {
+            $set: {
+              status: "resolved_refunded",
+              subStatus: "none",
+              resolutionType: "refunded",
+              reviewedBy: recorder,
+              reviewedAt: now,
+              refundId: refund._id,
+              refundAmountPaise: refund.netRefundPaise,
+              refundAmount: paiseToRupees(refund.netRefundPaise),
+              resolvedAt: now,
+            },
+          },
+          opts
+        );
+        await releaseOnResolution({
+          bookingId: refund.bookingId,
+          reportId: refund.reportId,
+          session,
+        });
+      }
+
+      if (approval && approval.status === "approved") {
+        await markApprovalExecuted({
+          approvalId: approval._id,
+          executedBy: recorder,
+          actorRole,
+          note,
+          session,
+        });
+      }
+
+      await writeAuditLog({
+        action: "CUSTOMER_REFUND_MANUAL_RECORDED",
+        targetType: "CustomerRefundPayout",
+        targetId: payout._id,
+        actor: recorder,
+        actorRole,
+        after: {
+          refundId: String(refund._id),
+          utr: cleanUtr,
+          payoutMode: mode,
+          transferDate: transferAt,
+          proofUrl: cleanProof,
+          amountPaise: paid.amountPaise,
+          idempotent: false,
+        },
+        reason: note,
+        session,
+      });
+
+      return { payout: paid, refund, idempotent: false };
+    }, { op: "recordManualCustomerPayout", details: { payoutId: String(payoutId) } });
+  } catch (e) {
+    if (e?.code === 11000) {
+      throw RefundError(
+        "UTR_ALREADY_RECORDED",
+        409,
+        "This UTR is already recorded on another payout"
+      );
+    }
+    throw e;
+  }
+
+  if (!result.idempotent) {
+    await syncCancellationRefundStatus({
+      bookingId: result.refund.bookingId,
+      refundId: result.refund._id,
+      status: result.refund.status,
     });
+    emit(SOCKET_ROOMS.CUSTOMER(result.refund.customerId), SOCKET_EVENTS.REFUND_PROCESSED, {
+      refundId: String(result.refund._id),
+      amountPaise: result.refund.netRefundPaise,
+      amount: paiseToRupees(result.refund.netRefundPaise),
+      utr: cleanUtr,
+    });
+    await push(
+      result.refund.customerId,
+      "Refund processed",
+      `₹${paiseToRupees(result.refund.netRefundPaise).toFixed(2)} transferred to your bank account. UTR: ${cleanUtr}.`,
+      { type: "REFUND_PROCESSED", refundId: String(result.refund._id), utr: cleanUtr },
+      { recipientType: "customer" }
+    );
+  }
 
-    return payout;
-  }, { op: "executeManualCustomerPayout", details: { payoutId: String(payoutId) } });
+  return result;
+};
+
+// Backwards-compatible alias. New callers must use the canonical
+// record-transfer route; this still enforces the new recorder SOD rules.
+export const executeManualCustomerPayout = async (args) => {
+  const result = await recordManualCustomerPayout(args);
+  return result.payout;
 };
 
 export const executeRefund = async (refundId, deps = {}) => {
@@ -836,8 +1745,12 @@ export const executeRefund = async (refundId, deps = {}) => {
   }
 
   try {
+    const payment = await Payment.findById(refund.paymentId).select("providerPaymentId").lean();
+    if (!payment?.providerPaymentId) {
+      throw RefundError("MISSING_PROVIDER_PAYMENT_ID", 422, "Payment has no provider payment id for refund");
+    }
     const rzp = await createProvider({
-      paymentId: String(refund.paymentId),
+      paymentId: payment.providerPaymentId,
       amountInPaisa: refund.netRefundPaise,
       speed: refund.speed,
       receipt: String(refund._id),
@@ -849,10 +1762,17 @@ export const executeRefund = async (refundId, deps = {}) => {
     refund.providerStatus = rzp.status;
     refund.executedAt = new Date();
     refund.processedAt = new Date();
+    settleRefundHolds(refund, refund.processedAt);
     await refund.save();
 
     await CreditNote.updateOne({ refundId: refund._id }, { $set: { declared: true } });
     await RefundOutbox.updateOne({ refundId: refund._id }, { $set: { status: "done" } });
+    await markPaymentRefundedIfFullySettled(refund.paymentId);
+    await syncCancellationRefundStatus({
+      bookingId: refund.bookingId,
+      refundId: refund._id,
+      status: refund.status,
+    });
 
     // 🪙 Reverse rewards earned on this booking (best-effort, post-commit).
     // Full refund → full reversal; partial refunds reverse proportionally
@@ -904,15 +1824,38 @@ export const executeRefund = async (refundId, deps = {}) => {
     if (statusCode >= 400 && statusCode < 500) {
       refund.status = "failed";
       await refund.save();
-      // H9/H10: conditional release — racing paths cannot double-release.
-      await releaseRefundReservation(refund.paymentId, refund.netRefundPaise);
-      if (refund.clawbackRequiredPaise > 0 && refund.technicianId) {
-        await reverseClawback({ technicianId: refund.technicianId, refundId: refund._id });
-      }
+      // Provider failure NEVER releases the payment reservation or reverses
+      // the technician clawback. The money stays held so an admin can retry
+      // the gateway attempt or record an offline manual-bank transfer.
       if (refund.reportId) {
-        await Report.updateOne({ _id: refund.reportId }, { $set: { status: "open" } });
+        try {
+          const { reopenComplaintCore } = await import("../Services/complaintService.js");
+          await reopenComplaintCore({
+            reportId: refund.reportId,
+            reason: `Refund ${refund._id} execution failed (${refund.status}): ${msg}`,
+            actorId: null,
+            actorRole: "System",
+            source: "refund_failure",
+            allowInFlightRefund: true,
+          });
+        } catch (reopenErr) {
+          console.error(`[Refund] complaint reopen after failure failed: ${reopenErr?.message || reopenErr}`);
+          await Report.updateOne(
+            { _id: refund.reportId },
+            { $set: { status: "open", subStatus: "none", resolutionType: null, resolvedAt: null } }
+          ).catch(() => {});
+          await restoreFinancialProtectionForReopen({
+            bookingId: refund.bookingId,
+            reportId: refund.reportId,
+          }).catch(() => {});
+        }
       }
       await RefundOutbox.updateOne({ refundId: refund._id }, { $set: { status: "failed" } });
+      await syncCancellationRefundStatus({
+        bookingId: refund.bookingId,
+        refundId: refund._id,
+        status: refund.status,
+      });
       emit(SOCKET_ROOMS.ADMIN_DASHBOARD, SOCKET_EVENTS.REFUND_MANUAL_REVIEW, {
         refundId: String(refund._id),
         error: msg,
@@ -920,16 +1863,22 @@ export const executeRefund = async (refundId, deps = {}) => {
     } else if (/source|invalid_refund/.test(msg)) {
       refund.status = "unrefundable_source";
       await refund.save();
-      // H9: unrefundable source is terminal — release reservation (guarded)
-      // and reverse any clawback, mirroring the failed path.
-      await releaseRefundReservation(refund.paymentId, refund.netRefundPaise);
-      if (refund.clawbackRequiredPaise > 0 && refund.technicianId) {
-        await reverseClawback({ technicianId: refund.technicianId, refundId: refund._id });
-      }
+      // Terminal for the gateway rail, but the funds/clawback stay held for
+      // manual-bank settlement or an explicit Phase-2 abandonment.
       await RefundOutbox.updateOne({ refundId: refund._id }, { $set: { status: "failed" } });
+      await syncCancellationRefundStatus({
+        bookingId: refund.bookingId,
+        refundId: refund._id,
+        status: refund.status,
+      });
     } else {
       refund.status = "manual_review";
       await refund.save();
+      await syncCancellationRefundStatus({
+        bookingId: refund.bookingId,
+        refundId: refund._id,
+        status: refund.status,
+      });
     }
     throw e;
   }
@@ -953,7 +1902,13 @@ export const executeRefund = async (refundId, deps = {}) => {
  * per-refund idempotency key — repeats are safe by construction.
  */
 const ACTIONABLE_REFUND_STATUSES = ["executing", "retrying"];
-const TERMINAL_REFUND_STATUSES = ["processed", "failed", "unrefundable_source", "rejected"];
+const TERMINAL_REFUND_STATUSES = [
+  "processed",
+  "failed",
+  "unrefundable_source",
+  "rejected",
+  "abandoned",
+];
 const RECONCILE_STALE_MS = 10 * 60 * 1000;
 const OUTBOX_CLAIM_STALE_MS = 5 * 60 * 1000;
 
@@ -968,7 +1923,7 @@ const harmonizeOutboxClaim = async (refundId) => {
     );
     return;
   }
-  if (refund.status === "processed") {
+  if (["processed", "abandoned", "rejected"].includes(refund.status)) {
     await RefundOutbox.updateOne({ refundId, status: "processing" }, { $set: { status: "done" } });
   } else if (["failed", "unrefundable_source", "manual_review"].includes(refund.status)) {
     await RefundOutbox.updateOne({ refundId, status: "processing" }, { $set: { status: "failed" } });
@@ -1017,24 +1972,8 @@ export const refundWorker = async (limit = 25, deps = {}) => {
       const refund = await Refund.findById(item.refundId).lean();
       if (refund && refund.attempts >= 3) {
         await RefundOutbox.updateOne({ refundId: item.refundId }, { $set: { status: "failed" } });
-        // H10 invariant: the createRefund reservation is released ONLY when
-        // the refund reached a terminal-failure status (failed /
-        // unrefundable_source — both release on their own paths).
-        // manual_review KEEPS its reservation so an admin retry needs no
-        // re-reserve; releasing here would corrupt the retry accounting.
-        // H9: guarded release — safe even if executeRefund already released.
-        // 3A-1: reversal included — closes the crash window between
-        // executeRefund's status save and its own reversal. reverseClawback
-        // is marker-guarded and idempotent, so a repeat here is a no-op
-        // when executeRefund already reversed.
-        if (["failed", "unrefundable_source"].includes(refund.status)) {
-          await releaseRefundReservation(refund.paymentId, refund.netRefundPaise);
-          if (refund.clawbackRequiredPaise > 0 && refund.technicianId) {
-            await reverseClawback({ technicianId: refund.technicianId, refundId: refund._id }).catch((e) =>
-              console.error(`[RefundWorker] catch-path clawback reversal ${refund._id}: ${e?.message || e}`)
-            );
-          }
-        }
+        // failed / unrefundable_source deliberately KEEP the reservation and
+        // clawback held; only an explicit rejection/abandonment may release.
       } else if (refund && ACTIONABLE_REFUND_STATUSES.includes(refund.status)) {
         await RefundOutbox.updateOne(
           { refundId: item.refundId, status: "processing" },
@@ -1077,30 +2016,47 @@ export const reconcileRefunds = async (deps = {}) => {
       continue;
     }
     if (rzp.status === "processed" || rzp.status === "captured") {
-      await Refund.updateOne(
+      const settled = await Refund.findOneAndUpdate(
         { _id: r._id, status: { $in: ACTIONABLE_REFUND_STATUSES } },
-        { $set: { status: "processed", processedAt: new Date(), providerStatus: rzp.status } }
+        {
+          $set: {
+            status: "processed",
+            processedAt: new Date(),
+            providerStatus: rzp.status,
+            reservationHeld: false,
+            reservationSettledAt: new Date(),
+            clawbackHeld: false,
+            clawbackSettledAt: new Date(),
+          },
+        },
+        { new: true }
       );
-      await CreditNote.updateOne({ refundId: r._id }, { $set: { declared: true } });
-      await RefundOutbox.updateOne({ refundId: r._id }, { $set: { status: "done" } });
-      summary.recovered += 1;
+      if (settled) {
+        await CreditNote.updateOne({ refundId: r._id }, { $set: { declared: true } });
+        await RefundOutbox.updateOne({ refundId: r._id }, { $set: { status: "done" } });
+        await markPaymentRefundedIfFullySettled(settled.paymentId);
+        await syncCancellationRefundStatus({
+          bookingId: settled.bookingId,
+          refundId: settled._id,
+          status: settled.status,
+        });
+        summary.recovered += 1;
+      }
     } else if (rzp.status === "failed") {
-      // Mirror the executeRefund terminal-failure path (reservation release +
-      // clawback reversal) so the customer can retry through a fresh request.
+      // Mirror the executeRefund terminal-failure path: mark failed but KEEP
+      // the reservation and clawback held for retry / manual-bank settlement.
       const ref = await Refund.findById(r._id);
       if (ref && ACTIONABLE_REFUND_STATUSES.includes(ref.status)) {
         ref.status = "failed";
         ref.attempts = (ref.attempts || 0) + 1;
         ref.lastError = "provider reported failed (reconciliation)";
         await ref.save();
-        // H9: conditional release — safe under reconcile/worker races.
-        await releaseRefundReservation(ref.paymentId, ref.netRefundPaise);
-        if (ref.clawbackRequiredPaise > 0 && ref.technicianId) {
-          await reverseClawback({ technicianId: ref.technicianId, refundId: ref._id }).catch((e) =>
-            console.error(`[RefundReconcile] clawback reversal ${ref._id}: ${e?.message || e}`)
-          );
-        }
         await RefundOutbox.updateOne({ refundId: ref._id }, { $set: { status: "failed" } });
+        await syncCancellationRefundStatus({
+          bookingId: ref.bookingId,
+          refundId: ref._id,
+          status: ref.status,
+        });
         summary.recovered += 1;
       }
     }
@@ -1153,45 +2109,9 @@ export const reconcileRefunds = async (deps = {}) => {
     }
   }
 
-  // 3. 3A-1 crash-window recovery for terminal-failure refunds: a crash
-  //    between `refund.save(status=failed)` and the guarded release /
-  //    marker-guarded reversal inside executeRefund (or the webhook path)
-  //    leaves reservation held + clawback applied with NO throw for the
-  //    worker to catch and NO actionable state for steps 1–2. Detect via
-  //    the reversal markers: a terminal refund whose clawback steps lack
-  //    markers never reversed. Both recovery ops are idempotent (guarded
-  //    release + marker-guarded reversal), stale-gated (10m) so live
-  //    executions are never touched, and audited. Skips when markers show
-  //    reversal already ran.
-  const crashCandidates = await Refund.find({
-    status: { $in: ["failed", "unrefundable_source"] },
-    clawbackRequiredPaise: { $gt: 0 },
-    technicianId: { $ne: null },
-    updatedAt: { $lte: staleBefore },
-  })
-    .select("_id paymentId technicianId netRefundPaise clawbackRequiredPaise")
-    .limit(50)
-    .lean();
-  for (const r of crashCandidates) {
-    const base = `rfd:${r._id}:clawback`;
-    const markers = await WalletTransaction.countDocuments({
-      technicianId: r.technicianId,
-      idempotencyKey: { $regex: `^${base}:reversal` },
-    });
-    if (markers > 0) continue;
-    await releaseRefundReservation(r.paymentId, r.netRefundPaise);
-    await reverseClawback({ technicianId: r.technicianId, refundId: r._id }).catch((e) =>
-      console.error(`[RefundReconcile] crash-window reversal ${r._id}: ${e?.message || e}`)
-    );
-    await writeAuditLog({
-      action: "REFUND_CRASH_WINDOW_RECOVERED",
-      targetType: "Refund",
-      targetId: r._id,
-      after: { netRefundPaise: r.netRefundPaise, clawbackRequiredPaise: r.clawbackRequiredPaise },
-      reason: "Terminal-failure refund found without clawback reversal markers — recovered idempotently",
-    });
-    summary.recovered += 1;
-  }
+  // Failed/unrefundable refunds intentionally retain their holds. There is no
+  // crash-recovery release path: release happens only via explicit rejection
+  // (or a future Phase-2 abandonment with compensating ledger entries).
 
   return summary;
 };
@@ -1199,13 +2119,11 @@ export const reconcileRefunds = async (deps = {}) => {
 export const retryRefund = async (refundId, adminId) => {
   // H10: atomic retry claim + reservation re-establishment.
   //
-  // Reservation invariant (enforced by every failure path): the
-  // createRefund reservation (Payment.amountRefundedPaise += net) is released
-  // if and only if the refund reached failed/unrefundable_source, and kept
-  // while in manual_review. Therefore:
-  //   - retry from failed ⇒ re-reserve atomically, guarded by the captured
-  //     ceiling ($expr) so concurrent/duplicate retries can never over-refund;
-  //   - retry from manual_review ⇒ reservation intact, no re-reserve.
+  // Reservation invariant: a provider failure KEEPS the payment reservation
+  // and technician clawback held. Therefore:
+  //   - retry from failed/manual_review with an active hold ⇒ no re-reserve;
+  //   - retry of a legacy refund whose reservation was already released ⇒
+  //     re-reserve atomically, guarded by the captured ceiling ($expr).
   // The status claim itself is conditional (failed/manual_review → retrying),
   // so concurrent admin retries collapse to a single winner (409 for losers).
   const pre = await Refund.findOneAndUpdate(
@@ -1220,14 +2138,15 @@ export const retryRefund = async (refundId, adminId) => {
     throw RefundError("REFUND_IN_FLIGHT", 409);
   }
 
-  if (pre.status === "failed") {
+  let reReserved = false;
+  if (!refundReservationIsHeld(pre)) {
     const payment = await Payment.findById(pre.paymentId).lean();
     if (!payment) {
       await Refund.updateOne({ _id: refundId, status: "retrying" }, { $set: { status: "failed" } });
       throw RefundError("PAYMENT_NOT_FOUND", 404);
     }
     const captured = toPaise(payment.capturedAmountPaise ?? payment.totalAmountPaise);
-    const reReserved = await Payment.findOneAndUpdate(
+    const reservedAgain = await Payment.findOneAndUpdate(
       {
         _id: pre.paymentId,
         $expr: { $lte: [{ $add: ["$amountRefundedPaise", pre.netRefundPaise] }, captured] },
@@ -1235,11 +2154,16 @@ export const retryRefund = async (refundId, adminId) => {
       { $inc: { amountRefundedPaise: pre.netRefundPaise } },
       { new: true }
     );
-    if (!reReserved) {
+    if (!reservedAgain) {
       // Not enough eligible amount left — roll the claim back, keep auditable.
       await Refund.updateOne({ _id: refundId, status: "retrying" }, { $set: { status: "failed" } });
       throw RefundError("REFUND_EXCEEDS_CAPTURED", 422);
     }
+    await Refund.updateOne(
+      { _id: refundId, status: "retrying" },
+      { $set: { reservationHeld: true, reservationHeldAt: new Date(), reservationReleasedAt: null } }
+    );
+    reReserved = true;
   }
 
   await RefundOutbox.updateOne(
@@ -1253,7 +2177,7 @@ export const retryRefund = async (refundId, adminId) => {
     targetId: refundId,
     actor: adminId,
     actorRole: "Admin",
-    after: { priorStatus: pre.status, reReserved: pre.status === "failed" },
+    after: { priorStatus: pre.status, reReserved },
   });
   return Refund.findById(refundId);
 };
@@ -1267,19 +2191,26 @@ export const handleRefundWebhook = async (event, payload) => {
   if (event === "refund.processed" && refund.status !== "processed") {
     refund.status = "processed";
     refund.processedAt = new Date();
+    settleRefundHolds(refund, refund.processedAt);
     await refund.save();
     await CreditNote.updateOne({ refundId: refund._id }, { $set: { declared: true } });
+    await markPaymentRefundedIfFullySettled(refund.paymentId);
+    await syncCancellationRefundStatus({
+      bookingId: refund.bookingId,
+      refundId: refund._id,
+      status: refund.status,
+    });
   } else if (event === "refund.failed" && refund.status !== "failed") {
-    // H10: provider-reported failure is terminal for this attempt — mirror the
-    // executeRefund failure path exactly (guarded reservation release +
-    // clawback reversal) so the failed ⇒ released invariant holds.
+    // Provider-reported failure KEEPS the reservation and clawback held for a
+    // retry or manual-bank settlement.
     refund.status = "failed";
     await refund.save();
-    await releaseRefundReservation(refund.paymentId, refund.netRefundPaise);
-    if (refund.clawbackRequiredPaise > 0 && refund.technicianId) {
-      await reverseClawback({ technicianId: refund.technicianId, refundId: refund._id });
-    }
     await RefundOutbox.updateOne({ refundId: refund._id }, { $set: { status: "failed" } });
+    await syncCancellationRefundStatus({
+      bookingId: refund.bookingId,
+      refundId: refund._id,
+      status: refund.status,
+    });
   }
 };
 
@@ -1288,16 +2219,47 @@ export const classARefundScanner = async () => {
   const cutoff = new Date(Date.now() - policy.REFUND_STALE_HOURS * 36e5);
   const candidates = await Payment.find({
     status: "success",
+    itemType: "service",
     amountRefundedPaise: 0,
     createdAt: { $lte: cutoff },
   }).lean();
   let created = 0;
   for (const p of candidates) {
-    const existing = await Refund.findOne({ paymentId: p._id, refundClass: "restitution" }).lean();
+    const existing = await Refund.findOne({ paymentId: p._id }).lean();
     if (existing) continue;
+
+    // The scanner is service-only. Product/quotation payments have distinct
+    // fulfilment/refund flows; a missing ServiceBooking must never cause an
+    // automatic full refund against an unrelated booking record.
     const sb = await ServiceBooking.findById(p.bookingId).lean();
-    const served = sb && (sb.status === "completed" || sb.status === "in_progress");
-    if (served) continue;
+    if (!sb) continue;
+
+    const isCancellation =
+      ["cancelled", "canceled"].includes(sb.status) ||
+      (sb.cancellationStatus && sb.cancellationStatus !== "active");
+    if (isCancellation) {
+      // Cancellation settlement owns the fee/refund math. The scanner only
+      // retries a cancellation that explicitly failed before settlement;
+      // un-settled cancellations are handled by the cancellation recovery job.
+      if (sb.cancellationSettlementAt) continue;
+      if (sb.cancellationRefundStatus !== "retry_pending") continue;
+      try {
+        const { settleCancellationPayment } = await import("./cancellationSettlement.js");
+        const result = await settleCancellationPayment({
+          bookingId: sb._id,
+          feePaise: sb.cancellationFeePaise || 0,
+          reason: "cancellation_retry",
+        });
+        if (result.refundId || result.status === "manual_refund_required") created += 1;
+      } catch (e) {
+        console.error(`[ClassAScanner] cancellation settlement ${sb._id}: ${e.message}`);
+      }
+      continue;
+    }
+
+    if (sb.status === "completed" || sb.status === "in_progress") continue;
+    if (sb.cancellationSettlementAt) continue;
+
     try {
       await createRefund({
         paymentId: p._id,
@@ -1305,10 +2267,13 @@ export const classARefundScanner = async () => {
         reason: "service_not_rendered",
         faultParty: "platform",
         initiatedBy: null,
+        idempotencyKey: `classA:${p._id}`,
       });
       created += 1;
     } catch (e) {
-      console.error(`[ClassAScanner] payment ${p._id}: ${e.message}`);
+      if (e?.code !== "REFUND_ALREADY_ACTIVE") {
+        console.error(`[ClassAScanner] payment ${p._id}: ${e.message}`);
+      }
     }
   }
   return { created };
@@ -1324,11 +2289,14 @@ export const complaintSlaEscalation = async () => {
   let breached = 0;
   let escalatedToOwner = 0;
   for (const r of overdue) {
-    // 1x SLA: idempotently stamp slaBreachedAt & notify admin
+    // 1x SLA: idempotently stamp slaBreachedAt & notify Admin.
     if (!r.slaBreachedAt) {
       const marked = await Report.updateOne(
         { _id: r._id, status: { $in: ["open", "under_review"] }, slaBreachedAt: null },
-        { $set: { slaBreached: true, slaBreachedAt: now } }
+        {
+          $set: { slaBreached: true, slaBreachedAt: now },
+          $inc: { slaBreachCount: 1 },
+        }
       );
       if (marked.modifiedCount > 0) {
         breached += 1;
@@ -1342,30 +2310,89 @@ export const complaintSlaEscalation = async () => {
           slaDeadline: r.slaDeadline,
           slaBreachedAt: now,
         });
+        if (r.assignedAdminId) {
+          await push(
+            r.assignedAdminId,
+            "Complaint SLA breached",
+            `Complaint ${r._id} has crossed its SLA deadline.`,
+            { type: "COMPLAINT_SLA_BREACH", reportId: String(r._id) },
+            { recipientType: "admin" }
+          );
+        }
+        await writeAuditLog({
+          action: "COMPLAINT_SLA_BREACHED",
+          targetType: "Report",
+          targetId: r._id,
+          after: { slaDeadline: r.slaDeadline, slaBreachedAt: now },
+        }).catch(() => {});
       }
     }
 
-    // 2x SLA: alert Owner for manual decision while keeping holds & liens intact (Q1)
+    const fresh = await Report.findById(r._id, { slaBreachCount: 1, slaOwnerEscalatedAt: 1 }).lean();
+    const breachCount = Number(fresh?.slaBreachCount || r.slaBreachCount || 0);
+
+    // Repeated-breach escalation (cumulative across reopen cycles).
+    if (breachCount >= 2 && !fresh?.slaOwnerEscalatedAt) {
+      const escalated = await Report.updateOne(
+        { _id: r._id, status: { $in: ["open", "under_review"] }, slaOwnerEscalatedAt: null },
+        { $set: { slaOwnerEscalatedAt: now } }
+      );
+      if (escalated.modifiedCount > 0) {
+        escalatedToOwner += 1;
+        emit(SOCKET_ROOMS.ROLE("owner"), SOCKET_EVENTS.COMPLAINT_SLA_ESCALATED, {
+          reportId: String(r._id),
+          slaDeadline: r.slaDeadline,
+          slaBreachCount: breachCount,
+        });
+        emit(SOCKET_ROOMS.ADMIN_DASHBOARD, SOCKET_EVENTS.COMPLAINT_SLA_ESCALATED, {
+          reportId: String(r._id),
+          slaDeadline: r.slaDeadline,
+          slaBreachCount: breachCount,
+        });
+        await writeAuditLog({
+          action: "COMPLAINT_SLA_ESCALATED",
+          targetType: "Report",
+          targetId: r._id,
+          after: { reason: "repeated_breach", slaBreachCount: breachCount },
+        }).catch(() => {});
+      }
+    }
+
+    // 2x SLA: alert Owner for manual decision while keeping holds & liens intact.
     if (r.createdAt && r.slaDeadline && !r.slaEscalatedAt) {
-      const windowMs = Math.max(60 * 1000, new Date(r.slaDeadline).getTime() - new Date(r.createdAt).getTime());
+      const windowMs = Math.max(
+        60 * 1000,
+        new Date(r.slaDeadline).getTime() - new Date(r.createdAt).getTime()
+      );
       const twoXAt = new Date(new Date(r.createdAt).getTime() + windowMs * 2);
       if (now >= twoXAt) {
         const escalated = await Report.updateOne(
-          { _id: r._id, status: { $in: ["open", "under_review"] }, slaEscalatedAt: null },
-          { $set: { slaEscalatedAt: now } }
+          {
+            _id: r._id,
+            status: { $in: ["open", "under_review"] },
+            slaEscalatedAt: null,
+            slaOwnerEscalatedAt: null,
+          },
+          { $set: { slaEscalatedAt: now, slaOwnerEscalatedAt: now } }
         );
         if (escalated.modifiedCount > 0) {
           escalatedToOwner += 1;
-          emit(SOCKET_ROOMS.ROLE("owner"), "complaint:sla_escalated", {
+          emit(SOCKET_ROOMS.ROLE("owner"), SOCKET_EVENTS.COMPLAINT_SLA_ESCALATED, {
             reportId: String(r._id),
             slaDeadline: r.slaDeadline,
             slaEscalatedAt: now,
           });
-          emit(SOCKET_ROOMS.ADMIN_DASHBOARD, "complaint:sla_escalated", {
+          emit(SOCKET_ROOMS.ADMIN_DASHBOARD, SOCKET_EVENTS.COMPLAINT_SLA_ESCALATED, {
             reportId: String(r._id),
             slaDeadline: r.slaDeadline,
             slaEscalatedAt: now,
           });
+          await writeAuditLog({
+            action: "COMPLAINT_SLA_ESCALATED",
+            targetType: "Report",
+            targetId: r._id,
+            after: { reason: "two_x_sla", slaEscalatedAt: now },
+          }).catch(() => {});
         }
       }
     }

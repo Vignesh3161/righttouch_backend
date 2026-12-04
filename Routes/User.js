@@ -2,6 +2,13 @@ import express from "express";
 import { upload } from "../Utils/bunnyUpload.js";
 import rateLimit from 'express-rate-limit';
 import {
+  Auth,
+  authorizeRoles,
+  optionalAuthSoft,
+  requireAnyScreenPermission,
+  requireScreenPermission,
+} from "../Middleware/Auth.js";
+import {
   signupAndSendOtp,
   resendOtp,
   verifyOtp,
@@ -81,6 +88,7 @@ import {
   createBooking,
   getBookings,
   getBookingSchedule,
+  getInstantAvailability,
   storeBookingSchedule,
   rescheduleBooking,
   getCustomerBookings,
@@ -100,6 +108,7 @@ import {
   respondToCustomerNoShow,
 } from "../Controllers/serviceBookController.js";
 import { reviewCustomerNoShowCompensation } from "../Controllers/customerNoShowAdminController.js";
+import { getCancellationQuote } from "../Controllers/cancellationController.js";
 
 
 import {
@@ -142,7 +151,6 @@ import {
   removeFromCartUnrestricted,
 } from "../Controllers/cartController.js";
 
-import { Auth, optionalAuthSoft } from "../Middleware/Auth.js";
 
 
 const router = express.Router();
@@ -259,15 +267,14 @@ router.post("/owner/set-password", authLimiter, Auth, async (req, res, next) => 
 router.post("/owner/login", authLimiter, ownerLogin);
 
 // 🔍 DEBUG: Check user by identifier (PROTECTED, OWNER/ADMIN ONLY)
-import { authorizeRoles } from "../Middleware/Auth.js";
 router.get("/debug/check-user/:identifier", Auth, authorizeRoles("Owner", "Admin"), checkUserByIdentifier);
 
 router.get("/me", Auth, getMyProfile);
 router.post("/complete-profile", Auth, completeProfile);
 router.put("/me", Auth, updateMyProfile);
 // 🔒 Admin/Owner only — user PII & account management
-router.get("/users/:role/:id", Auth, authorizeRoles("Admin", "Owner"), getUserById);
-router.get("/users/:role", Auth, authorizeRoles("Admin", "Owner"), getAllUsers);
+router.get("/users/:role/:id", Auth, authorizeRoles("Admin", "Owner"), requireScreenPermission("users", "view"), getUserById);
+router.get("/users/:role", Auth, authorizeRoles("Admin", "Owner"), requireScreenPermission("users", "view"), getAllUsers);
 router.delete("/users/:id", Auth, authorizeRoles("Owner"), deleteUserById);
 
 /* ================= CATEGORY ================= */
@@ -287,10 +294,10 @@ router.delete("/deletecategory/:id", Auth, authorizeRoles("Owner"), deleteCatego
 
 /* ================= REPORT ================= */
 router.post("/report", Auth, userReport);
-router.get("/getAllReports", Auth, authorizeRoles("Admin", "Owner"), getAllReports);
+router.get("/getAllReports", Auth, authorizeRoles("Admin", "Owner"), requireScreenPermission("complaints", "view"), getAllReports);
 router.get("/get-my-reports", Auth, getMyReports);
-router.get("/getReportById/:id", Auth, authorizeRoles("Admin", "Owner"), getReportById);
-router.put("/report/resolve/:id", Auth, authorizeRoles("Admin", "Owner"), resolveReport);
+router.get("/getReportById/:id", Auth, authorizeRoles("Admin", "Owner"), requireScreenPermission("complaints", "view"), getReportById);
+router.put("/report/resolve/:id", Auth, authorizeRoles("Admin", "Owner"), requireScreenPermission("complaints", "manage_complaints"), resolveReport);
 
 /* ================= SERVICE ================= */
 router.post("/service", Auth, authorizeRoles("Owner"), createService);
@@ -328,9 +335,11 @@ const optionalAuth = (req, res, next) => {
   return Auth(req, res, next);
 };
 router.get("/booking/slots", optionalAuth, getBookingSchedule);
+router.get("/booking/instant-availability", optionalAuth, getInstantAvailability);
 router.post("/booking/schedule", Auth, storeBookingSchedule);
 router.put("/booking/reschedule/:id", Auth, rescheduleBooking);
 router.put("/booking/cancel/:id", Auth, cancelBooking);
+router.get("/booking/cancel-quote/:id", Auth, getCancellationQuote);
 router.get("/booking/reasons", Auth, getCancellationReasons);
 router.get("/booking/getCustomerBookings", Auth, getCustomerBookings);
 router.get("/booking/detail/:id", Auth, getCustomerBookingById);
@@ -339,10 +348,10 @@ router.get("/booking/:id/completion-status", Auth, getCompletionStatus);
 router.post("/booking/:id/customer-no-show/respond", Auth, respondToCustomerNoShow);
 router.delete("/booking/deleteAll", Auth, deleteAllCustomerBookings);
 router.delete("/booking/:id", Auth, deleteServiceBooking);
-router.put("/booking/admin/:id/cancel", Auth, authorizeRoles("Admin", "Owner"), adminCancelBooking);
-router.put("/booking/admin/:id/reschedule", Auth, authorizeRoles("Admin", "Owner"), adminRescheduleBooking);
-router.put("/booking/admin/:id/archive", Auth, authorizeRoles("Admin", "Owner"), adminArchiveBooking);
-router.put("/booking/:id/customer-no-show/compensation", Auth, authorizeRoles("Admin", "Owner"), reviewCustomerNoShowCompensation);
+router.put("/booking/admin/:id/cancel", Auth, authorizeRoles("Admin", "Owner"), requireScreenPermission("scheduling", "modify_bookings"), adminCancelBooking);
+router.put("/booking/admin/:id/reschedule", Auth, authorizeRoles("Admin", "Owner"), requireScreenPermission("scheduling", "modify_bookings"), adminRescheduleBooking);
+router.put("/booking/admin/:id/archive", Auth, authorizeRoles("Admin", "Owner"), requireScreenPermission("scheduling", "modify_bookings"), adminArchiveBooking);
+router.put("/booking/:id/customer-no-show/compensation", Auth, authorizeRoles("Admin", "Owner"), requireScreenPermission("scheduling", "modify_bookings"), reviewCustomerNoShowCompensation);
 
 /* ================= BOOK AGAIN ================= */
 router.get("/booking/completed-services", Auth, getCompletedServices);
@@ -350,13 +359,13 @@ router.post("/booking/book-again", Auth, rebookService);
 
 
 /* ================= OWNER BOOKING MANAGEMENT ================= */
-router.get("/booking/getAllBookings", Auth, authorizeRoles("Admin", "Owner"), getOwnerAllBookings);
-router.get("/booking/getBookingById/:id", Auth, authorizeRoles("Admin", "Owner"), getOwnerBookingById);
+router.get("/booking/getAllBookings", Auth, authorizeRoles("Admin", "Owner"), requireAnyScreenPermission([["scheduling", "view"], ["dashboard", "view"]]), getOwnerAllBookings);
+router.get("/booking/getBookingById/:id", Auth, authorizeRoles("Admin", "Owner"), requireAnyScreenPermission([["scheduling", "view"], ["dashboard", "view"]]), getOwnerBookingById);
 
 /* ================= RATING ================= */
 router.post("/rating", Auth, userRating);
 // 🔒 Full rating table contains PII — Admin/Owner only. Customers use /ratings and /get-my-ratings.
-router.get("/getAllRatings", Auth, authorizeRoles("Admin", "Owner"), getAllRatings);
+router.get("/getAllRatings", Auth, authorizeRoles("Admin", "Owner"), requireScreenPermission("ratings", "view"), getAllRatings);
 
 // Customer rating history + read (architecture §45)
 router.get("/ratings", Auth, getMyRatings);
@@ -372,6 +381,7 @@ router.post(
   "/admin/ratings/rebuild/:targetType/:targetId",
   Auth,
   authorizeRoles("Admin", "Owner"),
+  requireScreenPermission("ratings", "edit"),
   rebuildAggregateController
 );
 // Admin/owner filtered rating view (architecture §46)
@@ -379,18 +389,20 @@ router.get(
   "/admin/ratings",
   Auth,
   authorizeRoles("Admin", "Owner"),
+  requireScreenPermission("ratings", "view"),
   getAllRatings
 );
 router.put(
   "/admin/ratings/:id",
   Auth,
   authorizeRoles("Admin", "Owner"),
+  requireScreenPermission("ratings", "edit"),
   adminUpdateRatingController
 );
 router.delete(
   "/admin/ratings/:id",
   Auth,
-  authorizeRoles("Admin", "Owner"),
+  authorizeRoles("Owner"),
   adminDeleteRatingController
 );
 

@@ -46,10 +46,28 @@ const refundSchema = new mongoose.Schema(
     gstRecoverable: { type: Boolean, default: false },
     creditNoteId: { type: mongoose.Schema.Types.ObjectId, ref: "CreditNote", default: null },
 
+    // Per-refund hold lifecycle. The payment ceiling reservation and the
+    // technician clawback remain HELD while a refund is retryable / under
+    // manual review, and are settled exactly once on confirmed completion.
+    // They are released only when the refund is explicitly rejected or
+    // abandoned; a provider failure never silently gives the money back.
+    reservationHeld: { type: Boolean, default: false },
+    reservationHeldAt: { type: Date, default: null },
+    reservationSettledAt: { type: Date, default: null },
+    reservationReleasedAt: { type: Date, default: null },
+    clawbackHeld: { type: Boolean, default: false },
+    clawbackAppliedAt: { type: Date, default: null },
+    clawbackSettledAt: { type: Date, default: null },
+    clawbackReversedAt: { type: Date, default: null },
+    clawbackAttempts: { type: Number, default: 0, min: 0 },
+
     rail: { type: String, enum: ["razorpay_reverse", "manual_bank"], default: "razorpay_reverse" },
     speed: { type: String, enum: ["normal", "optimum"], default: "normal" },
     providerRefundId: { type: String, default: null },
     providerStatus: { type: String, default: null },
+    // Bank UTR for manual_bank refunds. Kept separate from providerRefundId so
+    // an offline transfer is never mistaken for a gateway-authoritative refund.
+    manualReference: { type: String, default: null, trim: true },
 
     status: {
       type: String,
@@ -66,6 +84,7 @@ const refundSchema = new mongoose.Schema(
         "retrying",
         "manual_review",
         "unrefundable_source",
+        "abandoned",
       ],
       default: "draft",
       required: true,
@@ -78,12 +97,26 @@ const refundSchema = new mongoose.Schema(
     rejectedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
     rejectedAt: { type: Date, default: null },
     rejectionReason: { type: String, default: null },
+
+    // Explicit Finance abandonment: only after a separately approved
+    // ApprovalRequest. The payment ceiling / clawback are released exactly
+    // once and the approval-time ledger entries receive compensating credits.
+    abandonRequestedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+    abandonRequestedAt: { type: Date, default: null },
+    abandonApprovalRequestId: { type: mongoose.Schema.Types.ObjectId, ref: "ApprovalRequest", default: null },
+    abandonedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+    abandonApprovedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+    abandonedAt: { type: Date, default: null },
+    abandonReason: { type: String, default: null },
+    abandonmentLedgerKeys: [{ type: String }],
+    creditNoteVoidedAt: { type: Date, default: null },
     sideEffectsApplied: { type: Boolean, default: false },
     approvalRequestId: { type: mongoose.Schema.Types.ObjectId, ref: "ApprovalRequest", default: null },
 
     attempts: { type: Number, default: 0 },
     lastError: { type: String, default: null },
     awaitingApproval: { type: Boolean, default: false },
+    autoProcess: { type: Boolean, default: false },
     idempotencyKey: { type: String, default: null, unique: true, sparse: true },
     ledgerEntryIds: [{ type: mongoose.Schema.Types.ObjectId }],
 
@@ -97,6 +130,7 @@ const refundSchema = new mongoose.Schema(
 refundSchema.index({ paymentId: 1, createdAt: -1 });
 refundSchema.index({ status: 1, createdAt: 1 });
 refundSchema.index({ providerRefundId: 1 }, { sparse: true, unique: true });
+refundSchema.index({ manualReference: 1 }, { sparse: true });
 refundSchema.index({ bookingId: 1 });
 
 export default mongoose.models.Refund || mongoose.model("Refund", refundSchema);

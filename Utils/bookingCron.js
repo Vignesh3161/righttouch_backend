@@ -20,9 +20,11 @@ import {
 } from "./schedulingConfig.js";
 import { hasActiveCompletionChallenge, closeActiveChallengesForBooking } from "./completionOtp.js";
 import { expireUnassignedBooking, resolveExpiryCancelReason } from "./bookingExpiry.js";
+import { settleCancellationPayment } from "./cancellationSettlement.js";
 import { releaseScheduledSlot, expireStaleSlotHolds, reconcileSlotCapacity, cleanupZeroCapacityRows } from "../Services/slotCapacityService.js";
 import { runLateCompletionWatchdog } from "../Services/lateCompletionService.js";
 import { runScheduledPoolWatchdog } from "../Services/scheduledPoolService.js";
+import { buildSlaMongoClauses, computeBookingSlaState } from "./bookingSla.js";
 
 const LEASE_TTL_MS = 2 * 60 * 1000; // worker claim TTL (crash recovery)
 const MAX_RELEASES_BEFORE_CANCEL = 2; // instant OTW-timeout policy
@@ -247,6 +249,14 @@ export const initBookingCrons = (io) => {
                     const expired = await expireUnassignedBooking(_id, owner, now, { cancelReason });
                     if (!expired) continue;
 
+                    await settleCancellationPayment({
+                      bookingId: _id,
+                      feePaise: 0,
+                      reason: "system_cancellation",
+                    }).catch((err) => {
+                      console.error(`[Cron:Expiry] Settlement failed for ${_id}:`, err.message);
+                    });
+
                     await closeActiveChallengesForBooking(_id, { to: "expired", now }).catch((err) => {
                       console.error(`[Cron:Expiry] Challenge cleanup failed for ${_id}:`, err.message);
                     });
@@ -397,6 +407,11 @@ export const initBookingCrons = (io) => {
                               cancelledBy: "system",
                               cancelledAt: now,
                               cancellationStatus: "system_cancelled",
+                              cancellationFee: 0,
+                              cancellationFeePaise: 0,
+                              cancellationFeeStatus: "waived",
+                              cancellationFeeRule: "system_cancelled_free",
+                              cancellationFeeComputedAt: now,
                               reacceptEligible: false,
                               technicianId: null,
                               assignmentStatus: "released",
@@ -408,6 +423,13 @@ export const initBookingCrons = (io) => {
                           }
                         );
                         if (cancelled.modifiedCount === 0) continue;
+                        await settleCancellationPayment({
+                          bookingId: _id,
+                          feePaise: 0,
+                          reason: "system_cancellation",
+                        }).catch((err) => {
+                          console.error(`[Cron:OTWTimeout] Settlement failed for ${_id}:`, err.message);
+                        });
                         await closeActiveChallengesForBooking(_id, { to: "cancelled", now }).catch((err) => {
                             console.error(`[Cron:OTWTimeout] Challenge cleanup failed for ${_id}:`, err.message);
                         });
@@ -692,6 +714,37 @@ export const initBookingCrons = (io) => {
         try {
             if (!dbReady()) return;
             await runLateCompletionWatchdog({ io });
+
+            // Emit live SLA breach alerts once per stalled/overtime booking (Instant + Scheduled)
+            const now = new Date();
+            const slaCandidates = await ServiceBooking.find({
+                isArchived: { $ne: true },
+                slaAlertSentAt: null,
+                $or: buildSlaMongoClauses(now),
+            })
+                .select("_id bookingType status technicianId assignedAt scheduledAt onTheWayAt reachedAt inProgressAt estimatedDurationMinutes serviceId")
+                .populate("serviceId", "durationMinutes")
+                .limit(50)
+                .lean();
+
+            for (const b of slaCandidates) {
+                const sla = computeBookingSlaState(b, now);
+                if (!sla) continue;
+                const claimed = await ServiceBooking.updateOne(
+                    { _id: b._id, slaAlertSentAt: null },
+                    { $set: { slaAlertSentAt: now, slaAlertReason: sla.code } }
+                );
+                if (claimed.modifiedCount > 0 && io) {
+                    io.to("admin_dashboard").emit("booking_at_risk", {
+                        bookingId: String(b._id),
+                        bookingType: b.bookingType,
+                        technicianId: b.technicianId ? String(b.technicianId) : null,
+                        type: String(sla.code || "sla_breach").toUpperCase(),
+                        label: sla.label,
+                        detail: sla.detail,
+                    });
+                }
+            }
         } catch (err) {
             console.error("[Cron:LateCompletion Error]", err);
         }
@@ -709,10 +762,19 @@ export const initBookingCrons = (io) => {
             if (!dbReady()) return;
             const expiredBookingIds = await expireStaleSlotHolds({ limit: 100 });
             for (const bookingId of expiredBookingIds) {
-                await ServiceBooking.updateOne(
+                const expiredUpdate = await ServiceBooking.updateOne(
                     { _id: bookingId, status: { $in: ["pending", "broadcasted"] }, technicianId: null },
                     { $set: { status: "expired", cancelReason: "slot_hold_expired" }, $inc: { version: 1 } }
-                ).catch(() => {});
+                ).catch(() => null);
+                if (expiredUpdate?.modifiedCount > 0) {
+                    await settleCancellationPayment({
+                        bookingId,
+                        feePaise: 0,
+                        reason: "booking_expired",
+                    }).catch((err) => {
+                        console.error(`[Cron:SlotHold] Settlement failed for ${bookingId}:`, err.message);
+                    });
+                }
             }
             await reconcileSlotCapacity({ limit: 100 });
             await cleanupZeroCapacityRows();

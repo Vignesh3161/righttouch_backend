@@ -27,6 +27,7 @@ import { normalizeScheduleRequest } from "./scheduleIntent.js";
 import { computeDispatchEligibleAt } from "./schedulingConfig.js";
 import { buildScheduledPoolState } from "./scheduledPoolConfig.js";
 import { assertServiceFitsSlot } from "../Services/slotAvailabilityService.js";
+import { buildCancellationPolicySnapshot } from "./cancellationPolicy.js";
 
 /**
  * Validate that a service may be booked from the given zone.
@@ -220,6 +221,9 @@ export const buildServiceBookingDoc = async ({
   if (bookingType === "schedule") {
     assertServiceFitsSlot(service.durationMinutes || 60);
   }
+  const cancellationPolicySnapshot = await buildCancellationPolicySnapshot(bookingType).catch(
+    () => null
+  );
   const scheduledPool = bookingType === "schedule" && scheduledPoolConfig?.enabled
     ? buildScheduledPoolState({
         enabled: true,
@@ -271,6 +275,7 @@ export const buildServiceBookingDoc = async ({
     assignmentStatus: "unassigned",
     cancellationStatus: "active",
     cancellationFeeStatus: "not_collected",
+    cancellationPolicySnapshot,
     broadcastStartedAt: pooled ? null : now,
     autoCancelAt,
     cityZoneId,

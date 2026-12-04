@@ -32,6 +32,14 @@ export const NOTIFICATION_EVENTS = {
     socketEvent: SOCKET_EVENTS.SCHEDULED_POOL_OVERDUE,
     recipientTypes: ["admin"],
   },
+  SCHEDULED_POOL_JOB_AVAILABLE: {
+    defaultChannels: ["socket", "push"],
+    priority: "high",
+    category: "booking",
+    dndAllowed: false,
+    socketEvent: SOCKET_EVENTS.SCHEDULED_POOL_JOB_AVAILABLE,
+    recipientTypes: ["technician"],
+  },
   BOOKING_OVERDUE_RESCHEDULE_OFFER: {
     defaultChannels: ["socket", "push"],
     priority: "high",
@@ -39,6 +47,14 @@ export const NOTIFICATION_EVENTS = {
     dndAllowed: false,
     socketEvent: SOCKET_EVENTS.BOOKING_OVERDUE_RESCHEDULE_OFFER,
     recipientTypes: ["customer"],
+  },
+  COMPLAINT_REOPENED: {
+    defaultChannels: ["socket"],
+    priority: "high",
+    category: "complaint",
+    dndAllowed: false,
+    socketEvent: SOCKET_EVENTS.COMPLAINT_REOPENED,
+    recipientTypes: ["customer", "technician"],
   },
   COMPLAINT_SLA_BREACH: {
     defaultChannels: ["socket"],

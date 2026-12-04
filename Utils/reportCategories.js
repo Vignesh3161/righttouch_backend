@@ -12,6 +12,7 @@ import GlobalSetting from "../Schemas/GlobalSetting.js";
 export const STATIC_REPORT_CATEGORIES = [
   {
     key: "quality_dispute",
+    severity: "normal",
     label: "Quality Dispute",
     description: "Work did not meet agreed quality standards.",
     class: "B",
@@ -21,6 +22,7 @@ export const STATIC_REPORT_CATEGORIES = [
   },
   {
     key: "damage",
+    severity: "normal",
     label: "Damage",
     description: "Property or item was damaged during the service.",
     class: "B",
@@ -30,6 +32,7 @@ export const STATIC_REPORT_CATEGORIES = [
   },
   {
     key: "incomplete_work",
+    severity: "normal",
     label: "Incomplete Work",
     description: "Service was left unfinished or not as described.",
     class: "B",
@@ -39,6 +42,7 @@ export const STATIC_REPORT_CATEGORIES = [
   },
   {
     key: "technician_misconduct",
+    severity: "critical",
     label: "Technician Misconduct",
     description: "Unprofessional or inappropriate behaviour by the technician.",
     class: "C",
@@ -48,6 +52,7 @@ export const STATIC_REPORT_CATEGORIES = [
   },
   {
     key: "goodwill",
+    severity: "normal",
     label: "Goodwill / Courtesy",
     description: "Customer goodwill adjustment, no fault assigned.",
     class: "B",
@@ -57,6 +62,7 @@ export const STATIC_REPORT_CATEGORIES = [
   },
   {
     key: "product_issue",
+    severity: "normal",
     label: "Product Issue",
     description: "Defective, wrong, or damaged product delivered.",
     class: "B",
@@ -66,6 +72,7 @@ export const STATIC_REPORT_CATEGORIES = [
   },
   {
     key: "post_completion_cancellation",
+    severity: "high",
     label: "Post-Completion Cancellation",
     description: "Technician cancelled after the service was marked complete.",
     class: "A",
@@ -76,6 +83,7 @@ export const STATIC_REPORT_CATEGORIES = [
   },
   {
     key: "technician_no_show",
+    severity: "high",
     label: "Technician No-Show",
     description: "Assigned technician failed to arrive for the scheduled job.",
     class: "A",
@@ -86,6 +94,7 @@ export const STATIC_REPORT_CATEGORIES = [
   },
   {
     key: "technician_cancelled_late",
+    severity: "high",
     label: "Technician Late Cancellation",
     description: "Technician cancelled close to or after start of scheduled slot.",
     class: "A",
@@ -96,6 +105,7 @@ export const STATIC_REPORT_CATEGORIES = [
   },
   {
     key: "overcharge",
+    severity: "high",
     label: "Overcharge",
     description: "Customer was charged more than the agreed quote or booking total.",
     class: "A",
@@ -105,6 +115,7 @@ export const STATIC_REPORT_CATEGORIES = [
   },
   {
     key: "duplicate_payment",
+    severity: "high",
     label: "Duplicate Payment",
     description: "Customer was charged multiple times for the same booking.",
     class: "A",
@@ -114,6 +125,7 @@ export const STATIC_REPORT_CATEGORIES = [
   },
   {
     key: "customer_no_show",
+    severity: "high",
     label: "Customer No-Show",
     description: "Customer was unavailable at the service site during arrival window.",
     class: "A",
@@ -124,6 +136,7 @@ export const STATIC_REPORT_CATEGORIES = [
   },
   {
     key: "customer_late_cancellation",
+    severity: "high",
     label: "Customer Late Cancellation",
     description: "Customer cancelled after technician started travel or arrived.",
     class: "A",
@@ -134,6 +147,7 @@ export const STATIC_REPORT_CATEGORIES = [
   },
   {
     key: "customer_misconduct",
+    severity: "critical",
     label: "Customer Misconduct",
     description: "Abusive or unsafe behaviour by the customer toward the technician.",
     class: "C",
@@ -143,6 +157,7 @@ export const STATIC_REPORT_CATEGORIES = [
   },
   {
     key: "unsafe_site",
+    severity: "critical",
     label: "Unsafe Site",
     description: "Work location posed a safety hazard to the technician.",
     class: "C",
@@ -152,6 +167,7 @@ export const STATIC_REPORT_CATEGORIES = [
   },
   {
     key: "customer_payment_dispute",
+    severity: "normal",
     label: "Customer Payment Dispute",
     description: "Dispute regarding offline/cash payment collection from customer.",
     class: "B",
@@ -161,6 +177,7 @@ export const STATIC_REPORT_CATEGORIES = [
   },
   {
     key: "false_complaint_flag",
+    severity: "normal",
     label: "False Complaint Flag",
     description: "Internal admin flag for demonstrably false or abusive customer complaints.",
     class: "B",
@@ -170,6 +187,7 @@ export const STATIC_REPORT_CATEGORIES = [
   },
   {
     key: "other",
+    severity: "normal",
     label: "Other",
     description: "Any other complaint not covered above.",
     class: "B",

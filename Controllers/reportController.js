@@ -1,3 +1,5 @@
+import { resolveScopedDistrictIds } from "../Utils/districtScope.js";
+import { assertReportInAdminDistrict } from "../Utils/complaintDistrictScope.js";
 import {
   createComplaintInternal,
   getMyReportsInternal,
@@ -71,6 +73,8 @@ export const resolveReport = async (req, res) => {
     const { id } = req.params;
     const { status, resolutionNote, refundId } = req.body || {};
 
+    await assertReportInAdminDistrict(req, id, "report");
+
     const report = await resolveLegacyReportInternal({
       reportId: id,
       inputStatus: status,
@@ -93,15 +97,32 @@ export const resolveReport = async (req, res) => {
 // ✅ Get All Reports (Legacy endpoint `/api/getAllReports`)
 export const getAllReports = async (req, res) => {
   try {
-    const { search, status } = req.query;
-    const reports = await adminListComplaintsInternal({ status, search });
+    const { search, status, districtId, page, limit } = req.query;
+    const scopedDistrictIds = resolveScopedDistrictIds(req, districtId);
+
+    if (page !== undefined || limit !== undefined) {
+      const result = await adminListComplaintsInternal({
+        status,
+        search,
+        scopedDistrictIds,
+        page: page ?? 1,
+        limit: limit ?? 20,
+      });
+      return res.status(200).json({
+        success: true,
+        result: result.reports,
+        pagination: result.pagination,
+      });
+    }
+
+    const reports = await adminListComplaintsInternal({ status, search, scopedDistrictIds });
 
     return res.status(200).json({
       success: true,
       result: reports,
     });
   } catch (error) {
-    return res.status(500).json({ success: false, message: error.message });
+    return res.status(error.statusCode || 500).json({ success: false, message: error.message });
   }
 };
 
@@ -109,6 +130,7 @@ export const getAllReports = async (req, res) => {
 export const getReportById = async (req, res) => {
   try {
     const { id } = req.params;
+    await assertReportInAdminDistrict(req, id, "report");
     const { report } = await adminGetComplaintInternal(id);
 
     return res.status(200).json({ success: true, result: report });

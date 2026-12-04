@@ -3,6 +3,7 @@ import TechnicianProfile from "../Schemas/TechnicianProfile.js";
 import TechnicianKyc from "../Schemas/TechnicianKYC.js";
 import TechnicianSlot from "../Schemas/TechnicianSlot.js";
 import SlotHold from "../Schemas/SlotHold.js";
+import SlotCapacity from "../Schemas/SlotCapacity.js";
 import Service from "../Schemas/Service.js";
 import {
   BUSINESS_TIMEZONE,
@@ -12,15 +13,9 @@ import {
   getSlotWindow,
   scheduleBookingWindow,
 } from "../Utils/slots.js";
-import { getSlotConfigVersion } from "../Utils/slotConfig.js";
-import { haversineMeters } from "../Utils/feasibility.js";
-import {
-  getEffectiveRadiusMeters,
-  getTechnicianOrigin,
-} from "./technicianEligibilityService.js";
+import { getSlotConfig, getSlotConfigVersion } from "../Utils/slotConfig.js";
 import {
   SLOT_AVAILABILITY_ENABLED,
-  BLOCK_BOOKING_WHEN_NO_SUPPLY,
   SLOT_TRAVEL_BUFFER_MINUTES,
   MAX_SCHEDULED_JOBS_PER_DAY_DEFAULT,
 } from "../Utils/schedulingConfig.js";
@@ -31,8 +26,10 @@ const LIMITED_THRESHOLD = 3;
 
 const cache = new Map();
 
-const cacheKey = ({ serviceId, districtId, cityZoneId, latitude, longitude, now }) =>
-  `${getSlotConfigVersion()}|${serviceId}|${districtId || "-"}|${cityZoneId || "-"}|${Number(latitude ?? 0).toFixed(3)}|${Number(longitude ?? 0).toFixed(3)}|${new Date(now).toISOString().slice(0, 13)}`;
+// Scheduled slot discovery keys strictly by config, mode, service, city/district, zone, and hour —
+// never by live GPS coordinates.
+const cacheKey = ({ serviceId, districtId, cityZoneId, checkTechnicianAvailability, now }) =>
+  `${getSlotConfigVersion()}|${checkTechnicianAvailability ? "tech" : "open"}|${serviceId}|${districtId || "-"}|${cityZoneId || "-"}|${new Date(now).toISOString().slice(0, 13)}`;
 
 const availabilityLabel = (count) => {
   if (count <= 0) return "UNAVAILABLE";
@@ -41,30 +38,34 @@ const availabilityLabel = (count) => {
 };
 
 /**
- * Eligibility is deliberately independent of availability.isOnline: scheduled
- * offers may be pushed while offline. Online presence only gates instant work.
+ * Shared scheduled technician discovery helper.
+ * Scheduled slot availability is governed by approval/KYC/training, service skill,
+ * and approved city/zone permissions (`enabledDistrictIds` / `allowedCityIds` /
+ * `enabledCityZoneIds`). It intentionally ignores live GPS, online status, and
+ * customer-to-technician radius checks (those apply to instant booking only).
  */
-export const findEligibleTechnicianIds = async ({
-  serviceId,
-  districtId,
-  cityZoneId,
-  latitude = null,
-  longitude = null,
-}) => {
-  const serviceObjectId = mongoose.Types.ObjectId.isValid(serviceId)
-    ? new mongoose.Types.ObjectId(serviceId)
-    : null;
-  if (!serviceObjectId) return [];
+const queryApprovedKycTechnicianIds = async (techIds) => {
+  if (!techIds.length) return [];
+  const kyc = await TechnicianKyc.find({
+    technicianId: { $in: techIds },
+    $and: [
+      { $or: [{ verificationStatus: "approved" }, { kycVerified: true }] },
+      { $or: [{ bankVerified: true }, { bankVerificationStatus: "approved" }] },
+    ],
+  })
+    .select("technicianId")
+    .lean();
 
+  const approved = new Set(kyc.map((k) => String(k.technicianId)));
+  return techIds.map(String).filter((id) => approved.has(id));
+};
+
+const buildAreaTechnicianQuery = ({ districtId = null, cityZoneId = null } = {}) => {
   const query = {
     workStatus: "approved",
     profileComplete: true,
     trainingCompleted: true,
     "notificationPreferences.scheduledOffersEnabled": { $ne: false },
-    $or: [
-      { "skills.serviceId": serviceObjectId },
-      { "skills.serviceId": String(serviceId) },
-    ],
   };
 
   if (districtId && mongoose.Types.ObjectId.isValid(districtId)) {
@@ -86,51 +87,64 @@ export const findEligibleTechnicianIds = async ({
     });
   }
 
+  return query;
+};
+
+export const findEligibleTechnicianIds = async ({
+  serviceId,
+  districtId = null,
+  cityZoneId = null,
+} = {}) => {
+  const serviceObjectId = mongoose.Types.ObjectId.isValid(serviceId)
+    ? new mongoose.Types.ObjectId(serviceId)
+    : null;
+  if (!serviceObjectId) return [];
+
+  const query = buildAreaTechnicianQuery({ districtId, cityZoneId });
+  query.$or = [
+    { "skills.serviceId": serviceObjectId },
+    { "skills.serviceId": String(serviceId) },
+  ];
+
   const technicians = await TechnicianProfile.find(query)
-    .select("_id serviceBaseLocation location serviceRadiusKm")
+    .select("_id")
     .limit(1000)
     .lean();
   if (!technicians.length) return [];
 
-  const hasJobCoords = Number.isFinite(latitude) && Number.isFinite(longitude);
-  const withinRadius = hasJobCoords
-    ? technicians.filter((technician) => {
-      const origin = getTechnicianOrigin(technician, "schedule");
-      if (!origin?.location?.coordinates) return false;
-      const distance = haversineMeters(origin.location, { latitude, longitude });
-      return distance != null && distance <= getEffectiveRadiusMeters(technician);
-    })
-    : technicians;
-  if (!withinRadius.length) return [];
+  return queryApprovedKycTechnicianIds(technicians.map((t) => t._id));
+};
 
-  const techIds = withinRadius.map((t) => t._id);
-  const kyc = await TechnicianKyc.find({
-    technicianId: { $in: techIds },
-    $and: [
-      { $or: [{ verificationStatus: "approved" }, { kycVerified: true }] },
-      { $or: [{ bankVerified: true }, { bankVerificationStatus: "approved" }] },
-    ],
-  })
-    .select("technicianId")
+/**
+ * Distinct eligible technician count across all services in the given city/zone
+ * for zone-level slot capacity (`globalKey`).
+ */
+export const countEligibleTechniciansForArea = async ({
+  districtId = null,
+  cityZoneId = null,
+} = {}) => {
+  const query = buildAreaTechnicianQuery({ districtId, cityZoneId });
+  query["skills.0"] = { $exists: true };
+
+  const technicians = await TechnicianProfile.find(query)
+    .select("_id")
+    .limit(1000)
     .lean();
+  if (!technicians.length) return 0;
 
-  const approved = new Set(kyc.map((k) => String(k.technicianId)));
-  return techIds.map(String).filter((id) => approved.has(id));
+  const approvedIds = await queryApprovedKycTechnicianIds(technicians.map((t) => t._id));
+  return approvedIds.length;
 };
 
 export const countEligibleTechniciansForSlot = async ({
   serviceId,
   districtId = null,
   cityZoneId = null,
-  latitude = null,
-  longitude = null,
 }) => {
   const ids = await findEligibleTechnicianIds({
     serviceId,
     districtId,
     cityZoneId,
-    latitude,
-    longitude,
   });
   return ids.length;
 };
@@ -188,44 +202,95 @@ const countActiveHolds = async (slotKeys, serviceId, districtId, cityZoneId) => 
   return new Map(rows.map((row) => [row._id, row.count]));
 };
 
+const capacityKeyPart = (value) => (value ? String(value) : "none");
+
 /**
- * Indicative supply for the five bookable days. Zero supply is surfaced to
- * the client; booking creation separately hard-blocks when no eligible
- * technician exists (NO_ELIGIBLE_TECHNICIAN) or the slot is full (SLOT_BUSY).
+ * Count configured-capacity usage for each slot. Capacity is scoped to the
+ * district/zone when known; without a zone we cannot attribute usage to the
+ * customer's area, so slots remain visible and final enforcement happens at
+ * booking time.
+ */
+const countConfiguredCapacityUsage = async ({
+  slotKeys,
+  serviceId,
+  districtId = null,
+  cityZoneId = null,
+}) => {
+  if (!slotKeys.length) return new Map();
+  const hasDistrict = Boolean(districtId && mongoose.Types.ObjectId.isValid(districtId));
+  const hasZone = Boolean(cityZoneId && mongoose.Types.ObjectId.isValid(cityZoneId));
+  if (!hasDistrict && !hasZone) return new Map();
+
+  const scope = `${capacityKeyPart(districtId)}:${capacityKeyPart(cityZoneId)}`;
+  const keyToSlot = new Map();
+  for (const slotKey of slotKeys) {
+    keyToSlot.set(`g:${slotKey}:${scope}`, slotKey);
+    if (serviceId && mongoose.Types.ObjectId.isValid(serviceId)) {
+      keyToSlot.set(`s:${slotKey}:${serviceId}:${scope}`, slotKey);
+    }
+  }
+
+  const rows = await SlotCapacity.find({ key: { $in: [...keyToSlot.keys()] } })
+    .select("key held confirmed")
+    .lean();
+
+  const usedBySlot = new Map();
+  for (const row of rows) {
+    const slotKey = keyToSlot.get(row.key);
+    if (!slotKey) continue;
+    const used = Math.max(0, Number(row.held) || 0) + Math.max(0, Number(row.confirmed) || 0);
+    usedBySlot.set(slotKey, Math.max(usedBySlot.get(slotKey) || 0, used));
+  }
+  return usedBySlot;
+};
+
+/**
+ * Indicative scheduled-slot availability for the bookable days.
+ *
+ * Default mode uses Admin-configured capacity and does not inspect technician
+ * supply. Legacy mode (`checkTechnicianAvailability: true`) reports supply and
+ * is retained for diagnostics/tests. Booking creation independently
+ * hard-blocks when the slot is full (SLOT_BUSY).
  */
 export const getSlotAvailability = async ({
-  serviceId,
+  serviceId = null,
   districtId = null,
   cityZoneId = null,
   latitude = null,
   longitude = null,
+  checkTechnicianAvailability = false,
   now = new Date(),
   tz = BUSINESS_TIMEZONE,
 } = {}) => {
-  if (!SLOT_AVAILABILITY_ENABLED || !serviceId) return null;
-  if (!mongoose.Types.ObjectId.isValid(serviceId)) return null;
+  const checkTechs = Boolean(checkTechnicianAvailability);
+  const slotCapacity = getSlotConfig().slotCapacity;
+  if (checkTechs && (!SLOT_AVAILABILITY_ENABLED || !serviceId)) return null;
+  if (checkTechs && !mongoose.Types.ObjectId.isValid(serviceId)) return null;
 
-  const key = cacheKey({ serviceId, districtId, cityZoneId, latitude, longitude, now });
+  const normalizedServiceId =
+    serviceId && mongoose.Types.ObjectId.isValid(serviceId) ? String(serviceId) : "all";
+  const key = cacheKey({
+    serviceId: normalizedServiceId,
+    districtId,
+    cityZoneId,
+    checkTechnicianAvailability: checkTechs,
+    now,
+  });
   const cached = cache.get(key);
   if (cached && cached.expiresAt > Date.now()) return cached.value;
 
-  const service = await Service.findById(serviceId)
-    .select("durationMinutes")
-    .lean();
-  if (!service) return null;
-
-  const durationMinutes = Number(service.durationMinutes) > 0
-    ? Number(service.durationMinutes)
-    : DEFAULT_DURATION_MINUTES;
+  let durationMinutes = DEFAULT_DURATION_MINUTES;
+  if (serviceId && mongoose.Types.ObjectId.isValid(serviceId)) {
+    const service = await Service.findById(serviceId)
+      .select("durationMinutes")
+      .lean();
+    if (!service && checkTechs) return null;
+    if (service && Number(service.durationMinutes) > 0) {
+      durationMinutes = Number(service.durationMinutes);
+    }
+  }
   const fits = durationMinutes + SLOT_TRAVEL_BUFFER_MINUTES <= getSlotDurationMinutes();
 
-  const techIds = await findEligibleTechnicianIds({
-    serviceId,
-    districtId,
-    cityZoneId,
-    latitude,
-    longitude,
-  });
   const { from, to } = scheduleBookingWindow(now, tz);
   const days = generateScheduleDays(now, tz);
   const slotKeys = [];
@@ -235,10 +300,28 @@ export const getSlotAvailability = async ({
     }
   }
 
-  const [confirmedBySlot, holdsBySlot] = await Promise.all([
-    countConfirmedSlots(slotKeys, techIds),
-    countActiveHolds(slotKeys, serviceId, districtId, cityZoneId),
-  ]);
+  let techIds = [];
+  let confirmedBySlot = new Map();
+  let holdsBySlot = new Map();
+  let capacityUsedBySlot = new Map();
+  if (checkTechs) {
+    techIds = await findEligibleTechnicianIds({
+      serviceId,
+      districtId,
+      cityZoneId,
+    });
+    [confirmedBySlot, holdsBySlot] = await Promise.all([
+      countConfirmedSlots(slotKeys, techIds),
+      countActiveHolds(slotKeys, serviceId, districtId, cityZoneId),
+    ]);
+  } else {
+    capacityUsedBySlot = await countConfiguredCapacityUsage({
+      slotKeys,
+      serviceId,
+      districtId,
+      cityZoneId,
+    });
+  }
 
   const dayMap = {};
   let totalAvailableSlots = 0;
@@ -248,18 +331,34 @@ export const getSlotAvailability = async ({
       const window = getSlotWindow(day.fullDate, slot.value, tz);
       if (!window || window.slotStartAt < from || window.slotStartAt > to) continue;
       const slotKey = window.slotKey;
-      const confirmed = confirmedBySlot.get(slotKey)?.size || 0;
-      const holds = holdsBySlot.get(slotKey) || 0;
-      const count = fits ? Math.max(0, techIds.length - confirmed - holds) : 0;
-      if (count > 0) totalAvailableSlots += 1;
+      let count = null;
+      let remaining = null;
+      let slotStatus = fits ? "AVAILABLE" : "UNAVAILABLE";
+      let reason = null;
+      if (checkTechs) {
+        const confirmed = confirmedBySlot.get(slotKey)?.size || 0;
+        const holds = holdsBySlot.get(slotKey) || 0;
+        count = fits ? Math.max(0, techIds.length - confirmed - holds) : 0;
+        slotStatus = availabilityLabel(count);
+        if (count > 0) totalAvailableSlots += 1;
+      } else if (fits) {
+        const used = capacityUsedBySlot.get(slotKey) || 0;
+        remaining = Math.max(0, slotCapacity - used);
+        slotStatus = availabilityLabel(remaining);
+        if (remaining > 0) totalAvailableSlots += 1;
+        else reason = "SLOT_FULL";
+      }
+      if (!fits) reason = "SERVICE_DURATION_EXCEEDS_SLOT";
       daySlots[slot.value] = {
         slotKey,
         slotStartAt: window.slotStartAt,
         slotEndAt: window.slotEndAt,
         label: slot.label,
         technicianCount: count,
-        availability: availabilityLabel(count),
-        ...(fits ? {} : { reason: "SERVICE_DURATION_EXCEEDS_SLOT" }),
+        slotCapacity: checkTechs ? null : slotCapacity,
+        remainingCapacity: remaining,
+        availability: slotStatus,
+        ...(reason ? { reason } : {}),
       };
     }
     dayMap[day.fullDate] = daySlots;
@@ -268,14 +367,19 @@ export const getSlotAvailability = async ({
   const value = {
     enabled: true,
     generatedAt: now.toISOString(),
-    serviceId: String(serviceId),
+    serviceId: serviceId ? String(serviceId) : null,
     districtId: districtId ? String(districtId) : null,
     cityZoneId: cityZoneId ? String(cityZoneId) : null,
-    technicianCount: techIds.length,
+    technicianCount: checkTechs ? techIds.length : null,
+    technicianCheckSkipped: !checkTechs,
+    slotCapacity: checkTechs ? null : slotCapacity,
     maxScheduledJobsPerDay: MAX_SCHEDULED_JOBS_PER_DAY_DEFAULT,
     totalAvailableSlots,
-    available: fits && techIds.length > 0 && totalAvailableSlots > 0,
-    blocking: BLOCK_BOOKING_WHEN_NO_SUPPLY,
+    available: checkTechs
+      ? fits && techIds.length > 0 && totalAvailableSlots > 0
+      : fits && totalAvailableSlots > 0,
+    blocking: checkTechs,
+    capacityBlocking: !checkTechs,
     limitedThreshold: LIMITED_THRESHOLD,
     days: dayMap,
   };

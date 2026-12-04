@@ -277,12 +277,19 @@ const reportSchema = new mongoose.Schema(
     withdrawalReason: { type: String, default: null },
 
     // SLA deadline for admin response (complaintSlaEscalation monitors past this).
+    slaSeverity: { type: String, enum: ["critical", "high", "normal"], default: "normal" },
+    slaHours: { type: Number, default: 24, min: 1 },
     slaDeadline: { type: Date, default: null },
     slaBreached: { type: Boolean, default: false },
     slaBreachedAt: { type: Date, default: null },
     slaEscalatedAt: { type: Date, default: null },
+    slaOwnerEscalatedAt: { type: Date, default: null },
+    slaBreachCount: { type: Number, default: 0, min: 0 },
+    slaResetAt: { type: Date, default: null },
     technicianResponseDueAt: { type: Date, default: null },
     responseReminderSentAt: { type: Date, default: null },
+    firstResponseAt: { type: Date, default: null },
+    resolvedAt: { type: Date, default: null },
 
     // Exposure lien & reserve freeze audit trail.
     frozeReserve: { type: Boolean, default: false },
@@ -307,6 +314,11 @@ const reportSchema = new mongoose.Schema(
     reopenedAt: { type: Date, default: null },
     reopenedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
     reopenReason: { type: String, default: null },
+    reopenCount: { type: Number, default: 0, min: 0 },
+
+    // One restoration per active complaint cycle; cleared by releaseOnResolution.
+    holdRestoredAt: { type: Date, default: null },
+    holdReleasedAt: { type: Date, default: null },
 
     isRead: { type: Boolean, default: false, index: true },
     readAt: { type: Date, default: null },
@@ -320,6 +332,7 @@ reportSchema.index({ customerId: 1, createdAt: -1 });
 reportSchema.index({ bookingId: 1, status: 1 });
 reportSchema.index({ isRead: 1, status: 1 });
 reportSchema.index({ penaltyStatus: 1, createdAt: -1 });
+reportSchema.index({ slaSeverity: 1, status: 1 });
 reportSchema.index({ bookingId: 1, penaltyPolicy: 1 });
 
 export default mongoose.models.Report || mongoose.model("Report", reportSchema);

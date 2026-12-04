@@ -8,15 +8,26 @@ import Payment from "../Schemas/Payment.js";
 import GlobalSetting from "../Schemas/GlobalSetting.js";
 import AuditLog from "../Schemas/AuditLog.js";
 import ApprovalRequest from "../Schemas/ApprovalRequest.js";
+import CustomerRefundPayout from "../Schemas/CustomerRefundPayout.js";
+import RefundOutbox from "../Schemas/RefundOutbox.js";
 import { createRefund } from "../Utils/refundEngine.js";
-import { freezeForComplaint, releaseOnResolution } from "../Utils/complaintFreeze.js";
+import {
+  freezeForComplaint,
+  releaseOnResolution,
+  restoreFinancialProtectionForReopen,
+} from "../Utils/complaintFreeze.js";
 import { getRefundPolicy, setRefundPolicy, withinComplaintWindow } from "../Utils/refundPolicy.js";
 import { getReportCategories, getCategoryMeta, isValidCategory } from "../Utils/reportCategories.js";
 import { writeAuditLog } from "../Utils/audit.js";
 import { notify } from "./notificationService.js";
 import { broadcastAdminUnreadCounts } from "../Controllers/adminNotificationController.js";
+import { emitAdminDashboardEvent } from "../Utils/adminRealtime.js";
+import { SOCKET_EVENTS } from "../Utils/socketConstants.js";
 import { getIo } from "../Utils/ioAccess.js";
 import { transition, REPORT_TRANSITIONS } from "../Utils/stateMachine.js";
+import { assertDistinctActors } from "../Middleware/separationOfDuties.js";
+import { buildComplaintDistrictScopeFilter } from "../Utils/complaintDistrictScope.js";
+import { clampLimit, clampPage, containsRegex } from "../Utils/safeQuery.js";
 import {
   getPenaltyPolicy,
   resolvePenaltyRule,
@@ -27,14 +38,67 @@ import { paiseToRupees, rupeesToPaise, toPaise } from "../Utils/money.js";
 
 const TERMINAL_STATUSES = ["resolved_refunded", "resolved_no_refund", "withdrawn", "expired"];
 
+const normalizeRefundFaultParty = (value) => {
+  if (value === "company") return "platform";
+  return ["technician", "platform", "customer", "none", "shared"].includes(value)
+    ? value
+    : "platform";
+};
+
+const DEFAULT_SLA_HOURS_BY_SEVERITY = Object.freeze({
+  critical: 4,
+  high: 8,
+  normal: 24,
+});
+
+const runComplaintTxn = async (fn) => {
+  let session;
+  try {
+    session = await mongoose.startSession();
+    return await session.withTransaction(() => fn(session));
+  } catch (e) {
+    if (/replica set|Transaction|mongos/.test(String(e?.message || ""))) {
+      return fn(null);
+    }
+    throw e;
+  } finally {
+    if (session) await session.endSession().catch(() => {});
+  }
+};
+
 const getComplaintTimingSettings = async () => {
-  const [slaDoc, respDoc] = await Promise.all([
+  const [slaDoc, respDoc, severityDoc, categoryDoc] = await Promise.all([
     GlobalSetting.findOne({ key: "complaint.slaHours" }).lean(),
     GlobalSetting.findOne({ key: "complaint.techResponseHours" }).lean(),
+    GlobalSetting.findOne({ key: "complaint.slaHoursBySeverity" }).lean(),
+    GlobalSetting.findOne({ key: "complaint.slaHoursByCategory" }).lean(),
   ]);
   const slaHours = Math.max(1, Number(slaDoc?.value ?? 24) || 24);
   const techResponseHours = Math.max(1, Number(respDoc?.value ?? 24) || 24);
-  return { slaHours, techResponseHours };
+  const bySeverity = {
+    ...DEFAULT_SLA_HOURS_BY_SEVERITY,
+    ...(severityDoc?.value && typeof severityDoc.value === "object" ? severityDoc.value : {}),
+  };
+  const byCategory =
+    categoryDoc?.value && typeof categoryDoc.value === "object" ? categoryDoc.value : {};
+  return { slaHours, techResponseHours, bySeverity, byCategory };
+};
+
+export const resolveComplaintSla = async (category) => {
+  const meta = await getCategoryMeta(category);
+  const severity = meta?.severity || "normal";
+  const timings = await getComplaintTimingSettings();
+  const categoryHours = Number(timings.byCategory?.[category]);
+  const severityHours = Number(timings.bySeverity?.[severity]);
+  const combined = Number.isFinite(categoryHours) && categoryHours > 0
+    ? categoryHours
+    : Number.isFinite(severityHours) && severityHours > 0
+      ? severityHours
+      : timings.slaHours;
+  return {
+    severity,
+    slaHours: Math.max(1, combined || timings.slaHours || 24),
+  };
 };
 
 const closePendingPenalty = (report, { decision = "reject", note = null, adminUser = null } = {}) => {
@@ -54,7 +118,7 @@ const deriveStageAtEvent = (booking) => {
   if (!booking) return null;
   if (booking.status === "completed") return "post_completion";
   if (booking.status === "in_progress") return "in_progress";
-  if (booking.status === "arrived") return "arrived";
+  if (booking.status === "reached" || booking.status === "arrived") return "arrived";
   if (booking.status === "on_the_way" || booking.status === "traveling") return "en_route";
   if (booking.technicianId) return "assigned";
   return "pre_assignment";
@@ -287,6 +351,7 @@ export const createComplaintInternal = async ({
   });
 
   const { slaHours, techResponseHours } = await getComplaintTimingSettings();
+  const sla = await resolveComplaintSla(resolvedCategory);
   const now = Date.now();
   const evidenceList = Array.isArray(evidence) ? evidence.filter(Boolean) : [];
   if (image && !evidenceList.includes(image)) evidenceList.unshift(image);
@@ -310,7 +375,9 @@ export const createComplaintInternal = async ({
     recommendedOutcome,
     status: "open",
     subStatus: "none",
-    slaDeadline: new Date(now + slaHours * 3600 * 1000),
+    slaSeverity: sla.severity,
+    slaHours: sla.slaHours,
+    slaDeadline: new Date(now + sla.slaHours * 3600 * 1000),
     technicianResponseDueAt:
       againstType === "technician" && bookingTechId
         ? new Date(now + techResponseHours * 3600 * 1000)
@@ -384,6 +451,11 @@ export const createComplaintInternal = async ({
   }
 
   broadcastAdminUnreadCounts(getIo());
+  emitAdminDashboardEvent(SOCKET_EVENTS.COMPLAINT_NEW, {
+    reportId: String(report._id),
+    status: report.status,
+    category: report.category,
+  });
 
   return report;
 };
@@ -405,14 +477,41 @@ export const getMyReportsInternal = async (customerId) => {
     .lean();
 };
 
-export const adminListComplaintsInternal = async ({ status = "open", search, category = null, assignedAdminId = null }) => {
-  const query = status === "all" ? {} : { status };
-  if (category) query.category = category;
-  if (assignedAdminId) query.assignedAdminId = assignedAdminId;
-  if (search) {
-    query.$or = [{ complaint: { $regex: search, $options: "i" } }];
+const REPORT_STATUS_VALUES = Object.freeze([
+  "open",
+  "under_review",
+  "resolved_refunded",
+  "resolved_no_refund",
+  "withdrawn",
+  "expired",
+]);
+const REPORT_SEVERITY_VALUES = Object.freeze(["critical", "high", "normal"]);
+const REPORT_BOOKING_TYPE_VALUES = Object.freeze(["service", "product"]);
+const REPORT_FAULT_PARTY_VALUES = Object.freeze([
+  "technician",
+  "customer",
+  "company",
+  "platform",
+]);
+const MAX_COMPLAINT_SEARCH_LENGTH = 100;
+
+const complaintQueryError = (message, code = "INVALID_QUERY_PARAM") => {
+  const err = new Error(message);
+  err.statusCode = 400;
+  err.code = code;
+  return err;
+};
+
+const normalizeEnumQuery = (value, allowed, name) => {
+  if (value === undefined || value === null || value === "") return null;
+  if (typeof value !== "string" || !allowed.includes(value)) {
+    throw complaintQueryError(`Invalid ${name}`);
   }
-  return Report.find(query)
+  return value;
+};
+
+const populateAdminComplaintQuery = (query) =>
+  query
     .populate("serviceId", "serviceName")
     .populate("productId", "productName")
     .populate("customerId", "fname lname email mobileNumber")
@@ -420,9 +519,195 @@ export const adminListComplaintsInternal = async ({ status = "open", search, cat
     .populate({
       path: "technicianId",
       populate: { path: "userId", select: "fname lname mobileNumber" },
-    })
-    .sort({ slaDeadline: 1, createdAt: -1 })
-    .lean();
+    });
+
+const summarizeComplaintRows = (summaryQuery, penaltyQuery) =>
+  Promise.all([
+    Report.countDocuments(summaryQuery),
+    Report.aggregate([
+      { $match: summaryQuery },
+      { $group: { _id: "$status", count: { $sum: 1 } } },
+    ]),
+    Report.aggregate([
+      { $match: summaryQuery },
+      { $group: { _id: "$bookingType", count: { $sum: 1 } } },
+    ]),
+    Report.aggregate([
+      { $match: summaryQuery },
+      { $group: { _id: "$faultParty", count: { $sum: 1 } } },
+    ]),
+    Report.countDocuments(penaltyQuery),
+  ]);
+
+export const adminListComplaintsInternal = async ({
+  status = "open",
+  search,
+  category = null,
+  assignedAdminId = null,
+  scopedDistrictIds = null,
+  overdue = false,
+  severity = null,
+  bookingType = null,
+  faultParty = null,
+  penaltyOnly = false,
+  page = null,
+  limit = null,
+} = {}) => {
+  const normalizedStatus = overdue
+    ? null
+    : status === "all"
+      ? null
+      : status;
+
+  if (
+    normalizedStatus !== null &&
+    (typeof normalizedStatus !== "string" ||
+      !REPORT_STATUS_VALUES.includes(normalizedStatus))
+  ) {
+    throw complaintQueryError("Invalid complaint status");
+  }
+
+  let normalizedCategory = category;
+  if (normalizedCategory !== null && normalizedCategory !== undefined && normalizedCategory !== "") {
+    if (typeof normalizedCategory !== "string") {
+      throw complaintQueryError("Invalid complaint category");
+    }
+    normalizedCategory = normalizedCategory.trim().slice(0, 64) || null;
+  } else {
+    normalizedCategory = null;
+  }
+
+  let normalizedAssignedAdminId = assignedAdminId;
+  if (normalizedAssignedAdminId) {
+    normalizedAssignedAdminId = String(normalizedAssignedAdminId);
+    if (!mongoose.Types.ObjectId.isValid(normalizedAssignedAdminId)) {
+      throw complaintQueryError("Invalid assigned admin id");
+    }
+  } else {
+    normalizedAssignedAdminId = null;
+  }
+
+  const normalizedSearch = (() => {
+    if (search === undefined || search === null) return "";
+    if (typeof search !== "string") {
+      throw complaintQueryError("Invalid search query");
+    }
+    return search.trim().slice(0, MAX_COMPLAINT_SEARCH_LENGTH);
+  })();
+
+  const normalizedSeverity = normalizeEnumQuery(
+    severity,
+    REPORT_SEVERITY_VALUES,
+    "complaint severity"
+  );
+  const normalizedBookingType = normalizeEnumQuery(
+    bookingType,
+    REPORT_BOOKING_TYPE_VALUES,
+    "booking type"
+  );
+  const normalizedFaultParty = normalizeEnumQuery(
+    faultParty,
+    REPORT_FAULT_PARTY_VALUES,
+    "fault party"
+  );
+
+  const summaryQuery = {};
+  if (overdue) {
+    summaryQuery.status = { $in: ["open", "under_review"] };
+    summaryQuery.slaDeadline = { $lte: new Date() };
+  } else if (normalizedStatus !== null) {
+    summaryQuery.status = normalizedStatus;
+  }
+  if (normalizedCategory) summaryQuery.category = normalizedCategory;
+  if (normalizedAssignedAdminId) {
+    summaryQuery.assignedAdminId = normalizedAssignedAdminId;
+  }
+  if (normalizedSeverity) summaryQuery.slaSeverity = normalizedSeverity;
+  if (normalizedSearch) summaryQuery.complaint = containsRegex(normalizedSearch);
+
+  const scopeFilter = await buildComplaintDistrictScopeFilter(scopedDistrictIds);
+  if (scopeFilter) Object.assign(summaryQuery, scopeFilter);
+
+  const query = { ...summaryQuery };
+  if (normalizedBookingType) query.bookingType = normalizedBookingType;
+  if (normalizedFaultParty) query.faultParty = normalizedFaultParty;
+  if (penaltyOnly) {
+    query.penaltyStatus = { $exists: true, $ne: "none" };
+  }
+
+  const paginated =
+    (page !== undefined && page !== null) ||
+    (limit !== undefined && limit !== null);
+  const safePage = clampPage(page);
+  const safeLimit = clampLimit(limit, 20, 100);
+
+  const findQuery = populateAdminComplaintQuery(Report.find(query))
+    .sort({ slaDeadline: 1, createdAt: -1, _id: -1 });
+
+  if (!paginated) {
+    return findQuery.lean();
+  }
+
+  const penaltyQuery = {
+    ...summaryQuery,
+    penaltyStatus: { $exists: true, $ne: "none" },
+  };
+
+  const [
+    reports,
+    [total, statusRows, bookingTypeRows, faultPartyRows, penaltyCount],
+  ] = await Promise.all([
+    findQuery.skip((safePage - 1) * safeLimit).limit(safeLimit).lean(),
+    summarizeComplaintRows(summaryQuery, penaltyQuery),
+  ]);
+
+  const byStatus = Object.fromEntries(
+    REPORT_STATUS_VALUES.map((value) => [value, 0])
+  );
+  for (const row of statusRows) {
+    if (row?._id && byStatus[row._id] !== undefined) {
+      byStatus[row._id] = row.count;
+    }
+  }
+
+  const byBookingType = Object.fromEntries(
+    REPORT_BOOKING_TYPE_VALUES.map((value) => [value, 0])
+  );
+  for (const row of bookingTypeRows) {
+    if (row?._id && byBookingType[row._id] !== undefined) {
+      byBookingType[row._id] = row.count;
+    }
+  }
+
+  const byFaultParty = Object.fromEntries(
+    REPORT_FAULT_PARTY_VALUES.map((value) => [value, 0])
+  );
+  for (const row of faultPartyRows) {
+    if (row?._id && byFaultParty[row._id] !== undefined) {
+      byFaultParty[row._id] = row.count;
+    }
+  }
+
+  const totalPages = Math.max(1, Math.ceil(total / safeLimit));
+
+  return {
+    reports,
+    pagination: {
+      total,
+      page: safePage,
+      limit: safeLimit,
+      totalPages,
+      hasNext: safePage < totalPages,
+      hasPrevious: safePage > 1,
+    },
+    summary: {
+      total,
+      byStatus,
+      byBookingType,
+      byFaultParty,
+      penaltyCount,
+    },
+  };
 };
 
 export const adminGetComplaintInternal = async (reportId) => {
@@ -486,7 +771,7 @@ export const adminGetComplaintInternal = async (reportId) => {
       penaltyAmountPaise: resolvedPenaltyPaise,
       refundAmount: paiseToRupees(resolvedRefundPaise),
       penaltyAmount: paiseToRupees(resolvedPenaltyPaise),
-      faultParty: report.faultParty || "technician",
+      faultParty: normalizeRefundFaultParty(report.faultParty || report.againstType),
     },
   };
 };
@@ -548,6 +833,7 @@ export const adminUpdateComplaintStatusInternal = async ({
     if (prev !== "under_review") {
       transition(report, "status", REPORT_TRANSITIONS, "under_review");
     }
+    if (!report.firstResponseAt) report.firstResponseAt = new Date();
     await report.save();
     try {
       if (report.customerId) {
@@ -573,6 +859,10 @@ export const adminUpdateComplaintStatusInternal = async ({
     } catch (e) {
       console.error("Status update notification/audit error:", e.message);
     }
+    emitAdminDashboardEvent(SOCKET_EVENTS.COMPLAINT_UPDATED, {
+      reportId: String(report._id),
+      status: report.status,
+    });
     return { report, noChange: false };
   }
 
@@ -611,7 +901,7 @@ export const adminUpdateComplaintStatusInternal = async ({
         paymentId: payment._id,
         requestedPaise,
         reason: resolutionNote || "Complaint resolved in customer favor",
-        faultParty: faultParty || "technician",
+        faultParty: normalizeRefundFaultParty(faultParty || report.faultParty || report.againstType),
         reportId: report._id,
         initiatedBy: adminUser?.userId,
         actorRole: adminUser?.role || "Admin",
@@ -620,6 +910,7 @@ export const adminUpdateComplaintStatusInternal = async ({
       report.subStatus = "pending_approval";
       report.reviewedBy = adminUser?.userId || null;
       report.reviewedAt = new Date();
+      if (!report.firstResponseAt) report.firstResponseAt = new Date();
       await report.save();
 
       await writeAuditLog({
@@ -632,12 +923,20 @@ export const adminUpdateComplaintStatusInternal = async ({
         after: { status: report.status, subStatus: "pending_approval", refundId: draftRefund._id, refundAmountPaise: requestedPaise },
       }).catch(() => {});
 
+      emitAdminDashboardEvent(SOCKET_EVENTS.COMPLAINT_UPDATED, {
+        reportId: String(report._id),
+        status: report.status,
+        subStatus: report.subStatus,
+      });
+
       return { report, noChange: false, awaitingRefundApproval: true, refund: draftRefund };
     }
   }
 
   transition(report, "status", REPORT_TRANSITIONS, status);
   report.subStatus = "none";
+  if (!report.firstResponseAt) report.firstResponseAt = new Date();
+  if (TERMINAL_STATUSES.includes(status)) report.resolvedAt = new Date();
   if (status === "resolved_refunded") report.resolutionType = "refunded";
   else if (status === "resolved_no_refund") report.resolutionType = "no_refund";
   else if (status === "expired") report.resolutionType = "expired";
@@ -719,6 +1018,12 @@ export const adminUpdateComplaintStatusInternal = async ({
     console.error("Terminal resolution notify/audit error:", e.message);
   }
 
+  emitAdminDashboardEvent(SOCKET_EVENTS.COMPLAINT_UPDATED, {
+    reportId: String(report._id),
+    status: report.status,
+    subStatus: report.subStatus,
+  });
+
   return { report, noChange: false };
 };
 
@@ -764,6 +1069,8 @@ export const resolveLegacyReportInternal = async ({ reportId, inputStatus, resol
     report.reviewedBy = adminUser.userId;
     report.reviewedAt = new Date();
   }
+  if (!report.firstResponseAt) report.firstResponseAt = new Date();
+  report.resolvedAt = new Date();
   closePendingPenalty(report, {
     decision: "reject",
     note: resolutionNote || "Complaint resolved through legacy endpoint",
@@ -814,6 +1121,8 @@ export const adminRejectComplaintInternal = async ({ reportId, reason, adminUser
   report.resolutionType = "rejected";
   report.reviewedBy = adminUser.userId;
   report.reviewedAt = new Date();
+  if (!report.firstResponseAt) report.firstResponseAt = new Date();
+  report.resolvedAt = new Date();
   report.resolutionNote = reason;
   closePendingPenalty(report, { decision: "reject", note: reason, adminUser });
   await report.save();
@@ -861,6 +1170,11 @@ export const adminRejectComplaintInternal = async ({ reportId, reason, adminUser
     console.error("Reject complaint notify/audit error:", e.message);
   }
 
+  emitAdminDashboardEvent(SOCKET_EVENTS.COMPLAINT_UPDATED, {
+    reportId: String(report._id),
+    status: report.status,
+  });
+
   return report;
 };
 
@@ -883,6 +1197,8 @@ export const customerWithdrawComplaintInternal = async ({ customerId, reportId, 
   report.subStatus = "none";
   report.withdrawnAt = new Date();
   report.withdrawalReason = reason || "Customer withdrew complaint";
+  if (!report.firstResponseAt) report.firstResponseAt = new Date();
+  report.resolvedAt = new Date();
   closePendingPenalty(report, {
     decision: "waive",
     note: "Complaint withdrawn by customer",
@@ -922,6 +1238,10 @@ export const customerWithdrawComplaintInternal = async ({ customerId, reportId, 
   }
 
   broadcastAdminUnreadCounts(getIo());
+  emitAdminDashboardEvent(SOCKET_EVENTS.COMPLAINT_UPDATED, {
+    reportId: String(report._id),
+    status: report.status,
+  });
 
   return report;
 };
@@ -964,6 +1284,166 @@ export const addCustomerEvidenceInternal = async ({ customerId, reportId, images
   return report;
 };
 
+const BLOCKING_REFUND_STATUSES = [
+  "draft",
+  "verified",
+  "approved",
+  "pending_execution",
+  "executing",
+  "initiated",
+  "retrying",
+  "manual_review",
+];
+
+const assertNoInFlightRefundForReopen = async (report, session = null) => {
+  const opts = session ? { session } : {};
+  const refund = report?.refundId
+    ? await Refund.findById(report.refundId).session(session || null).lean()
+    : null;
+  if (refund && BLOCKING_REFUND_STATUSES.includes(refund.status)) {
+    const err = new Error(`Refund ${refund._id} is still in flight (${refund.status})`);
+    err.statusCode = 409;
+    err.code = "REFUND_IN_PROGRESS";
+    throw err;
+  }
+  if (refund) {
+    const [payout, outbox] = await Promise.all([
+      CustomerRefundPayout.findOne({ refundId: refund._id }, null, opts).lean(),
+      RefundOutbox.findOne({ refundId: refund._id }, null, opts).lean(),
+    ]);
+    if (payout && ["pending_approval", "approved", "processing"].includes(payout.status)) {
+      const err = new Error(`Customer refund payout is still in flight (${payout.status})`);
+      err.statusCode = 409;
+      err.code = "REFUND_PAYOUT_IN_PROGRESS";
+      throw err;
+    }
+    if (outbox?.status === "processing") {
+      const err = new Error("Refund outbox is currently processing; reconcile it before reopening");
+      err.statusCode = 409;
+      err.code = "REFUND_IN_PROGRESS";
+      throw err;
+    }
+  }
+};
+
+/**
+ * Single canonical terminal -> under_review transition. Used by appeals and
+ * Owner manual reopen. Resets the SLA cycle and restores technician exposure
+ * protection exactly once per reopen cycle.
+ */
+export const reopenComplaintCore = async ({
+  reportId,
+  reason,
+  actorId,
+  actorRole = "Owner",
+  source = "owner_reopen",
+  session = null,
+  requireNoPendingAppeal = true,
+  allowInFlightRefund = false,
+  skipHoldRestore = false,
+}) => {
+  const cleanReason = String(reason || "").trim();
+  if (!cleanReason) {
+    const err = new Error("Reopen reason is required");
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const opts = session ? { session } : {};
+  const existing = await Report.findById(reportId)
+    .select("status appeal bookingId category refundId")
+    .session(session || null)
+    .lean();
+  if (!existing) {
+    const err = new Error("Complaint not found");
+    err.statusCode = 404;
+    throw err;
+  }
+  if (!TERMINAL_STATUSES.includes(existing.status)) {
+    const err = new Error("Only terminal complaints can be reopened");
+    err.statusCode = 409;
+    throw err;
+  }
+  if (requireNoPendingAppeal && existing.appeal?.status === "pending") {
+    const err = new Error("Cannot reopen while an appeal is pending");
+    err.statusCode = 409;
+    err.code = "APPEAL_PENDING";
+    throw err;
+  }
+  if (!allowInFlightRefund) {
+    await assertNoInFlightRefundForReopen(existing, session);
+  }
+
+  const now = new Date();
+  const sla = await resolveComplaintSla(existing.category);
+  const report = await Report.findOneAndUpdate(
+    { _id: reportId, status: { $in: TERMINAL_STATUSES } },
+    {
+      $set: {
+        status: "under_review",
+        subStatus: "none",
+        resolutionType: null,
+        resolvedAt: null,
+        reopenedAt: now,
+        reopenedBy: actorId,
+        reopenReason: cleanReason,
+        slaSeverity: sla.severity,
+        slaHours: sla.slaHours,
+        slaDeadline: new Date(now.getTime() + sla.slaHours * 36e5),
+        slaResetAt: now,
+        slaBreached: false,
+        slaBreachedAt: null,
+        slaEscalatedAt: null,
+        holdReleasedAt: null,
+        refundAmountPaise: 0,
+        refundAmount: 0,
+      },
+      $inc: { reopenCount: 1 },
+    },
+    { new: true, ...opts }
+  );
+  if (!report) {
+    const err = new Error("Complaint changed state; refresh and retry");
+    err.statusCode = 409;
+    throw err;
+  }
+
+  let hold = { restored: false, reason: "NOT_ATTEMPTED" };
+  if (!skipHoldRestore) {
+    try {
+      hold = await restoreFinancialProtectionForReopen({
+        bookingId: report.bookingId,
+        reportId,
+        session,
+      });
+    } catch (holdErr) {
+      console.error("Reopen hold restoration error:", holdErr.message);
+      throw holdErr;
+    }
+  } else {
+    hold = { restored: false, reason: "DEFERRED" };
+  }
+
+  await writeAuditLog({
+    action: "COMPLAINT_REOPENED",
+    targetType: "Report",
+    targetId: report._id,
+    actor: actorId,
+    actorRole,
+    before: { status: existing.status },
+    after: {
+      status: "under_review",
+      reason: cleanReason,
+      source,
+      holdRestored: hold?.restored || false,
+      holdReason: hold?.reason || null,
+    },
+    session,
+  }).catch(() => {});
+
+  return { report, hold };
+};
+
 export const submitAppealInternal = async ({ actorId, actorRole, technicianProfileId = null, reportId, reason, evidence = [] }) => {
   if (!reason || !String(reason).trim()) {
     const err = new Error("Appeal reason is required");
@@ -983,6 +1463,17 @@ export const submitAppealInternal = async ({ actorId, actorRole, technicianProfi
   }
   if (report.appeal?.status && report.appeal.status !== "none") {
     const err = new Error("Only one appeal is permitted per complaint");
+    err.statusCode = 409;
+    throw err;
+  }
+  const existingPending = await ApprovalRequest.findOne({
+    type: "appeal",
+    entityType: "Report",
+    entityId: report._id,
+    status: { $in: ["pending", "verified", "approved"] },
+  }).lean();
+  if (existingPending) {
+    const err = new Error("An appeal is already pending review");
     err.statusCode = 409;
     throw err;
   }
@@ -1032,95 +1523,176 @@ export const decideAppealInternal = async ({ reportId, decision, note = null, ad
     err.statusCode = 400;
     throw err;
   }
-  const report = await Report.findById(reportId);
-  if (!report) {
-    const err = new Error("Complaint not found");
-    err.statusCode = 404;
-    throw err;
-  }
-  if (report.appeal?.status !== "pending") {
-    const err = new Error("No pending appeal on this complaint");
-    err.statusCode = 409;
-    throw err;
-  }
 
-  report.appeal.status = decision;
-  report.appeal.decidedBy = adminUser.userId;
-  report.appeal.decidedAt = new Date();
-  report.appeal.decisionNote = note || null;
-
-  if (decision === "approved") {
-    report.status = "under_review";
-    report.resolutionType = null;
-    report.reopenedAt = new Date();
-    report.reopenedBy = adminUser.userId;
-    report.reopenReason = `Appeal approved: ${note || report.appeal.reason}`;
-  }
-  await report.save();
-
-  await ApprovalRequest.updateOne(
-    { entityType: "Report", entityId: report._id, type: "appeal", status: "pending" },
-    {
-      $set: { status: decision === "approved" ? "approved" : "rejected", approvedBy: adminUser.userId },
-      $push: { decisions: { step: decision === "approved" ? "approve" : "reject", actorId: adminUser.userId, actorRole: adminUser.role, note, at: new Date() } },
+  const outcome = await runComplaintTxn(async (session) => {
+    const report = await Report.findById(reportId).session(session);
+    if (!report) {
+      const err = new Error("Complaint not found");
+      err.statusCode = 404;
+      throw err;
     }
-  );
+    if (report.appeal?.status !== "pending") {
+      const err = new Error("No pending appeal on this complaint");
+      err.statusCode = 409;
+      throw err;
+    }
 
-  await writeAuditLog({
-    action: decision === "approved" ? "COMPLAINT_APPEAL_APPROVED" : "COMPLAINT_APPEAL_REJECTED",
-    targetType: "Report",
-    targetId: report._id,
-    actor: adminUser.userId,
-    actorRole: adminUser.role,
-    after: { decision, status: report.status, note },
-  }).catch(() => {});
+    assertDistinctActors(
+      [["Appeal decider", adminUser.userId, "Appellant", report.appeal.appealedBy]],
+      "The appeal decider must be distinct from the appellant"
+    );
 
-  return report;
+    report.appeal.status = decision;
+    report.appeal.decidedBy = adminUser.userId;
+    report.appeal.decidedAt = new Date();
+    report.appeal.decisionNote = note || null;
+    if (!report.firstResponseAt) report.firstResponseAt = new Date();
+    await report.save(session ? { session } : {});
+
+    let reopened = null;
+    let hold = null;
+    if (decision === "approved") {
+      const result = await reopenComplaintCore({
+        reportId,
+        reason: `Appeal approved: ${note || report.appeal.reason}`,
+        actorId: adminUser.userId,
+        actorRole: adminUser.role,
+        source: "appeal",
+        session,
+        requireNoPendingAppeal: false,
+      });
+      reopened = result.report;
+      hold = result.hold;
+    }
+
+    await ApprovalRequest.updateOne(
+      { entityType: "Report", entityId: report._id, type: "appeal", status: "pending" },
+      {
+        $set: {
+          status: decision === "approved" ? "approved" : "rejected",
+          approvedBy: decision === "approved" ? adminUser.userId : null,
+          rejectedBy: decision === "rejected" ? adminUser.userId : null,
+        },
+        $push: {
+          decisions: {
+            step: decision === "approved" ? "approve" : "reject",
+            actorId: adminUser.userId,
+            actorRole: adminUser.role,
+            note,
+            at: new Date(),
+          },
+        },
+      },
+      session ? { session } : {}
+    );
+
+    await writeAuditLog({
+      action: decision === "approved" ? "COMPLAINT_APPEAL_APPROVED" : "COMPLAINT_APPEAL_REJECTED",
+      targetType: "Report",
+      targetId: report._id,
+      actor: adminUser.userId,
+      actorRole: adminUser.role,
+      after: {
+        decision,
+        status: reopened?.status || report.status,
+        note,
+        holdRestored: hold?.restored || false,
+      },
+      session,
+    }).catch(() => {});
+
+    return { report: reopened || report, reopened: Boolean(reopened), hold };
+  });
+
+  // Notifications are best-effort post-commit.
+  try {
+    if (outcome.reopened) {
+      if (outcome.report.customerId) {
+        await notify({
+          eventType: "COMPLAINT_REOPENED",
+          recipientId: outcome.report.customerId,
+          recipientType: "customer",
+          data: { reportId: String(outcome.report._id), status: "under_review" },
+          source: { type: "report", id: String(outcome.report._id) },
+          correlationId: String(outcome.report._id),
+          idempotencyKey: `complaint:${outcome.report._id}:appeal-approved:customer:${outcome.report.customerId}`,
+        });
+      }
+      if (outcome.report.technicianId) {
+        await notify({
+          eventType: "COMPLAINT_REOPENED",
+          recipientId: outcome.report.technicianId,
+          recipientType: "technician",
+          data: { reportId: String(outcome.report._id), status: "under_review" },
+          source: { type: "report", id: String(outcome.report._id) },
+          correlationId: String(outcome.report._id),
+          idempotencyKey: `complaint:${outcome.report._id}:appeal-approved:technician:${outcome.report.technicianId}`,
+        });
+      }
+    }
+  } catch (e) {
+    console.error("Appeal decision notify error:", e.message);
+  }
+
+  emitAdminDashboardEvent(SOCKET_EVENTS.COMPLAINT_UPDATED, {
+    reportId: String(outcome.report._id),
+    status: outcome.report.status,
+  });
+
+  return outcome.report;
 };
 
 export const ownerReopenComplaintInternal = async ({ reportId, reason, adminUser }) => {
-  if (!reason || !String(reason).trim()) {
-    const err = new Error("Reopen reason is required");
-    err.statusCode = 400;
-    throw err;
-  }
-  const report = await Report.findById(reportId);
-  if (!report) {
-    const err = new Error("Complaint not found");
-    err.statusCode = 404;
-    throw err;
-  }
-  if (!TERMINAL_STATUSES.includes(report.status)) {
-    const err = new Error("Only terminal complaints can be reopened");
-    err.statusCode = 409;
-    throw err;
+  const outcome = await runComplaintTxn(async (session) =>
+    reopenComplaintCore({
+      reportId,
+      reason,
+      actorId: adminUser.userId,
+      actorRole: adminUser.role,
+      source: "owner_reopen",
+      session,
+    })
+  );
+
+  try {
+    if (outcome.report.customerId) {
+      await notify({
+        eventType: "COMPLAINT_REOPENED",
+        recipientId: outcome.report.customerId,
+        recipientType: "customer",
+        data: { reportId: String(outcome.report._id), status: "under_review" },
+        source: { type: "report", id: String(outcome.report._id) },
+        correlationId: String(outcome.report._id),
+        idempotencyKey: `complaint:${outcome.report._id}:reopened:customer:${outcome.report.customerId}:${outcome.report.reopenCount}`,
+      });
+    }
+    if (outcome.report.technicianId) {
+      await notify({
+        eventType: "COMPLAINT_REOPENED",
+        recipientId: outcome.report.technicianId,
+        recipientType: "technician",
+        data: { reportId: String(outcome.report._id), status: "under_review" },
+        source: { type: "report", id: String(outcome.report._id) },
+        correlationId: String(outcome.report._id),
+        idempotencyKey: `complaint:${outcome.report._id}:reopened:technician:${outcome.report.technicianId}:${outcome.report.reopenCount}`,
+      });
+    }
+  } catch (e) {
+    console.error("Complaint reopen notify error:", e.message);
   }
 
-  const prev = report.status;
-  report.status = "under_review";
-  report.resolutionType = null;
-  report.reopenedAt = new Date();
-  report.reopenedBy = adminUser.userId;
-  report.reopenReason = String(reason).trim();
-  await report.save();
+  emitAdminDashboardEvent(SOCKET_EVENTS.COMPLAINT_UPDATED, {
+    reportId: String(outcome.report._id),
+    status: outcome.report.status,
+  });
 
-  await writeAuditLog({
-    action: "COMPLAINT_REOPENED",
-    targetType: "Report",
-    targetId: report._id,
-    actor: adminUser.userId,
-    actorRole: adminUser.role,
-    before: { status: prev },
-    after: { status: "under_review", reason: report.reopenReason },
-  }).catch(() => {});
-
-  return report;
+  return outcome.report;
 };
 
 export const adminAssignComplaintInternal = async ({ reportId, assignedAdminId, adminUser }) => {
   const report = await Report.findByIdAndUpdate(
     reportId,
-    { $set: { assignedAdminId } },
+    { $set: { assignedAdminId, firstResponseAt: new Date() } },
     { new: true }
   ).lean();
   if (!report) {
@@ -1156,6 +1728,7 @@ export const adminAddInternalNoteInternal = async ({ reportId, note, adminUser }
           createdAt: new Date(),
         },
       },
+      $set: { firstResponseAt: new Date() },
     },
     { new: true }
   ).lean();
@@ -1187,6 +1760,7 @@ export const adminRequestInfoInternal = async ({ reportId, note, adminUser }) =>
   if (report.status === "open") {
     transition(report, "status", REPORT_TRANSITIONS, "under_review");
   }
+  if (!report.firstResponseAt) report.firstResponseAt = new Date();
   report.subStatus = "awaiting_info";
   report.internalNotes.push({
     note: `Info requested: ${String(note).trim()}`,
@@ -1222,6 +1796,8 @@ export const getComplaintSettingsInternal = async () => {
     refundDualApprovalAbovePaise: refundPolicy.REFUND_DUAL_APPROVAL_ABOVE_PAISE,
     complaintHoldMaxHours: refundPolicy.COMPLAINT_HOLD_MAX_HOURS,
     slaHours: timings.slaHours,
+    slaHoursBySeverity: timings.bySeverity,
+    slaHoursByCategory: timings.byCategory,
     techResponseHours: timings.techResponseHours,
     strikeWindowDays: strikeConfig.windowDays,
     strikeThreshold: strikeConfig.threshold,
@@ -1235,6 +1811,34 @@ export const updateComplaintSettingsInternal = async (updates = {}, adminUser = 
       GlobalSetting.findOneAndUpdate(
         { key: "complaint.slaHours" },
         { $set: { value: Math.max(1, Number(updates.slaHours)), updatedBy: adminUser?.userId || null } },
+        { upsert: true }
+      )
+    );
+  }
+  if (updates.slaHoursBySeverity != null && typeof updates.slaHoursBySeverity === "object") {
+    ops.push(
+      GlobalSetting.findOneAndUpdate(
+        { key: "complaint.slaHoursBySeverity" },
+        {
+          $set: {
+            value: updates.slaHoursBySeverity,
+            updatedBy: adminUser?.userId || null,
+          },
+        },
+        { upsert: true }
+      )
+    );
+  }
+  if (updates.slaHoursByCategory != null && typeof updates.slaHoursByCategory === "object") {
+    ops.push(
+      GlobalSetting.findOneAndUpdate(
+        { key: "complaint.slaHoursByCategory" },
+        {
+          $set: {
+            value: updates.slaHoursByCategory,
+            updatedBy: adminUser?.userId || null,
+          },
+        },
         { upsert: true }
       )
     );
@@ -1289,52 +1893,112 @@ export const updateComplaintSettingsInternal = async (updates = {}, adminUser = 
 };
 
 export const getComplaintAnalyticsInternal = async () => {
-  const [byStatus, byCategory, slaStats, financials, topTechnicians] = await Promise.all([
-    Report.aggregate([{ $group: { _id: "$status", count: { $sum: 1 } } }]),
-    Report.aggregate([{ $group: { _id: "$category", count: { $sum: 1 } } }]),
-    Report.aggregate([
-      {
-        $group: {
-          _id: null,
-          total: { $sum: 1 },
-          breached: { $sum: { $cond: ["$slaBreached", 1, 0] } },
-          avgResolutionMs: {
-            $avg: {
-              $cond: [
-                { $and: [{ $ne: ["$reviewedAt", null] }, { $ne: ["$createdAt", null] }] },
-                { $subtract: ["$reviewedAt", "$createdAt"] },
-                null,
-              ],
+  const now = new Date();
+  const [byStatus, byCategory, slaStats, financials, topTechnicians, bySeverity, overdueStats] =
+    await Promise.all([
+      Report.aggregate([{ $group: { _id: "$status", count: { $sum: 1 } } }]),
+      Report.aggregate([{ $group: { _id: "$category", count: { $sum: 1 } } }]),
+      Report.aggregate([
+        {
+          $group: {
+            _id: null,
+            total: { $sum: 1 },
+            breached: { $sum: { $cond: ["$slaBreached", 1, 0] } },
+            ownerEscalated: {
+              $sum: {
+                $cond: [{ $ne: [{ $ifNull: ["$slaOwnerEscalatedAt", null] }, null] }, 1, 0],
+              },
+            },
+            avgResolutionMs: {
+              $avg: {
+                $cond: [
+                  {
+                    $and: [
+                      { $ne: [{ $ifNull: ["$resolvedAt", "$reviewedAt"] }, null] },
+                      { $ne: ["$createdAt", null] },
+                    ],
+                  },
+                  { $subtract: [{ $ifNull: ["$resolvedAt", "$reviewedAt"] }, "$createdAt"] },
+                  null,
+                ],
+              },
+            },
+            avgInvestigationMs: {
+              $avg: {
+                $cond: [
+                  {
+                    $and: [
+                      { $ne: ["$firstResponseAt", null] },
+                      { $ne: ["$createdAt", null] },
+                    ],
+                  },
+                  { $subtract: ["$firstResponseAt", "$createdAt"] },
+                  null,
+                ],
+              },
             },
           },
         },
-      },
-    ]),
-    Report.aggregate([
-      {
-        $group: {
-          _id: null,
-          totalRefundedPaise: { $sum: { $ifNull: ["$refundAmountPaise", 0] } },
-          totalPenaltiesAppliedPaise: { $sum: { $ifNull: ["$penaltyAppliedPaise", 0] } },
+      ]),
+      Report.aggregate([
+        {
+          $group: {
+            _id: null,
+            totalRefundedPaise: { $sum: { $ifNull: ["$refundAmountPaise", 0] } },
+            totalPenaltiesAppliedPaise: { $sum: { $ifNull: ["$penaltyAppliedPaise", 0] } },
+          },
         },
-      },
-    ]),
-    Report.aggregate([
-      { $match: { technicianId: { $ne: null } } },
-      { $group: { _id: "$technicianId", complaints: { $sum: 1 } } },
-      { $sort: { complaints: -1 } },
-      { $limit: 10 },
-    ]),
-  ]);
+      ]),
+      Report.aggregate([
+        { $match: { technicianId: { $ne: null } } },
+        { $group: { _id: "$technicianId", complaints: { $sum: 1 } } },
+        { $sort: { complaints: -1 } },
+        { $limit: 10 },
+      ]),
+      Report.aggregate([
+        {
+          $group: {
+            _id: { $ifNull: ["$slaSeverity", "normal"] },
+            count: { $sum: 1 },
+            breached: { $sum: { $cond: ["$slaBreached", 1, 0] } },
+          },
+        },
+        { $sort: { _id: 1 } },
+      ]),
+      Report.aggregate([
+        {
+          $match: {
+            status: { $in: ["open", "under_review"] },
+            slaDeadline: { $lte: now },
+          },
+        },
+        { $group: { _id: null, count: { $sum: 1 } } },
+      ]),
+    ]);
 
-  const sla = slaStats[0] || { total: 0, breached: 0, avgResolutionMs: 0 };
+  const sla = slaStats[0] || {
+    total: 0,
+    breached: 0,
+    ownerEscalated: 0,
+    avgResolutionMs: 0,
+    avgInvestigationMs: 0,
+  };
   const fin = financials[0] || { totalRefundedPaise: 0, totalPenaltiesAppliedPaise: 0 };
   return {
     byStatus,
     byCategory,
+    bySeverity,
     totalComplaints: sla.total || 0,
     slaBreachRatePct: sla.total ? Math.round((sla.breached / sla.total) * 10000) / 100 : 0,
-    avgResolutionHours: sla.avgResolutionMs ? Math.round((sla.avgResolutionMs / 36e5) * 100) / 100 : 0,
+    slaBreachCount: sla.breached || 0,
+    ownerEscalatedComplaints: sla.ownerEscalated || 0,
+    overdueComplaints: overdueStats[0]?.count || 0,
+    avgInvestigationHours: sla.avgInvestigationMs
+      ? Math.round((sla.avgInvestigationMs / 36e5) * 100) / 100
+      : 0,
+    avgResolutionHours: sla.avgResolutionMs
+      ? Math.round((sla.avgResolutionMs / 36e5) * 100) / 100
+      : 0,
     totalRefundedPaise: fin.totalRefundedPaise || 0,
     totalPenaltiesAppliedPaise: fin.totalPenaltiesAppliedPaise || 0,
     topComplainedTechnicians: topTechnicians,
@@ -1454,6 +2118,10 @@ export const technicianRespondToComplaintInternal = async ({ technicianProfileId
   }
 
   broadcastAdminUnreadCounts(getIo());
+  emitAdminDashboardEvent(SOCKET_EVENTS.COMPLAINT_UPDATED, {
+    reportId: String(report._id),
+    status: report.status,
+  });
 
   return report;
 };

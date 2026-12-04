@@ -33,6 +33,26 @@ import {
 } from "../Services/zoneWriteService.js";
 import { writeAuditLog } from "../Utils/audit.js";
 import { ensureApprovedDistrictZones, grantZoneToDistrictTechnicians } from "../Services/technicianDistrictService.js";
+import {
+  assertDistrictInScope,
+  assertTechnicianInAdminDistrict,
+  buildTechnicianDistrictFilter,
+  getAssignedDistrictObjectIds,
+  isOwnerActor,
+  resolveScopedDistrictIds,
+  shouldEnforceDistrictScope,
+} from "../Utils/districtScope.js";
+
+const respondGeofenceError = (res, error) => {
+  if (error?.statusCode) {
+    return res.status(error.statusCode).json({
+      success: false,
+      code: error.code,
+      message: error.message,
+    });
+  }
+  return internalError(res, error);
+};
 import { assertTechnicianActivationPrerequisites } from "../Services/technicianApprovalService.js";
 
 /* =========================================================================
@@ -111,7 +131,7 @@ export const createDistrict = async (req, res) => {
       result: district,
     });
   } catch (error) {
-    return internalError(res, error);
+    return respondGeofenceError(res, error);
   }
 };
 
@@ -123,6 +143,7 @@ export const updateDistrict = async (req, res) => {
     if (!isValidObjectId(id)) {
       return res.status(400).json({ success: false, message: "Invalid district id", code: "INVALID_ID" });
     }
+    assertDistrictInScope(req, id, "district");
     const district = await OperationalCity.findById(id);
     if (!district) return res.status(404).json({ success: false, message: "District not found" });
 
@@ -235,7 +256,7 @@ export const updateDistrict = async (req, res) => {
       result: district,
     });
   } catch (error) {
-    return internalError(res, error);
+    return respondGeofenceError(res, error);
   }
 };
 
@@ -255,6 +276,17 @@ export const listDistricts = async (req, res) => {
 
     if (status) query.status = status;
 
+    if (shouldEnforceDistrictScope(req)) {
+      if (!Array.isArray(req.user?.assignedDistricts) || req.user.assignedDistricts.length === 0) {
+        return res.status(200).json({
+          success: true,
+          result: [],
+          pagination: { total: 0, page: 1, limit: clampLimit(limit), pages: 0 },
+        });
+      }
+      query._id = { $in: getAssignedDistrictObjectIds(req) };
+    }
+
     const safePage = clampPage(page);
     const safeLimit = clampLimit(limit);
     const skip = (safePage - 1) * safeLimit;
@@ -269,7 +301,7 @@ export const listDistricts = async (req, res) => {
       pagination: { total, page: safePage, limit: safeLimit, pages: Math.ceil(total / safeLimit) },
     });
   } catch (error) {
-    return internalError(res, error);
+    return respondGeofenceError(res, error);
   }
 };
 
@@ -283,6 +315,9 @@ export const createCityZone = async (req, res) => {
     // (zoneName/state) payloads so older admin UIs keep working.
     const { operationalCityId, districtId } = req.body;
     const parentId = operationalCityId || districtId;
+    if (parentId && isValidObjectId(parentId)) {
+      assertDistrictInScope(req, parentId, "district");
+    }
     const zoneName = req.body.name || req.body.zoneName;
     const zoneCode = req.body.zoneCode || req.body.code;
     const {
@@ -418,7 +453,7 @@ export const createCityZone = async (req, res) => {
       },
     });
   } catch (error) {
-    return internalError(res, error);
+    return respondGeofenceError(res, error);
   }
 };
 
@@ -427,18 +462,20 @@ export const listCityZones = async (req, res) => {
     const { districtId, operationalCityId, search } = req.query;
     const query = {};
     const parentFilter = districtId || operationalCityId;
-    if (parentFilter) {
-      if (!mongoose.Types.ObjectId.isValid(parentFilter)) {
-        return res.status(400).json({ success: false, message: "Invalid districtId" });
-      }
-      query.operationalCityId = parentFilter;
+    if (parentFilter && !mongoose.Types.ObjectId.isValid(parentFilter)) {
+      return res.status(400).json({ success: false, message: "Invalid districtId" });
+    }
+    const scopedDistrictIds = resolveScopedDistrictIds(req, parentFilter || null);
+    if (scopedDistrictIds) {
+      query.operationalCityId =
+        scopedDistrictIds.length === 1 ? scopedDistrictIds[0] : { $in: scopedDistrictIds };
     }
     if (search) query.name = { $regex: containsRegex(search) };
 
     const zones = await CityZone.find(query).populate("operationalCityId", "name code state").sort({ name: 1 }).lean();
     return res.status(200).json({ success: true, result: zones });
   } catch (error) {
-    return internalError(res, error);
+    return respondGeofenceError(res, error);
   }
 };
 
@@ -461,6 +498,7 @@ export const grantDistrictPermission = async (req, res) => {
     if (!isValidObjectId(districtId)) {
       return res.status(400).json({ success: false, message: "Invalid districtId", code: "INVALID_ID" });
     }
+    assertDistrictInScope(req, districtId, "district");
 
     const { addDistrictPermission } = await import("../Services/technicianDistrictService.js");
     try {
@@ -508,7 +546,7 @@ export const grantDistrictPermission = async (req, res) => {
       },
     });
   } catch (error) {
-    return internalError(res, error);
+    return respondGeofenceError(res, error);
   }
 };
 
@@ -525,6 +563,7 @@ export const revokeDistrictPermission = async (req, res) => {
     if (!isValidObjectId(districtId)) {
       return res.status(400).json({ success: false, message: "Invalid districtId", code: "INVALID_ID" });
     }
+    assertDistrictInScope(req, districtId, "district");
 
     // B-13: delegate to the canonical service. Primary-district revocation
     // is now PROTECTED (400) instead of silently re-pointing primary.
@@ -567,7 +606,7 @@ export const revokeDistrictPermission = async (req, res) => {
       },
     });
   } catch (error) {
-    return internalError(res, error);
+    return respondGeofenceError(res, error);
   }
 };
 
@@ -592,6 +631,7 @@ export const getImpactAnalysis = async (req, res) => {
     let targetName = "";
 
     if (type === "district") {
+      assertDistrictInScope(req, id, "district");
       const district = await OperationalCity.findById(id);
       if (!district) return res.status(404).json({ success: false, message: "District not found" });
       targetName = district.name;
@@ -636,7 +676,7 @@ export const getImpactAnalysis = async (req, res) => {
       },
     });
   } catch (error) {
-    return internalError(res, error);
+    return respondGeofenceError(res, error);
   }
 };
 
@@ -646,7 +686,12 @@ export const getImpactAnalysis = async (req, res) => {
 
 export const getSpatialHierarchy = async (req, res) => {
   try {
-    const districts = await OperationalCity.find({ active: true }).lean();
+    const scopedDistrictIds = resolveScopedDistrictIds(req);
+    const districtFilter = { active: true };
+    if (scopedDistrictIds) {
+      districtFilter._id = { $in: scopedDistrictIds };
+    }
+    const districts = await OperationalCity.find(districtFilter).lean();
     const districtIds = districts.map((d) => d._id);
 
     const zones = await CityZone.find({ operationalCityId: { $in: districtIds } }).lean();
@@ -671,7 +716,7 @@ export const getSpatialHierarchy = async (req, res) => {
 
     return res.status(200).json({ success: true, result: tree });
   } catch (error) {
-    return internalError(res, error);
+    return respondGeofenceError(res, error);
   }
 };
 
@@ -681,6 +726,7 @@ export const getDistrictDashboardDetails = async (req, res) => {
     if (!isValidObjectId(id)) {
       return res.status(400).json({ success: false, message: "Invalid district id", code: "INVALID_ID" });
     }
+    assertDistrictInScope(req, id, "district");
     const district = await OperationalCity.findById(id).lean();
     if (!district) return res.status(404).json({ success: false, message: "District not found" });
 
@@ -691,6 +737,7 @@ export const getDistrictDashboardDetails = async (req, res) => {
       }),
       ServiceAvailability.countDocuments({ districtId: id, status: "ENABLED" }),
       ServiceBooking.countDocuments({
+        districtId: id,
         status: { $in: ["pending", "broadcasted", "accepted", "on_the_way", "reached", "in_progress"] },
       }),
     ]);
@@ -709,7 +756,7 @@ export const getDistrictDashboardDetails = async (req, res) => {
       },
     });
   } catch (error) {
-    return internalError(res, error);
+    return respondGeofenceError(res, error);
   }
 };
 
@@ -729,6 +776,7 @@ export const inspectJobLocation = async (req, res) => {
       .lean();
 
     if (!booking) return res.status(404).json({ success: false, message: "Booking not found" });
+    assertDistrictInScope(req, booking.districtId, "booking");
 
     const [jobLng, jobLat] = booking.location?.coordinates || [0, 0];
 
@@ -792,7 +840,7 @@ export const inspectJobLocation = async (req, res) => {
       },
     });
   } catch (error) {
-    return internalError(res, error);
+    return respondGeofenceError(res, error);
   }
 };
 
@@ -845,6 +893,7 @@ export const rollbackPolygonVersion = async (req, res) => {
     if (entityType === "CITY_ZONE") {
       const zoneDoc = await CityZone.findById(entityId).select("operationalCityId").lean();
       if (!zoneDoc) return res.status(404).json({ success: false, message: "City zone not found." });
+      assertDistrictInScope(req, zoneDoc.operationalCityId, "zone");
       rollbackDistrictId = zoneDoc.operationalCityId;
       const placement = await assertZonePlacement({
         sanitizedPolygon: restored.sanitizedPolygon,
@@ -858,6 +907,7 @@ export const rollbackPolygonVersion = async (req, res) => {
         });
       }
     } else {
+      assertDistrictInScope(req, entityId, "district");
       const districtDoc = await OperationalCity.findById(entityId).select("version").lean();
       if (!districtDoc) return res.status(404).json({ success: false, message: "District not found." });
       // Optimistic concurrency: live version must match the caller's base.
@@ -946,7 +996,7 @@ export const rollbackPolygonVersion = async (req, res) => {
     if (error?.statusCode) {
       return res.status(error.statusCode).json({ success: false, message: error.message, code: error.code });
     }
-    return internalError(res, error);
+    return respondGeofenceError(res, error);
   }
 };
 
@@ -1035,13 +1085,18 @@ export const validatePolygonPreview = async (req, res) => {
 
     return res.status(200).json({ success: true, result });
   } catch (error) {
-    return internalError(res, error);
+    return respondGeofenceError(res, error);
   }
 };
 
 export const getZoneHealthDashboard = async (req, res) => {
   try {
     const cutoffStale = new Date(Date.now() - STALENESS_SECONDS * 1000); // Dynamic GPS freshness gate
+    const scopedDistrictIds = resolveScopedDistrictIds(req);
+    const districtMatch = scopedDistrictIds ? { _id: { $in: scopedDistrictIds } } : {};
+    const techScopeMatch = scopedDistrictIds ? await buildTechnicianDistrictFilter(scopedDistrictIds) : null;
+    const bookingScopeMatch = scopedDistrictIds ? { districtId: { $in: scopedDistrictIds } } : {};
+    const availScopeMatch = scopedDistrictIds ? { districtId: { $in: scopedDistrictIds } } : {};
 
     const [
       activeDistricts,
@@ -1054,16 +1109,17 @@ export const getZoneHealthDashboard = async (req, res) => {
       techByDistrictAgg,
       activeBookingsAgg,
     ] = await Promise.all([
-      OperationalCity.countDocuments({ status: "ACTIVE" }),
-      OperationalCity.countDocuments({ status: "INACTIVE" }),
-      OperationalCity.countDocuments({ status: "INVALID" }),
+      OperationalCity.countDocuments({ ...districtMatch, status: "ACTIVE" }),
+      OperationalCity.countDocuments({ ...districtMatch, status: "INACTIVE" }),
+      OperationalCity.countDocuments({ ...districtMatch, status: "INVALID" }),
       TechnicianProfile.countDocuments({
+        ...(techScopeMatch || {}),
         "availability.isOnline": true,
         $or: [{ locationUpdatedAt: { $lt: cutoffStale } }, { locationUpdatedAt: null }],
       }),
       Service.countDocuments({ isActive: true }),
-      ServiceAvailability.countDocuments({ status: "DISABLED" }),
-      OperationalCity.find({})
+      ServiceAvailability.countDocuments({ ...availScopeMatch, status: "DISABLED" }),
+      OperationalCity.find(districtMatch)
         .select("_id name districtName status city state")
         .sort({ name: 1 })
         .limit(100)
@@ -1071,6 +1127,7 @@ export const getZoneHealthDashboard = async (req, res) => {
       TechnicianProfile.aggregate([
         { $match: { workStatus: { $in: ["approved", "trained"] } } },
         { $unwind: { path: "$enabledDistrictIds", preserveNullAndEmptyArrays: false } },
+        ...(scopedDistrictIds ? [{ $match: { enabledDistrictIds: { $in: scopedDistrictIds } } }] : []),
         {
           $group: {
             _id: "$enabledDistrictIds",
@@ -1100,6 +1157,7 @@ export const getZoneHealthDashboard = async (req, res) => {
       ServiceBooking.aggregate([
         {
           $match: {
+            ...bookingScopeMatch,
             isArchived: { $ne: true },
             status: { $in: ["pending", "broadcasted", "accepted", "on_the_way", "reached", "in_progress"] },
           },
@@ -1188,7 +1246,7 @@ export const getZoneHealthDashboard = async (req, res) => {
       },
     });
   } catch (error) {
-    return internalError(res, error);
+    return respondGeofenceError(res, error);
   }
 };
 
@@ -1304,6 +1362,11 @@ export const listAdminTechnicians = async (req, res) => {
     const freshCutoff = new Date(now - STALENESS_SECONDS * 1000);
     const fresh30Cutoff = new Date(now - 30 * 1000);
     const andClauses = [];
+    const scopedDistrictIds = resolveScopedDistrictIds(req);
+    if (scopedDistrictIds) {
+      const scopeFilter = await buildTechnicianDistrictFilter(scopedDistrictIds);
+      if (scopeFilter) andClauses.push(scopeFilter);
+    }
     if (gpsStatus && gpsStatus !== "All") {
       if (gpsStatus === "GPS Fresh") andClauses.push({ locationUpdatedAt: { $gte: freshCutoff } });
       else if (gpsStatus === "GPS Stale") {
@@ -1490,7 +1553,7 @@ export const listAdminTechnicians = async (req, res) => {
       },
     });
   } catch (error) {
-    return internalError(res, error);
+    return respondGeofenceError(res, error);
   }
 };
 
@@ -1518,6 +1581,7 @@ export const getAdminTechnicianDetails = async (req, res) => {
     ]);
 
     if (!tech) return res.status(404).json({ success: false, message: "Technician not found" });
+    await assertTechnicianInAdminDistrict(req, tech);
 
     const lastUpdate = tech.locationUpdatedAt ? new Date(tech.locationUpdatedAt).getTime() : 0;
     const ageSeconds = lastUpdate > 0 ? Math.floor((Date.now() - lastUpdate) / 1000) : 9999;
@@ -1562,7 +1626,7 @@ export const getAdminTechnicianDetails = async (req, res) => {
       },
     });
   } catch (error) {
-    return internalError(res, error);
+    return respondGeofenceError(res, error);
   }
 };
 
@@ -1576,6 +1640,7 @@ export const updateTechnicianVerification = async (req, res) => {
     }
     const tech = await TechnicianProfile.findById(id);
     if (!tech) return res.status(404).json({ success: false, message: "Technician profile not found" });
+    await assertTechnicianInAdminDistrict(req, tech);
 
     if (action === "APPROVE" || action === "REACTIVATE") {
       try {
@@ -1669,7 +1734,7 @@ export const updateTechnicianVerification = async (req, res) => {
       result: { workStatus: tech.workStatus, reason },
     });
   } catch (error) {
-    return internalError(res, error);
+    return respondGeofenceError(res, error);
   }
 };
 
@@ -1687,6 +1752,7 @@ export const getJobBroadcastAudit = async (req, res) => {
       })
       .lean();
     if (!booking) return res.status(404).json({ success: false, message: "Booking not found" });
+    assertDistrictInScope(req, booking.districtId, "booking");
 
     const [broadcasts, offers, outboxRows, auditLogs] = await Promise.all([
       JobBroadcast.find({ bookingId })
@@ -1863,7 +1929,7 @@ export const getJobBroadcastAudit = async (req, res) => {
       },
     });
   } catch (error) {
-    return internalError(res, error);
+    return respondGeofenceError(res, error);
   }
 };
 

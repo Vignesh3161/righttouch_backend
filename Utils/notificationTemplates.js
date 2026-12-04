@@ -22,10 +22,22 @@ const TEMPLATES = {
       body: `Booking ${bookingCode || ""} (${serviceName || "Service"}) missed its ${scheduledTime || "scheduled"} start window with no technician assigned. Open Scheduling Ops to assign, reschedule, or cancel.`.trim(),
     }),
   },
+  SCHEDULED_POOL_JOB_AVAILABLE: {
+    en: ({ bookingCode, serviceName, scheduledTime, slotLabel, earnings } = {}) => ({
+      title: "📋 New Scheduled Job Available",
+      body: `${serviceName || "Service"} on ${scheduledTime || slotLabel || "your schedule"}${bookingCode ? ` (${bookingCode})` : ""} is available to claim${earnings ? ` — earn ₹${earnings}` : ""}.`.trim(),
+    }),
+  },
   BOOKING_OVERDUE_RESCHEDULE_OFFER: {
     en: ({ bookingCode, serviceName } = {}) => ({
       title: "⏰ Need to Reschedule Your Booking?",
       body: `No technician could reach ${serviceName || "your service"} (${bookingCode || ""}) on time. We are working on it—you can reschedule to a new time slot anytime in the app.`.trim(),
+    }),
+  },
+  COMPLAINT_REOPENED: {
+    en: ({ reportId } = {}) => ({
+      title: "Complaint Reopened",
+      body: `Complaint #${reportId || ""} has been reopened for further review.`.trim(),
     }),
   },
   COMPLAINT_SLA_BREACH: {

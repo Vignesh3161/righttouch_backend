@@ -21,6 +21,26 @@ import {
 import { checkTechnicianActivation } from "../Utils/technicianActivation.js";
 import { ensureTechnician } from "../Utils/ensureTechnician.js";
 import { writeAuditLog } from "../Utils/audit.js";
+import mongoose from "mongoose";
+import ServiceBooking from "../Schemas/ServiceBooking.js";
+import {
+  assertDistrictInScope,
+  resolveScopedDistrictIds,
+  shouldEnforceDistrictScope,
+} from "../Utils/districtScope.js";
+
+const assertBookingInAdminDistrict = async (req, bookingId) => {
+  if (!shouldEnforceDistrictScope(req)) return;
+  if (!mongoose.Types.ObjectId.isValid(bookingId)) return;
+  const booking = await ServiceBooking.findById(bookingId).select("districtId").lean();
+  if (!booking) {
+    const err = new Error("Booking not found");
+    err.statusCode = 404;
+    err.code = "BOOKING_NOT_FOUND";
+    throw err;
+  }
+  assertDistrictInScope(req, booking.districtId, "booking");
+};
 
 const sendError = (res, error, fallback = "Scheduled pool request failed") => {
   const statusCode = error?.statusCode || 500;
@@ -196,11 +216,16 @@ export const adminUpdateScheduledPoolConfig = async (req, res) => {
 
 export const adminListScheduledPool = async (req, res) => {
   try {
+    const scopedDistrictIds = resolveScopedDistrictIds(
+      req,
+      req.query.districtId && req.query.districtId !== "ALL" ? req.query.districtId : null
+    );
     const result = await listAdminScheduledPool({
       status: req.query.status,
       reviewStatus: req.query.reviewStatus,
       search: req.query.search,
       districtId: req.query.districtId,
+      scopedDistrictIds,
       page: req.query.page,
       limit: req.query.limit,
       from: req.query.from,
@@ -218,6 +243,7 @@ export const adminListScheduledPool = async (req, res) => {
 
 export const adminReviewScheduledPoolBooking = async (req, res) => {
   try {
+    await assertBookingInAdminDistrict(req, req.params.id);
     const booking = await reviewScheduledPoolBooking({
       bookingId: req.params.id,
       status: req.body?.status,
@@ -240,6 +266,7 @@ export const adminReviewScheduledPoolBooking = async (req, res) => {
 export const adminGetEligibleTechnicians = async (req, res) => {
   try {
     const { id } = req.params;
+    await assertBookingInAdminDistrict(req, id);
     const result = await getAdminEligibleTechniciansForBooking({ bookingId: id });
     return res.status(200).json({
       success: true,
@@ -254,6 +281,7 @@ export const adminGetEligibleTechnicians = async (req, res) => {
 export const adminAssignBooking = async (req, res) => {
   try {
     const { id } = req.params;
+    await assertBookingInAdminDistrict(req, id);
     const { technicianProfileId, reason } = req.body || {};
     if (!technicianProfileId) {
       return res.status(400).json({
@@ -284,7 +312,8 @@ export const adminAssignBooking = async (req, res) => {
 
 export const adminGetScheduledPoolMetrics = async (req, res) => {
   try {
-    const metrics = await getScheduledPoolMetrics();
+    const scopedDistrictIds = resolveScopedDistrictIds(req);
+    const metrics = await getScheduledPoolMetrics({ scopedDistrictIds });
     return res.status(200).json({
       success: true,
       message: "Scheduled pool metrics fetched",
@@ -298,6 +327,7 @@ export const adminGetScheduledPoolMetrics = async (req, res) => {
 export const adminNotifyPoolBooking = async (req, res) => {
   try {
     const { id } = req.params;
+    await assertBookingInAdminDistrict(req, id);
     const outcome = await adminNotifyScheduledPoolBooking({
       bookingId: id,
       adminUser: req.user,
@@ -316,6 +346,7 @@ export const adminNotifyPoolBooking = async (req, res) => {
 export const adminReassignBooking = async (req, res) => {
   try {
     const { id } = req.params;
+    await assertBookingInAdminDistrict(req, id);
     const { toTechnicianId, reason } = req.body || {};
     if (!toTechnicianId) {
       return res.status(400).json({
@@ -347,6 +378,7 @@ export const adminReassignBooking = async (req, res) => {
 export const adminReopenBooking = async (req, res) => {
   try {
     const { id } = req.params;
+    await assertBookingInAdminDistrict(req, id);
     const booking = await adminReopenScheduledPoolBooking({
       bookingId: id,
       adminUser: req.user,

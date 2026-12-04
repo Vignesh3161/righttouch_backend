@@ -1,5 +1,10 @@
 import express from "express";
-import { Auth, authorizeRoles } from "../Middleware/Auth.js";
+import {
+  Auth,
+  authorizeRoles,
+  requireAnyScreenPermission,
+  requireScreenPermission,
+} from "../Middleware/Auth.js";
 import isTechnician from "../Middleware/isTechnician.js";
 import { upload, kycUpload } from "../Utils/bunnyUpload.js";
 import {
@@ -149,21 +154,57 @@ router.put("/location", Auth, isTechnician, locationLimiter, updateTechnicianLoc
 router.put("/fcm-token", Auth, isTechnician, registerTechnicianFcmToken);
 router.get("/service-base-location/me", Auth, isTechnician, getTechnicianServiceBaseLocation);
 router.put("/service-base-location/me", Auth, isTechnician, updateMyServiceBaseLocation);
-router.get("/admin/service-base-location/missing", Auth, authorizeRoles("Admin", "Owner"), listTechniciansMissingServiceBaseLocation);
-router.get("/admin/technicians/:technicianId/service-base-location", Auth, authorizeRoles("Admin", "Owner"), getTechnicianServiceBaseLocation);
-router.put("/admin/technicians/:technicianId/service-base-location", Auth, authorizeRoles("Admin", "Owner"), updateTechnicianServiceBaseLocation);
+router.get(
+  "/admin/service-base-location/missing",
+  Auth,
+  authorizeRoles("Admin", "Owner"),
+  requireAnyScreenPermission([["technicians", "view"], ["scheduling", "view"]]),
+  listTechniciansMissingServiceBaseLocation
+);
+router.get(
+  "/admin/technicians/:technicianId/service-base-location",
+  Auth,
+  authorizeRoles("Admin", "Owner"),
+  requireAnyScreenPermission([["technicians", "view"], ["scheduling", "view"]]),
+  getTechnicianServiceBaseLocation
+);
+router.put(
+  "/admin/technicians/:technicianId/service-base-location",
+  Auth,
+  authorizeRoles("Admin", "Owner"),
+  requireAnyScreenPermission([["technicians", "manage_base_location"], ["scheduling", "assign_dispatch"]]),
+  updateTechnicianServiceBaseLocation
+);
 router.post("/technicianData", Auth, createTechnician);
 // C3: privileged technician PII listing — Admin/Owner only. Detail endpoint
 // keeps Auth and enforces self-or-privileged inside the controller.
-router.get("/technicianAll", Auth, authorizeRoles("Admin", "Owner"), getAllTechnicians);
+router.get(
+  "/technicianAll",
+  Auth,
+  authorizeRoles("Admin", "Owner"),
+  requireAnyScreenPermission([["technicians", "view"], ["scheduling", "view"], ["city_zones", "view"]]),
+  getAllTechnicians
+);
 router.get("/technicianById/:id", Auth, getTechnicianById);
 router.get("/technician/me", Auth, getMyTechnician);
 router.put("/updateTechnician", Auth, updateTechnician);
 router.get("/technician/skills", Auth, isTechnician, getTechnicianSkills);
 router.put("/technician/skills/add", Auth, isTechnician, addTechnicianSkills);
 router.put("/technician/skills/remove", Auth, isTechnician, removeTechnicianSkills);
-router.put("/technician/status", Auth, authorizeRoles("Owner"), updateTechnicianStatus);
-router.put("/:technicianId/training", Auth, authorizeRoles("Admin", "Owner"), updateTechnicianTraining);
+router.put(
+  "/technician/status",
+  Auth,
+  authorizeRoles("Admin", "Owner"),
+  requireScreenPermission("technicians", "manage_work_status"),
+  updateTechnicianStatus
+);
+router.put(
+  "/:technicianId/training",
+  Auth,
+  authorizeRoles("Admin", "Owner"),
+  requireScreenPermission("technicians", "manage_training"),
+  updateTechnicianTraining
+);
 router.post("/technician/profile-image", Auth, isTechnician, upload.single("profileImage"), uploadProfileImage);
 router.delete("/technicianDelete/:id", Auth, authorizeRoles("Owner", "Technician"), deleteTechnician);
 
@@ -206,16 +247,16 @@ router.post(
 router.get("/kyc/me", Auth, isTechnician, getMyTechnicianKyc);
 router.get("/technician/kyc/me", Auth, isTechnician, getMyTechnicianKyc);
 
-router.get("/kyc", Auth, authorizeRoles("Admin", "Owner"), getAllTechnicianKyc);
-router.get("/technician/kyc", Auth, authorizeRoles("Admin", "Owner"), getAllTechnicianKyc);
+router.get("/kyc", Auth, authorizeRoles("Admin", "Owner"), requireScreenPermission("technicians", "view"), getAllTechnicianKyc);
+router.get("/technician/kyc", Auth, authorizeRoles("Admin", "Owner"), requireScreenPermission("technicians", "view"), getAllTechnicianKyc);
 
 // 🔏 Full unmasked PII — audited access, Owner/Admin only. Define BEFORE
 // the generic /:technicianId route (explicit match wins by order).
-router.get("/kyc/:technicianId/full", Auth, authorizeRoles("Admin", "Owner"), getTechnicianKycFull);
-router.get("/technician/kyc/:technicianId/full", Auth, authorizeRoles("Admin", "Owner"), getTechnicianKycFull);
+router.get("/kyc/:technicianId/full", Auth, authorizeRoles("Admin", "Owner"), requireScreenPermission("technicians", "view"), getTechnicianKycFull);
+router.get("/technician/kyc/:technicianId/full", Auth, authorizeRoles("Admin", "Owner"), requireScreenPermission("technicians", "view"), getTechnicianKycFull);
 
-router.get("/kyc/:technicianId", Auth, authorizeRoles("Admin", "Owner", "Technician"), getTechnicianKyc);
-router.get("/technician/kyc/:technicianId", Auth, authorizeRoles("Admin", "Owner", "Technician"), getTechnicianKyc);
+router.get("/kyc/:technicianId", Auth, authorizeRoles("Admin", "Owner", "Technician"), requireScreenPermission("technicians", "view"), getTechnicianKyc);
+router.get("/technician/kyc/:technicianId", Auth, authorizeRoles("Admin", "Owner", "Technician"), requireScreenPermission("technicians", "view"), getTechnicianKyc);
 
 // 🔒 Rate-limited admin decisions — every approval/rejection is audited
 const kycAdminLimiter = rateLimit({
@@ -230,23 +271,23 @@ const kycAdminLimiter = rateLimit({
   legacyHeaders: false,
 });
 
-router.put("/kyc/verify", Auth, authorizeRoles("Admin", "Owner"), kycAdminLimiter, verifyTechnicianKyc);
-router.put("/technician/kyc/verify", Auth, authorizeRoles("Admin", "Owner"), kycAdminLimiter, verifyTechnicianKyc);
+router.put("/kyc/verify", Auth, authorizeRoles("Admin", "Owner"), requireScreenPermission("technicians", "verify_kyc"), kycAdminLimiter, verifyTechnicianKyc);
+router.put("/technician/kyc/verify", Auth, authorizeRoles("Admin", "Owner"), requireScreenPermission("technicians", "verify_kyc"), kycAdminLimiter, verifyTechnicianKyc);
 
-router.put("/kyc/bank/verify", Auth, authorizeRoles("Admin", "Owner"), kycAdminLimiter, verifyBankDetails);
-router.put("/technician/kyc/bank/verify", Auth, authorizeRoles("Admin", "Owner"), kycAdminLimiter, verifyBankDetails);
+router.put("/kyc/bank/verify", Auth, authorizeRoles("Admin", "Owner"), requireScreenPermission("technicians", "verify_kyc"), kycAdminLimiter, verifyBankDetails);
+router.put("/technician/kyc/bank/verify", Auth, authorizeRoles("Admin", "Owner"), requireScreenPermission("technicians", "verify_kyc"), kycAdminLimiter, verifyBankDetails);
 
-router.delete("/deletekyc/:technicianId", Auth, authorizeRoles("Admin", "Owner"), deleteTechnicianKyc);
-router.delete("/technician/deletekyc/:technicianId", Auth, authorizeRoles("Admin", "Owner"), deleteTechnicianKyc);
+router.delete("/deletekyc/:technicianId", Auth, authorizeRoles("Owner"), deleteTechnicianKyc);
+router.delete("/technician/deletekyc/:technicianId", Auth, authorizeRoles("Owner"), deleteTechnicianKyc);
 
-router.get("/kyc/orphaned/list", Auth, authorizeRoles("Admin", "Owner"), getOrphanedKyc);
-router.get("/technician/kyc/orphaned/list", Auth, authorizeRoles("Admin", "Owner"), getOrphanedKyc);
+router.get("/kyc/orphaned/list", Auth, authorizeRoles("Owner"), getOrphanedKyc);
+router.get("/technician/kyc/orphaned/list", Auth, authorizeRoles("Owner"), getOrphanedKyc);
 
-router.delete("/kyc/orphaned/cleanup/all", Auth, authorizeRoles("Admin", "Owner"), deleteAllOrphanedKyc);
-router.delete("/technician/kyc/orphaned/cleanup/all", Auth, authorizeRoles("Admin", "Owner"), deleteAllOrphanedKyc);
+router.delete("/kyc/orphaned/cleanup/all", Auth, authorizeRoles("Owner"), deleteAllOrphanedKyc);
+router.delete("/technician/kyc/orphaned/cleanup/all", Auth, authorizeRoles("Owner"), deleteAllOrphanedKyc);
 
-router.delete("/kyc/orphaned/:kycId", Auth, authorizeRoles("Admin", "Owner"), deleteOrphanedKyc);
-router.delete("/technician/kyc/orphaned/:kycId", Auth, authorizeRoles("Admin", "Owner"), deleteOrphanedKyc);
+router.delete("/kyc/orphaned/:kycId", Auth, authorizeRoles("Owner"), deleteOrphanedKyc);
+router.delete("/technician/kyc/orphaned/:kycId", Auth, authorizeRoles("Owner"), deleteOrphanedKyc);
 
 /* ================= JOB BROADCAST ================= */
 

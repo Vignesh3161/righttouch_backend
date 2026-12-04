@@ -65,6 +65,7 @@ import adminServiceRoutes from "./Routes/adminServiceRoutes.js";
 import adminZoneGeofenceRoutes from "./Routes/adminZoneGeofenceRoutes.js";
 import adminRefundsRoutes from "./Routes/adminRefunds.js";
 import adminScheduledPoolRoutes from "./Routes/adminScheduledPool.js";
+import cancellationRoutes from "./Routes/cancellationRoutes.js";
 import adminQuotationRoutes from "./Routes/adminQuotationRoutes.js";
 import telephonyRoutes from "./Routes/telephony.js";
 
@@ -760,6 +761,7 @@ App.use("/api/admin", adminZoneRoutes);
 App.use("/api/admin", adminFinanceRoutes);
 App.use("/api/admin", adminRefundsRoutes);
 App.use("/api/admin/scheduled-pool", adminScheduledPoolRoutes);
+App.use("/api/admin", cancellationRoutes);
 App.use("/api/admin", adminQuotationRoutes);
 App.use("/api/admin", adminProductDashboardRoutes);
 App.use("/api/admin", adminServiceAvailabilityRoutes);

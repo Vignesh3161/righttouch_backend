@@ -31,8 +31,8 @@ router.post("/zones", requireScreenPermission("city_zones", "manage_zones"), cre
 // Update zone
 router.put("/zones/:id", requireScreenPermission("city_zones", "manage_zones"), updateCityZone);
 
-// Delete zone
-router.delete("/zones/:id", requireScreenPermission("city_zones", "manage_zones"), deleteCityZone);
+// Delete zone — destructive deletes stay Owner-only
+router.delete("/zones/:id", authorizeRoles("Owner"), deleteCityZone);
 
 /* ================= ZONE-SERVICE MAPPINGS (Admin/Owner) ================= */
 
@@ -42,8 +42,8 @@ router.get("/zone-mappings", requireScreenPermission("city_zones", "view"), list
 // Create/upsert mappings (bulk)
 router.post("/zone-mappings", requireScreenPermission("city_zones", "manage_service_availability"), createZoneServiceMappings);
 
-// Delete a single mapping
-router.delete("/zone-mappings/:zoneId/:serviceId", requireScreenPermission("city_zones", "manage_service_availability"), deleteZoneServiceMapping);
+// Delete a single mapping — destructive deletes stay Owner-only
+router.delete("/zone-mappings/:zoneId/:serviceId", authorizeRoles("Owner"), deleteZoneServiceMapping);
 
 // Bulk toggle all services in a zone
 router.put("/zones/:zoneId/services/toggle", requireScreenPermission("city_zones", "manage_service_availability"), toggleZoneServices);

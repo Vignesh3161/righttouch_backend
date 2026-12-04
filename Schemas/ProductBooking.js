@@ -75,6 +75,22 @@ const ProductBookingSchema = new mongoose.Schema(
       },
     },
 
+    // Operational district/zone resolved from delivery coordinates at
+    // quotation acceptance. Kept nullable for legacy rows and for addresses
+    // that could not be resolved; Admin access fails closed until resolved.
+    districtId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "OperationalCity",
+      default: null,
+      index: true,
+    },
+    cityZoneId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "CityZone",
+      default: null,
+      index: true,
+    },
+
     quantity: {
       type: Number,
       default: 1,

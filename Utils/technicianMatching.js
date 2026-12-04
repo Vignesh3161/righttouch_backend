@@ -19,6 +19,7 @@ import { resolveServiceAvailability } from "../Services/serviceAvailabilityServi
 import { evaluateTechnicianEligibility, getAllowedDistrictIds, getAllowedZoneIds, hasDistrictPermission, hasZonePermission, checkCurrentDistrictMatch, checkCurrentZoneMatch, calculateDistanceMeters, getEffectiveRadiusMeters, getTechnicianOrigin, MAX_PREFILTER_RADIUS_M } from "../Services/technicianEligibilityService.js";
 import { STALENESS_SECONDS, stalenessCutoff, getGpsState } from "./locationConfig.js";
 import { recordMetric, recordHistogram, METRIC_KEYS } from "./broadcastMetrics.js";
+import { notify } from "../Services/notificationService.js";
 import {
   buildDispatchOutboxOp,
   enqueueJobNewNotifications,
@@ -698,9 +699,13 @@ export const broadcastPendingJobsToTechnician = async (technicianProfileId, io, 
           }
         );
 
-        // B-19: coarse reject against the same effective radius the final
-        // gate enforces (not a hardcoded 10km).
-        if (distanceMeters == null || distanceMeters > techEffectiveRadiusM) {
+        // B-19: coarse reject instant jobs against the same effective radius the final
+        // gate enforces. Scheduled jobs rely on approved city/zone permissions rather
+        // than GPS radius.
+        if (
+          booking.bookingType !== "schedule" &&
+          (distanceMeters == null || distanceMeters > techEffectiveRadiusM)
+        ) {
           console.log(`🚫 Skipped job ${booking._id} for tech ${tech._id} — distance beyond effective radius (${Math.round(distanceMeters || 0)}m > ${techEffectiveRadiusM}m)`);
           continue;
         }
@@ -1004,11 +1009,15 @@ export const findEligibleTechniciansForService = async ({
     });
 
     if (hasCoords) {
-      candidates = candidates
-        .filter((candidate) =>
-          candidate.distanceMeters != null && candidate.distanceMeters <= MAX_PREFILTER_RADIUS_M
-        )
-        .sort((a, b) => a.distanceMeters - b.distanceMeters);
+      // Scheduled eligibility uses approved city/zone permissions rather than
+      // customer-to-technician GPS radius; keep all zone-permitted candidates
+      // and sort closer known origins first as a preference only.
+      candidates = candidates.sort((a, b) => {
+        if (a.distanceMeters == null && b.distanceMeters == null) return 0;
+        if (a.distanceMeters == null) return 1;
+        if (b.distanceMeters == null) return -1;
+        return a.distanceMeters - b.distanceMeters;
+      });
     }
 
     const verifiedIds = await filterByApprovedKyc(candidates.map((candidate) => candidate.id));
@@ -1114,6 +1123,86 @@ export const findEligibleTechniciansForService = async ({
 };
 
 /**
+ * Fan out a one-time "scheduled job available" notification to every eligible
+ * technician when a booking enters the pool. Idempotency is enforced per
+ * technician by notify(); poolNotifiedAt prevents repeat fan-outs from outbox
+ * replays and lease retries.
+ */
+const notifyScheduledPoolEntry = async ({ booking, io }) => {
+  const claimed = await ServiceBooking.findOneAndUpdate(
+    {
+      _id: booking._id,
+      "scheduledPool.enabled": true,
+      "scheduledPool.poolNotifiedAt": null,
+    },
+    { $set: { "scheduledPool.poolNotifiedAt": new Date() } },
+    { new: true, projection: { _id: 1 } }
+  ).lean();
+  if (!claimed) return;
+
+  const address = booking.addressSnapshot || {};
+  const service = await Service.findById(booking.serviceId).select("serviceName").lean();
+  const eligibleIds = await findEligibleTechniciansForService({
+    serviceId: booking.serviceId,
+    address,
+    bookingType: "schedule",
+    cityZoneId: booking.cityZoneId || null,
+    limit: SCHEDULED_CANDIDATE_CAP,
+  });
+
+  if (!eligibleIds.length) {
+    await ServiceBooking.updateOne(
+      { _id: booking._id, "scheduledPool.poolNotifiedAt": { $ne: null } },
+      { $set: { "scheduledPool.poolNotifiedAt": null } }
+    ).catch(() => {});
+    return;
+  }
+
+  const profiles = await TechnicianProfile.find({ _id: { $in: eligibleIds } })
+    .select("_id userId")
+    .lean();
+  const bookingCode = String(booking._id).slice(-6).toUpperCase();
+  const scheduledTime = [booking.scheduledDateLocal, booking.scheduledTimeLocal]
+    .filter(Boolean)
+    .join(" ");
+  const earnings = Number(booking.technicianAmount) > 0
+    ? Number(booking.technicianAmount).toFixed(0)
+    : null;
+
+  await mapWithConcurrency(profiles, 5, async (profile) => {
+    if (!profile.userId) return;
+    try {
+      await notify({
+        eventType: "SCHEDULED_POOL_JOB_AVAILABLE",
+        recipientId: profile.userId,
+        recipientType: "technician",
+        data: {
+          bookingId: String(booking._id),
+          bookingCode,
+          serviceName: service?.serviceName || "Service",
+          scheduledTime: scheduledTime || booking.slotLabel || "",
+          slotLabel: booking.slotLabel || null,
+          earnings,
+        },
+        source: { type: "booking", id: String(booking._id) },
+        correlationId: String(booking._id),
+        idempotencyKey: `scheduled_pool_available:${booking._id}:${profile._id}`,
+      });
+      if (io) {
+        emitJobsChanged(io, profile._id, {
+          action: "scheduled_pool_available",
+          bookingId: String(booking._id),
+        });
+      }
+    } catch (error) {
+      console.warn(
+        `[SCHEDULED_POOL_NOTIFY] technician=${profile._id} booking=${booking._id} failed: ${error.message}`
+      );
+    }
+  });
+};
+
+/**
  * Unifies the logic for matching and broadcasting a booking to technicians.
  * Used by both Booking Creation (single) and Checkout (cart).
  *
@@ -1185,6 +1274,9 @@ export const matchAndBroadcastBooking = async (bookingId, io, traceId) => {
     }
 
     if (booking.bookingType === "schedule" && booking.scheduledPool?.enabled === true) {
+      notifyScheduledPoolEntry({ booking, io }).catch((error) => {
+        console.warn(`[SCHEDULED_POOL_NOTIFY] booking=${bookingId} failed: ${error.message}`);
+      });
       return {
         success: true,
         count: 0,
@@ -1305,7 +1397,7 @@ export const matchAndBroadcastBooking = async (bookingId, io, traceId) => {
 
     await extendMatchLease("prefilter");
 
-    let technicianIds = eligibleTechnicians.map(t => t._id.toString());
+    let technicianIds = eligibleTechnicians.map((t) => (t?._id ?? t).toString());
 
     recordMetric(METRIC_KEYS.TECHS_FOUND, technicianIds.length);
 

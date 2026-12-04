@@ -690,6 +690,8 @@ export const notifyCustomerJobAccepted = async (io, customerProfileId, jobData) 
 
       // Legacy room support
       io.to(custRoom).emit(SOCKET_EVENTS.JOB_ACCEPTED_NOTIFY, notificationPayload);
+      // Admin dashboard live feed
+      io.to(SOCKET_ROOMS.ADMIN_DASHBOARD).emit(SOCKET_EVENTS.BOOKING_ACCEPTED, notificationPayload);
       console.log(`⚡ [BOOKING_ACCEPTED EMIT] Emitted to Customer ${customerProfileId} (rooms: ${userRoom}, ${custRoom})`);
     }
 

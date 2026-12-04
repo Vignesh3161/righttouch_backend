@@ -27,6 +27,7 @@ import {
 } from "./refundEngine.js";
 import { releaseExpiredHolds } from "./complaintFreeze.js";
 import { getRefundPolicy } from "./refundPolicy.js";
+import { recoverPendingCancellationSettlements } from "./cancellationSettlement.js";
 
 /**
  * ⏰ PAYMENT RECONCILIATION CRONS
@@ -862,6 +863,16 @@ export const initPaymentCrons = async () => {
         await classARefundScanner();
       } catch (err) {
         console.error("[ClassAScanner]", err.message);
+      }
+      try {
+        const recovered = await recoverPendingCancellationSettlements();
+        if (recovered.checked > 0) {
+          console.log(
+            `[CancellationRecovery] checked=${recovered.checked} recovered=${recovered.recovered} retryScheduled=${recovered.retryScheduled} failed=${recovered.failed}`
+          );
+        }
+      } catch (err) {
+        console.error("[CancellationRecovery]", err.message);
       }
     });
   });

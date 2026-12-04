@@ -13,6 +13,7 @@
     "audit:technician-coverage": "node scripts/auditTechnicianCoverage.js",
     "backfill:service-base-location": "node scripts/backfillServiceBaseLocation.js",
     "backfill:product-booking-keys": "node scripts/backfillProductBookingKeys.js",
+    "backfill:product-booking-districts": "node scripts/backfillProductBookingDistricts.js",
     "backfill:scheduled-slots": "node scripts/backfillScheduledSlots.js",
     "migrate:product-carts": "node scripts/migrateProductCartToQuoteRequests.js",
     "seed:detailed-catalog": "node scripts/seedDetailedCatalog.js",

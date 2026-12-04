@@ -4,8 +4,10 @@ import SlotHold from "../Schemas/SlotHold.js";
 import TechnicianSlot from "../Schemas/TechnicianSlot.js";
 import ServiceBooking from "../Schemas/ServiceBooking.js";
 import {
+  countEligibleTechniciansForArea,
   countEligibleTechniciansForSlot,
 } from "./slotAvailabilityService.js";
+import { getSlotConfig } from "../Utils/slotConfig.js";
 
 const keyPart = (value) => (value ? String(value) : "none");
 
@@ -95,36 +97,66 @@ const releaseOneConfirmed = async (key) => {
   );
 };
 
+const resolveCapacityValue = (value) => {
+  const number = Number(value);
+  return Number.isInteger(number) && number > 0 ? number : getSlotConfig().slotCapacity;
+};
+
 /**
  * Acquire both global and service-zone capacity counters for a scheduled
  * booking. Counters are approximate and are acquired outside the booking
  * transaction to avoid hot-document write conflicts. The TechnicianSlot
  * unique index remains the hard guard.
  *
- * @returns {{ ok: true, capacityKeys: string[], eligibleCount: number } | { ok: false, code: string }}
+ * Scheduled capacity is configured by Admin and does not depend on current
+ * technician supply. `checkTechnicianAvailability` is retained only for the
+ * legacy supply-gated mode and diagnostics.
+ *
+ * @returns {{ ok: true, capacityKeys: string[], capacity: number, eligibleCount: number|null } | { ok: false, code: string }}
  */
 export const acquireSlotCapacity = async ({
   slotKey,
   serviceId,
   districtId = null,
   cityZoneId = null,
-  latitude = null,
-  longitude = null,
+  capacity = null,
+  checkTechnicianAvailability = false,
 }) => {
-  const eligibleCount = await countEligibleTechniciansForSlot({
-    serviceId,
-    districtId,
-    cityZoneId,
-    latitude,
-    longitude,
-  });
-  if (eligibleCount <= 0) {
-    return { ok: false, code: "NO_ELIGIBLE_TECHNICIAN", eligibleCount: 0 };
+  const keyDefs = buildCapacityKeys({ slotKey, serviceId, districtId, cityZoneId });
+  let configuredCapacity = resolveCapacityValue(capacity);
+  let eligibleCount = null;
+  let areaEligibleCount = null;
+  let capacitySource = "configured";
+
+  if (checkTechnicianAvailability) {
+    capacitySource = "technician_supply";
+    [eligibleCount, areaEligibleCount] = await Promise.all([
+      countEligibleTechniciansForSlot({
+        serviceId,
+        districtId,
+        cityZoneId,
+      }),
+      countEligibleTechniciansForArea({
+        districtId,
+        cityZoneId,
+      }),
+    ]);
+    if (eligibleCount <= 0) {
+      return { ok: false, code: "NO_ELIGIBLE_TECHNICIAN", eligibleCount: 0 };
+    }
   }
 
-  const keyDefs = buildCapacityKeys({ slotKey, serviceId, districtId, cityZoneId });
+  const capacityValue = capacitySource === "technician_supply"
+    ? eligibleCount
+    : configuredCapacity;
+
   for (const def of keyDefs) {
-    await ensureCapacityDoc({ ...def, capacity: eligibleCount });
+    const scopeCapacity = capacitySource === "technician_supply"
+      ? (def.scope === "global"
+        ? Math.max(eligibleCount, areaEligibleCount)
+        : eligibleCount)
+      : configuredCapacity;
+    await ensureCapacityDoc({ ...def, capacity: scopeCapacity });
   }
 
   const acquired = [];
@@ -132,12 +164,24 @@ export const acquireSlotCapacity = async ({
     const doc = await acquireOne(def.key);
     if (!doc) {
       for (const key of acquired) await releaseOneHeld(key);
-      return { ok: false, code: "SLOT_BUSY", eligibleCount };
+      return {
+        ok: false,
+        code: "SLOT_BUSY",
+        eligibleCount,
+        capacity: capacityValue,
+        capacitySource,
+      };
     }
     acquired.push(def.key);
   }
 
-  return { ok: true, capacityKeys: acquired, eligibleCount };
+  return {
+    ok: true,
+    capacityKeys: acquired,
+    capacity: capacityValue,
+    eligibleCount,
+    capacitySource,
+  };
 };
 
 export const releaseSlotCapacity = async (capacityKeys = [], { confirmed = false } = {}) => {
@@ -456,8 +500,6 @@ export const findNextActiveSlotForTechnician = async ({ technicianId, from = new
 export const prepareScheduledBooking = async ({
   doc,
   session,
-  latitude = null,
-  longitude = null,
   cartGroupId = null,
 }) => {
   if (doc.bookingType !== "schedule") {
@@ -471,8 +513,6 @@ export const prepareScheduledBooking = async ({
     serviceId: doc.serviceId,
     districtId: doc.districtId,
     cityZoneId: doc.cityZoneId,
-    latitude,
-    longitude,
   });
   if (!acquired.ok) {
     const error = new Error(
@@ -503,7 +543,11 @@ export const prepareScheduledBooking = async ({
         ? doc.scheduledAt
         : (doc.autoCancelAt || new Date(Date.now() + 60 * 60 * 1000)),
       session,
-      metadata: { eligibleCount: acquired.eligibleCount },
+      metadata: {
+        eligibleCount: acquired.eligibleCount,
+        slotCapacity: acquired.capacity,
+        capacitySource: acquired.capacitySource,
+      },
     });
     let capacityReleased = false;
     return {

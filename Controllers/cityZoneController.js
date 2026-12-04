@@ -24,6 +24,7 @@ import {
 } from "../Utils/districtScope.js";
 
 const isOwnerOrAdmin = (req) => ["Owner", "Admin"].includes(req.user?.role);
+const isOwner = (req) => String(req.user?.role || "").toLowerCase() === "owner";
 const isValidObjectId = (v) => mongoose.Types.ObjectId.isValid(v);
 
 // Strict boolean parsing — Boolean("false") === true is a classic bug,
@@ -415,8 +416,8 @@ export const updateCityZone = async (req, res) => {
    ===================================================== */
 export const deleteCityZone = async (req, res) => {
   try {
-    if (!isOwnerOrAdmin(req)) {
-      return res.status(403).json({ success: false, message: "Owner/Admin access only" });
+    if (!isOwner(req)) {
+      return res.status(403).json({ success: false, message: "Owner access only" });
     }
     const { id } = req.params;
     if (!isValidObjectId(id)) {
@@ -584,8 +585,8 @@ export const createZoneServiceMappings = async (req, res) => {
    ===================================================== */
 export const deleteZoneServiceMapping = async (req, res) => {
   try {
-    if (!isOwnerOrAdmin(req)) {
-      return res.status(403).json({ success: false, message: "Owner/Admin access only" });
+    if (!isOwner(req)) {
+      return res.status(403).json({ success: false, message: "Owner access only" });
     }
 
     const { zoneId, serviceId } = req.params;

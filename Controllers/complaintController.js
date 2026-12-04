@@ -42,6 +42,11 @@ import {
 import { listPendingApprovals } from "../Services/approvalService.js";
 import { rupeesToPaise } from "../Utils/money.js";
 import { ok, fail } from "../Utils/apiResponse.js";
+import { resolveScopedDistrictIds } from "../Utils/districtScope.js";
+import {
+  assertBookingOrTechnicianInDistrictScope,
+  assertReportInAdminDistrict,
+} from "../Utils/complaintDistrictScope.js";
 
 export const customerCreateReport = async (req, res) => {
   try {
@@ -94,6 +99,11 @@ export const technicianCreateComplaint = async (req, res) => {
 export const adminCreateComplaint = async (req, res) => {
   try {
     const { bookingId, bookingType = "service", complaint, image, evidence, category = "false_complaint_flag", stageAtEvent } = req.body || {};
+    await assertBookingOrTechnicianInDistrictScope(req, {
+      bookingId,
+      bookingType,
+      label: "complaint",
+    });
     const report = await createComplaintInternal({
       reporterId: req.user.userId,
       reporterType: "admin",
@@ -211,16 +221,53 @@ export const customerGetMyReports = async (req, res) => {
 
 export const adminListComplaints = async (req, res) => {
   try {
-    const { status = "open", search, category, assignedAdminId } = req.query;
-    const reports = await adminListComplaintsInternal({ status, search, category, assignedAdminId });
-    return ok(res, 200, "Complaints", { reports });
+    const {
+      status = "open",
+      search,
+      category,
+      assignedAdminId,
+      overdue,
+      severity,
+      bookingType,
+      faultParty,
+      penaltyOnly,
+      districtId,
+      page = 1,
+      limit = 20,
+    } = req.query;
+    const scopedDistrictIds = resolveScopedDistrictIds(req, districtId);
+    const result = await adminListComplaintsInternal({
+      status,
+      search,
+      category,
+      assignedAdminId,
+      scopedDistrictIds,
+      overdue: overdue === "true" || overdue === true || overdue === "1",
+      severity,
+      bookingType,
+      faultParty,
+      penaltyOnly: penaltyOnly === "true" || penaltyOnly === true || penaltyOnly === "1",
+      page,
+      limit,
+    });
+    return ok(
+      res,
+      200,
+      "Complaints",
+      {
+        reports: result.reports,
+        ...(result.summary ? { summary: result.summary } : {}),
+      },
+      { pagination: result.pagination }
+    );
   } catch (e) {
-    return fail(res, 500, e.message);
+    return fail(res, e.statusCode || 500, e.message);
   }
 };
 
 export const adminGetComplaint = async (req, res) => {
   try {
+    await assertReportInAdminDistrict(req, req.params.id);
     const { report, booking, payment, reserveHolds, defaults } = await adminGetComplaintInternal(req.params.id);
     return ok(res, 200, "Complaint detail", { report, booking, payment, reserveHolds, defaults });
   } catch (e) {
@@ -230,6 +277,7 @@ export const adminGetComplaint = async (req, res) => {
 
 export const adminUpdateComplaintStatus = async (req, res) => {
   try {
+    await assertReportInAdminDistrict(req, req.params.id);
     const {
       status,
       resolutionNote,
@@ -272,6 +320,7 @@ export const adminUpdateComplaintStatus = async (req, res) => {
 
 export const adminRejectComplaint = async (req, res) => {
   try {
+    await assertReportInAdminDistrict(req, req.params.id);
     const { reason } = req.body;
     const report = await adminRejectComplaintInternal({
       reportId: req.params.id,
@@ -286,6 +335,7 @@ export const adminRejectComplaint = async (req, res) => {
 
 export const adminAssignComplaint = async (req, res) => {
   try {
+    await assertReportInAdminDistrict(req, req.params.id);
     const { assignedAdminId } = req.body || {};
     const report = await adminAssignComplaintInternal({
       reportId: req.params.id,
@@ -300,6 +350,7 @@ export const adminAssignComplaint = async (req, res) => {
 
 export const adminAddInternalNote = async (req, res) => {
   try {
+    await assertReportInAdminDistrict(req, req.params.id);
     const { note } = req.body || {};
     const report = await adminAddInternalNoteInternal({
       reportId: req.params.id,
@@ -314,6 +365,7 @@ export const adminAddInternalNote = async (req, res) => {
 
 export const adminRequestComplaintInfo = async (req, res) => {
   try {
+    await assertReportInAdminDistrict(req, req.params.id);
     const { note } = req.body || {};
     const report = await adminRequestInfoInternal({
       reportId: req.params.id,
@@ -491,6 +543,7 @@ export const ownerUpsertPenaltyPolicyRule = async (req, res) => {
 
 export const adminRecommendComplaintPenalty = async (req, res) => {
   try {
+    await assertReportInAdminDistrict(req, req.params.id);
     const { amountPaise, compensationPaise, note } = req.body || {};
     const { report, noChange } = await recommendPostCompletionPenalty({
       reportId: req.params.id,
@@ -512,6 +565,7 @@ export const adminRecommendComplaintPenalty = async (req, res) => {
 
 export const ownerApproveComplaintPenalty = async (req, res) => {
   try {
+    await assertReportInAdminDistrict(req, req.params.id);
     const { note } = req.body || {};
     const result = await approvePostCompletionPenalty({
       reportId: req.params.id,
@@ -537,6 +591,7 @@ export const ownerApproveComplaintPenalty = async (req, res) => {
 
 export const ownerRejectComplaintPenalty = async (req, res) => {
   try {
+    await assertReportInAdminDistrict(req, req.params.id);
     const { note } = req.body || {};
     const { report, noChange } = await rejectPostCompletionPenalty({
       reportId: req.params.id,
@@ -553,6 +608,7 @@ export const ownerRejectComplaintPenalty = async (req, res) => {
 
 export const ownerWaiveComplaintPenalty = async (req, res) => {
   try {
+    await assertReportInAdminDistrict(req, req.params.id);
     const { note } = req.body || {};
     const { report, noChange } = await waivePostCompletionPenalty({
       reportId: req.params.id,
@@ -569,6 +625,7 @@ export const ownerWaiveComplaintPenalty = async (req, res) => {
 
 export const adminRecommendComplaintPenaltyReversal = async (req, res) => {
   try {
+    await assertReportInAdminDistrict(req, req.params.id);
     const { amountPaise, amountRupees, note } = req.body || {};
     const parsedAmountPaise = amountPaise != null
       ? amountPaise
@@ -588,6 +645,7 @@ export const adminRecommendComplaintPenaltyReversal = async (req, res) => {
 
 export const ownerApproveComplaintPenaltyReversal = async (req, res) => {
   try {
+    await assertReportInAdminDistrict(req, req.params.id);
     const { amountPaise, amountRupees, note } = req.body || {};
     const parsedAmountPaise = amountPaise != null
       ? amountPaise
@@ -607,6 +665,7 @@ export const ownerApproveComplaintPenaltyReversal = async (req, res) => {
 
 export const ownerRejectComplaintPenaltyReversal = async (req, res) => {
   try {
+    await assertReportInAdminDistrict(req, req.params.id);
     const { note } = req.body || {};
     const { report } = await rejectPenaltyReversal({
       reportId: req.params.id,

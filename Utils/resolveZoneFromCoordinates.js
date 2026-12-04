@@ -248,7 +248,7 @@ export const resolveDistrictAndZoneFromCoordinates = async (
     }
   } else {
     let distQuery = OperationalCity.findOne({
-      active: true,
+      ...(includeInactiveDistrict ? {} : { active: true }),
       polygon: pointGeo,
     })
       .sort({ _id: 1 })

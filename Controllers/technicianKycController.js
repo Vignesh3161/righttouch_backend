@@ -1,4 +1,7 @@
 import { SOCKET_ROOMS, SOCKET_EVENTS } from "../Utils/socketConstants.js";
+import { emitAdminDashboardEvent } from "../Utils/adminRealtime.js";
+import { broadcastAdminUnreadCounts } from "./adminNotificationController.js";
+import { getIo } from "../Utils/ioAccess.js";
 import { sendPushNotification } from "../Utils/sendNotification.js";
 import Notification from "../Schemas/Notification.js";
 import mongoose from "mongoose";
@@ -16,6 +19,20 @@ import {
   decryptIdentityFields,
   decryptBankDetails,
 } from "../Utils/kycFieldCrypto.js";
+import {
+  assertTechnicianInAdminDistrict,
+  buildTechnicianDistrictFilter,
+  resolveScopedDistrictIds,
+  shouldEnforceDistrictScope,
+} from "../Utils/districtScope.js";
+
+const assertTechIdInAdminDistrict = async (req, technicianId) => {
+  if (!shouldEnforceDistrictScope(req)) return;
+  const tech = await TechnicianProfile.findById(technicianId)
+    .select("_id primaryCityId primaryDistrictId enabledDistrictIds allowedCityIds")
+    .lean();
+  await assertTechnicianInAdminDistrict(req, tech);
+};
 
 const isValidObjectId = mongoose.Types.ObjectId.isValid;
 
@@ -203,6 +220,12 @@ export const submitTechnicianKyc = async (req, res) => {
 
     // Self data — return plaintext, not ciphertext.
     Object.assign(kycObj, decryptIdentityFields(kyc, dek));
+
+    emitAdminDashboardEvent(SOCKET_EVENTS.TECHNICIAN_CHANGED, {
+      action: "kyc_submitted",
+      technicianId: String(technicianId),
+    });
+    broadcastAdminUnreadCounts(getIo());
 
     return res.status(200).json({
       success: true,
@@ -437,15 +460,22 @@ export const uploadTechnicianKycDocuments = async (req, res) => {
     }
     kycObj.documents = signKycDocuments(kycObj.documents);
 
+    emitAdminDashboardEvent(SOCKET_EVENTS.TECHNICIAN_CHANGED, {
+      action: "kyc_documents_uploaded",
+      technicianId: String(technicianId),
+    });
+    broadcastAdminUnreadCounts(getIo());
+
     return res.status(200).json({
       success: true,
       message: "KYC images uploaded successfully. Verification status reset to pending.",
       result: kycObj,
     });
   } catch (error) {
-    return res.status(500).json({
+    return res.status(error.statusCode || 500).json({
       success: false,
-      message: "Server error",
+      code: error.code,
+      message: error.statusCode ? error.message : "Server error",
       result: { error: error.message },
     });
   }
@@ -473,8 +503,15 @@ export const getAllTechnicianKyc = async (req, res) => {
       )
     ).map((id) => new mongoose.Types.ObjectId(id));
 
+    const scopedDistrictIds = resolveScopedDistrictIds(req);
+    const techFilter = { _id: { $in: technicianIds } };
+    if (scopedDistrictIds) {
+      const distCond = await buildTechnicianDistrictFilter(scopedDistrictIds);
+      if (distCond) Object.assign(techFilter, distCond);
+    }
+
     const technicians = technicianIds.length
-      ? await TechnicianProfile.find({ _id: { $in: technicianIds } })
+      ? await TechnicianProfile.find(techFilter)
         .select("-__v -bankDetails")
         .populate({
           path: "userId",
@@ -558,9 +595,10 @@ export const getAllTechnicianKyc = async (req, res) => {
       }
     });
   } catch (error) {
-    return res.status(500).json({
+    return res.status(error.statusCode || 500).json({
       success: false,
-      message: "Server error",
+      code: error.code,
+      message: error.statusCode ? error.message : "Server error",
       result: { error: error.message },
     });
   }
@@ -580,6 +618,9 @@ export const getTechnicianKyc = async (req, res) => {
     }
 
     const isPrivileged = isOwnerOrAdmin(req);
+    if (isPrivileged) {
+      await assertTechIdInAdminDistrict(req, technicianId);
+    }
     if (!isPrivileged) {
       const technicianProfileId = req.user?.technicianProfileId;
       if (!technicianProfileId || technicianProfileId.toString() !== technicianId) {
@@ -661,9 +702,10 @@ export const getTechnicianKyc = async (req, res) => {
       result,
     });
   } catch (error) {
-    return res.status(500).json({
+    return res.status(error.statusCode || 500).json({
       success: false,
-      message: "Server error",
+      code: error.code,
+      message: error.statusCode ? error.message : "Server error",
       result: { error: error.message },
     });
   }
@@ -768,9 +810,10 @@ export const getMyTechnicianKyc = async (req, res) => {
       },
     });
   } catch (error) {
-    return res.status(500).json({
+    return res.status(error.statusCode || 500).json({
       success: false,
-      message: "Server error",
+      code: error.code,
+      message: error.statusCode ? error.message : "Server error",
       result: { error: error.message },
     });
   }
@@ -799,6 +842,7 @@ export const getTechnicianKycFull = async (req, res) => {
         result: {},
       });
     }
+    await assertTechIdInAdminDistrict(req, technicianId);
 
     const kycDoc = await TechnicianKyc.findOne({ technicianId }).lean();
 
@@ -834,9 +878,10 @@ export const getTechnicianKycFull = async (req, res) => {
       result: kycDoc,
     });
   } catch (error) {
-    return res.status(500).json({
+    return res.status(error.statusCode || 500).json({
       success: false,
-      message: "Server error",
+      code: error.code,
+      message: error.statusCode ? error.message : "Server error",
       result: { error: error.message },
     });
   }
@@ -887,6 +932,7 @@ export const verifyTechnicianKyc = async (req, res) => {
         result: {},
       });
     }
+    await assertTechIdInAdminDistrict(req, technicianId);
 
     // Decrypt the sensitive fields in memory for verification decisions and
     // the fingerprint. Persisted data stays encrypted.
@@ -999,9 +1045,10 @@ export const verifyTechnicianKyc = async (req, res) => {
     });
   } catch (error) {
     console.error("verifyTechnicianKyc error:", error);
-    return res.status(500).json({
+    return res.status(error.statusCode || 500).json({
       success: false,
-      message: "Server error",
+      code: error.code,
+      message: error.statusCode ? error.message : "Server error",
       result: { error: error.message },
     });
   }
@@ -1036,6 +1083,7 @@ export const verifyBankDetails = async (req, res) => {
         result: {},
       });
     }
+    await assertTechIdInAdminDistrict(req, technicianId);
 
     const dek = await getDekForKycDoc(kyc);
     const plainBank = decryptBankDetails(kyc.bankDetails, dek);
@@ -1112,9 +1160,10 @@ export const verifyBankDetails = async (req, res) => {
     });
   } catch (error) {
     console.error("verifyBankDetails error:", error);
-    return res.status(500).json({
+    return res.status(error.statusCode || 500).json({
       success: false,
-      message: "Server error",
+      code: error.code,
+      message: error.statusCode ? error.message : "Server error",
       result: { error: error.message },
     });
   }
@@ -1149,9 +1198,10 @@ export const deleteTechnicianKyc = async (req, res) => {
       result: { technicianId },
     });
   } catch (error) {
-    return res.status(500).json({
+    return res.status(error.statusCode || 500).json({
       success: false,
-      message: "Server error",
+      code: error.code,
+      message: error.statusCode ? error.message : "Server error",
       result: { error: error.message },
     });
   }
@@ -1190,9 +1240,10 @@ export const getOrphanedKyc = async (req, res) => {
       meta: { count: orphans.length }
     });
   } catch (error) {
-    return res.status(500).json({
+    return res.status(error.statusCode || 500).json({
       success: false,
-      message: "Server error",
+      code: error.code,
+      message: error.statusCode ? error.message : "Server error",
       result: { error: error.message },
     });
   }
@@ -1226,9 +1277,10 @@ export const deleteOrphanedKyc = async (req, res) => {
       result: { kycId },
     });
   } catch (error) {
-    return res.status(500).json({
+    return res.status(error.statusCode || 500).json({
       success: false,
-      message: "Server error",
+      code: error.code,
+      message: error.statusCode ? error.message : "Server error",
       result: { error: error.message },
     });
   }
@@ -1269,9 +1321,10 @@ export const deleteAllOrphanedKyc = async (req, res) => {
       result: { deletedCount },
     });
   } catch (error) {
-    return res.status(500).json({
+    return res.status(error.statusCode || 500).json({
       success: false,
-      message: "Server error",
+      code: error.code,
+      message: error.statusCode ? error.message : "Server error",
       result: { error: error.message },
     });
   }
@@ -1348,7 +1401,7 @@ export const submitTechnicianGstin = async (req, res) => {
     });
   } catch (error) {
     console.error("submitTechnicianGstin error:", error);
-    return res.status(500).json({ success: false, message: error.message || "Server error", result: {} });
+    return res.status(error.statusCode || 500).json({ success: false, code: error.code, message: error.message || "Server error", result: {} });
   }
 };
 
@@ -1376,6 +1429,7 @@ export const adminUpdateTechnicianGstin = async (req, res) => {
     if (!kyc) {
       return res.status(404).json({ success: false, message: "KYC record not found", result: {} });
     }
+    await assertTechIdInAdminDistrict(req, technicianId);
 
     const previousGstin = kyc.gstin || null;
     const sameGstin = previousGstin === validation.gstin;
@@ -1417,7 +1471,7 @@ export const adminUpdateTechnicianGstin = async (req, res) => {
     });
   } catch (error) {
     console.error("adminUpdateTechnicianGstin error:", error);
-    return res.status(500).json({ success: false, message: error.message || "Server error", result: {} });
+    return res.status(error.statusCode || 500).json({ success: false, code: error.code, message: error.message || "Server error", result: {} });
   }
 };
 
@@ -1441,6 +1495,7 @@ export const verifyTechnicianGstin = async (req, res) => {
     if (!kyc) {
       return res.status(404).json({ success: false, message: "KYC record not found", result: {} });
     }
+    await assertTechIdInAdminDistrict(req, technicianId);
 
     const validation = validateGstin(kyc.gstin);
     if (verified && !validation.valid) {
@@ -1485,7 +1540,7 @@ export const verifyTechnicianGstin = async (req, res) => {
     });
   } catch (error) {
     console.error("verifyTechnicianGstin error:", error);
-    return res.status(500).json({ success: false, message: error.message || "Server error", result: {} });
+    return res.status(error.statusCode || 500).json({ success: false, code: error.code, message: error.message || "Server error", result: {} });
   }
 };
 
@@ -1518,6 +1573,7 @@ export const adminUpdateTechnicianKycDetails = async (req, res) => {
     if (!kyc) {
       return res.status(404).json({ success: false, message: "KYC record not found", result: {} });
     }
+    await assertTechIdInAdminDistrict(req, technicianId);
 
     const dek = await getOrCreateDekForKycDoc(kyc);
     const existing = decryptIdentityFields(kyc, dek);
@@ -1555,7 +1611,7 @@ export const adminUpdateTechnicianKycDetails = async (req, res) => {
     });
   } catch (error) {
     console.error("adminUpdateTechnicianKycDetails error:", error);
-    return res.status(500).json({ success: false, message: error.message || "Server error", result: {} });
+    return res.status(error.statusCode || 500).json({ success: false, code: error.code, message: error.message || "Server error", result: {} });
   }
 };
 
@@ -1588,6 +1644,7 @@ export const adminUpdateTechnicianBankDetails = async (req, res) => {
     if (!kyc) {
       return res.status(404).json({ success: false, message: "KYC record not found", result: {} });
     }
+    await assertTechIdInAdminDistrict(req, technicianId);
 
     const dek = await getDekForKycDoc(kyc);
     const existingBank = decryptBankDetails(kyc.bankDetails, dek) || {};
@@ -1689,6 +1746,6 @@ export const adminUpdateTechnicianBankDetails = async (req, res) => {
     });
   } catch (error) {
     console.error("adminUpdateTechnicianBankDetails error:", error);
-    return res.status(500).json({ success: false, message: error.message || "Server error", result: {} });
+    return res.status(error.statusCode || 500).json({ success: false, code: error.code, message: error.message || "Server error", result: {} });
   }
 };

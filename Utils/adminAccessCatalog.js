@@ -43,11 +43,11 @@ export const ADMIN_MODULES = Object.freeze({
   city_zones: {
     key: "city_zones",
     label: "City & Zones",
-    description: "Manage zones, service availability, district toggles, and technician zone coverage inside assigned districts (creating/deleting Districts stays Owner-only).",
+    description: "Manage zones, service availability, district toggles, and technician zone coverage inside assigned districts (creating/deleting Districts and deleting zones stay Owner-only).",
     paths: ["/city-zones", "/city-zones/edit-district/:id", "/city-zones/create-zone", "/city-zones/edit-zone/:id"],
     actions: [
       { key: "view", label: "View Districts & Zones", description: "View assigned districts, city zones, spatial hierarchy, and live monitors." },
-      { key: "manage_zones", label: "Manage City Zones", description: "Create, edit, toggle, or delete micro-zones inside assigned districts." },
+      { key: "manage_zones", label: "Manage City Zones", description: "Create, edit, or toggle micro-zones inside assigned districts. Deleting zones stays Owner-only." },
       { key: "manage_service_availability", label: "Manage Service Availability", description: "Toggle service availability matrix and zone-service mappings in assigned districts." },
       { key: "manage_district_flags", label: "Manage District Flags", description: "Toggle registration, job dispatch, and active status on assigned districts." },
       { key: "manage_tech_coverage", label: "Manage Technician Zone Coverage", description: "Grant or revoke technician permissions inside assigned districts." },
@@ -72,6 +72,8 @@ export const ADMIN_MODULES = Object.freeze({
     actions: [
       { key: "view", label: "View Complaints", description: "View complaints and evidence linked to assigned districts." },
       { key: "manage_complaints", label: "Investigate & Update Status", description: "Assign, add notes, request info, update status, or dismiss complaints." },
+      { key: "record_manual_refund", label: "Record Manual Bank Refunds", description: "Record an externally completed customer bank transfer with UTR and proof after Owner/Finance approval." },
+      { key: "abandon_refunds", label: "Request / Review Refund Abandonment", description: "Request refund abandonment or review its compensating Finance approval. Owner/Finance approval remains distinct from the requester." },
       { key: "adjudicate_penalties", label: "Approve / Reject / Waive Penalties", description: "Recommend, approve, reject, or waive penalties and penalty reversals in assigned districts." },
     ],
   },
@@ -97,7 +99,7 @@ export const OWNER_ONLY_MODULES = Object.freeze([
   { key: "commissions", label: "Commission Management", reason: "Platform commission rules and GST settings." },
   { key: "rewards", label: "Rewards Management", reason: "Global loyalty & reward policy configuration." },
   { key: "districts_master", label: "Create / Delete Top-Level Districts", reason: "Adding or removing operational districts is Owner-only." },
-  { key: "system_configs", label: "Global Pool Config, Worker Control & Cash Refunds", reason: "Global dispatch worker, pool timing rules, customer bank refunds, and destructive account deletes." },
+  { key: "system_configs", label: "Global Controls & Destructive Deletes", reason: "Global dispatch worker, pool timing rules, customer bank refunds, and every destructive delete action." },
 ]);
 
 export const ADMIN_MODULE_KEYS = Object.freeze(Object.keys(ADMIN_MODULES));

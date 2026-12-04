@@ -22,6 +22,10 @@ import { refreshSlotConfigIfStale } from "../Utils/slotConfig.js";
 import { getGstConfig, refreshGstConfigIfStale } from "../Utils/gstConfig.js";
 import { getScheduledPoolConfig } from "../Utils/scheduledPoolConfig.js";
 import { prepareScheduledBooking } from "../Services/slotCapacityService.js";
+import {
+  checkInstantAvailability,
+  buildInstantUnavailableResponse,
+} from "../Services/instantAvailabilityService.js";
 import { assertCustomerCanBook } from "../Services/strikeService.js";
 
 const toFiniteNumber = (val) => {
@@ -481,6 +485,29 @@ export const rebookService = async (req, res) => {
         code: zoneCheck.code || "SERVICE_NOT_AVAILABLE",
         result: { reason: zoneCheck.reason },
       });
+    }
+
+    // ⚡ Instant re-book needs live supply before creating a new booking.
+    if (schedule.bookingType !== "schedule") {
+      const instantAvailability = await checkInstantAvailability({
+        serviceId: service._id,
+        latitude: resolvedLocation.latitude,
+        longitude: resolvedLocation.longitude,
+        cityZoneId: zoneCheck.zoneId,
+      });
+      if (!instantAvailability.available) {
+        const unavailable = buildInstantUnavailableResponse({
+          serviceId: service._id,
+          serviceName: service.serviceName,
+          availability: instantAvailability,
+        });
+        return res.status(409).json({
+          success: false,
+          message: unavailable.message,
+          code: unavailable.code,
+          result: unavailable.result,
+        });
+      }
     }
 
     const radiusInput = toFiniteNumber(req.body?.radius) ?? previousBooking.radius ?? 500;

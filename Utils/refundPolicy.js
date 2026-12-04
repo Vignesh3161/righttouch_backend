@@ -64,7 +64,9 @@ export const isClassA = (reason) => REFUND_CLASS_A_REASONS.includes(reason);
 export const isClassB = (reason) => REFUND_CLASS_B_REASONS.includes(reason);
 
 export const defaultFaultParty = (reason) => {
-  if (reason === "duplicate_payment" || reason === "overcharge") return "technician";
+  // Duplicate captures and overcharges are platform/payment-rail faults; they
+  // must never trigger a technician clawback by default.
+  if (reason === "duplicate_payment" || reason === "overcharge") return "platform";
   return "platform";
 };
 
