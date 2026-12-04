@@ -223,7 +223,7 @@ export const submitTechnicianKyc = async (req, res) => {
 
     emitAdminDashboardEvent(SOCKET_EVENTS.TECHNICIAN_CHANGED, {
       action: "kyc_submitted",
-      technicianId: String(technicianId),
+      technicianId: String(technicianProfileId),
     });
     broadcastAdminUnreadCounts(getIo());
 
@@ -462,7 +462,7 @@ export const uploadTechnicianKycDocuments = async (req, res) => {
 
     emitAdminDashboardEvent(SOCKET_EVENTS.TECHNICIAN_CHANGED, {
       action: "kyc_documents_uploaded",
-      technicianId: String(technicianId),
+      technicianId: String(technicianProfileId),
     });
     broadcastAdminUnreadCounts(getIo());
 

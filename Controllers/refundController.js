@@ -1,4 +1,5 @@
 import Refund from "../Schemas/Refund.js";
+import Payment from "../Schemas/Payment.js";
 import CreditNote from "../Schemas/CreditNote.js";
 import CustomerRefundPayout from "../Schemas/CustomerRefundPayout.js";
 import AuditLog from "../Schemas/AuditLog.js";
@@ -21,6 +22,13 @@ import {
 import { writeAuditLog } from "../Utils/audit.js";
 import { assertDistinctActors } from "../Middleware/separationOfDuties.js";
 import { ok, fail } from "../Utils/apiResponse.js";
+import { recordComplaintManualRefund } from "../Services/complaintRefundService.js";
+import {
+  assertPaymentInAdminDistrict,
+  assertRefundInAdminDistrict,
+  buildRefundDistrictScopeFilter,
+} from "../Utils/refundScope.js";
+import { assertReportInAdminDistrict } from "../Utils/complaintDistrictScope.js";
 
 const isFinanceStaff = (role) =>
   ["admin", "owner", "finance_approver"].includes(String(role || "").toLowerCase());
@@ -36,13 +44,42 @@ const requireStaff = (req, res) => {
   return true;
 };
 
+const REFUND_STATUSES = new Set(Refund.schema.path("status").enumValues || []);
+
+const resolveRefundPaymentId = async ({ paymentId = null, bookingId = null } = {}) => {
+  if (paymentId) return paymentId;
+  if (!bookingId) return null;
+  const payment = await Payment.findOne({ bookingId, status: "success" })
+    .sort({ createdAt: -1 })
+    .select("_id")
+    .lean();
+  return payment?._id || null;
+};
+
+const assertPayoutInAdminDistrict = async (req, payoutId) => {
+  const payout = await CustomerRefundPayout.findById(payoutId).select("refundId").lean();
+  if (!payout) {
+    const err = new Error("Customer payout not found");
+    err.statusCode = 404;
+    throw err;
+  }
+  await assertRefundInAdminDistrict(req, payout.refundId);
+};
+
 export const adminPreviewRefund = async (req, res) => {
   try {
     if (!requireStaff(req, res)) return;
-    const preview = await previewRefund(req.body);
+    const { paymentId: inputPaymentId, bookingId, ...body } = req.body || {};
+    const paymentId = await resolveRefundPaymentId({
+      paymentId: inputPaymentId,
+      bookingId,
+    });
+    if (!paymentId) return fail(res, 400, "paymentId or bookingId is required");
+    await assertPaymentInAdminDistrict(req, paymentId);
+    const preview = await previewRefund({ ...body, paymentId });
     return ok(res, 200, "Refund preview", { preview });
   } catch (e) {
-    return fail(res, e.statusCode || 500, e.message);
+    return fail(res, e.statusCode || 500, e.message, e.code ? { code: e.code } : undefined);
   }
 };
 
@@ -50,9 +87,12 @@ export const adminCreateRefund = async (req, res) => {
   try {
     if (!requireStaff(req, res)) return;
     const {
-      paymentId,
-      requestedPaise,
-      reason,
+      paymentId: inputPaymentId,
+      bookingId,
+      requestedPaise: inputRequestedPaise,
+      amount,
+      type,
+      reason: inputReason,
       faultParty,
       materialCostPaise = 0,
       sharePct = 100,
@@ -60,10 +100,26 @@ export const adminCreateRefund = async (req, res) => {
       reportId = null,
       confirmNetRefundPaise,
       note = null,
-    } = req.body;
+    } = req.body || {};
 
-    if (!paymentId || !reason) return fail(res, 400, "paymentId and reason are required");
+    const paymentId = await resolveRefundPaymentId({
+      paymentId: inputPaymentId,
+      bookingId,
+    });
+    const requestedPaise =
+      inputRequestedPaise != null
+        ? inputRequestedPaise
+        : amount != null
+          ? Math.round(Number(amount) * 100)
+          : null;
+    const reason = inputReason || (type ? String(type) : null);
+
+    if (!paymentId || !reason || requestedPaise == null) {
+      return fail(res, 400, "paymentId or bookingId, requestedPaise or amount, and reason are required");
+    }
+    await assertPaymentInAdminDistrict(req, paymentId);
     if (reportId) {
+      await assertReportInAdminDistrict(req, reportId);
       const r = await (await import("../Schemas/Report.js")).default.findById(reportId).lean();
       if (!r) return fail(res, 404, "Report not found");
       if (r.status !== "open" && r.status !== "under_review") {
@@ -116,6 +172,7 @@ export const adminCreateRefund = async (req, res) => {
 export const adminVerifyRefund = async (req, res) => {
   try {
     if (!requireStaff(req, res)) return;
+    await assertRefundInAdminDistrict(req, req.params.id);
     const { note } = req.body || {};
     const refund = await verifyRefund(req.params.id, req.user.userId, {
       note,
@@ -144,6 +201,7 @@ export const adminApproveRefund = async (req, res) => {
 export const adminRejectRefund = async (req, res) => {
   try {
     if (!requireStaff(req, res)) return;
+    await assertRefundInAdminDistrict(req, req.params.id);
     const { reason } = req.body || {};
     const refund = await rejectRefund(req.params.id, req.user.userId, {
       reason,
@@ -186,6 +244,7 @@ export const adminRetryRefund = async (req, res) => {
 export const adminRequestRefundAbandonment = async (req, res) => {
   try {
     if (!requireStaff(req, res)) return;
+    await assertRefundInAdminDistrict(req, req.params.id);
     const { reason } = req.body || {};
     const result = await requestRefundAbandonment({
       refundId: req.params.id,
@@ -233,19 +292,47 @@ export const adminListRefunds = async (req, res) => {
   try {
     if (!requireStaff(req, res)) return;
     const { status } = req.query;
-    const q = status ? { status } : {};
-    const refunds = await Refund.find(q)
-      .populate({ path: "customerId", select: "fname lname mobileNumber email" })
-      .populate({
-        path: "paymentId",
-        select:
-          "bookingId status mode providerPaymentId totalAmountPaise capturedAmountPaise amountRefundedPaise createdAt",
-      })
-      .sort({ createdAt: -1 })
-      .lean();
-    return ok(res, 200, "Refunds", { refunds });
+    if (
+      status != null &&
+      (typeof status !== "string" || !REFUND_STATUSES.has(status))
+    ) {
+      return fail(res, 400, "Invalid refund status filter");
+    }
+
+    const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(
+      200,
+      Math.max(1, Number.parseInt(req.query.limit, 10) || 100)
+    );
+    const scope = await buildRefundDistrictScopeFilter(req);
+    const q = {
+      ...(status ? { status } : {}),
+      ...(scope || {}),
+    };
+
+    const [refunds, total] = await Promise.all([
+      Refund.find(q)
+        .populate({ path: "customerId", select: "fname lname mobileNumber email" })
+        .populate({
+          path: "paymentId",
+          select:
+            "bookingId status mode providerPaymentId totalAmountPaise capturedAmountPaise amountRefundedPaise createdAt",
+        })
+        .sort({ createdAt: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .lean(),
+      Refund.countDocuments(q),
+    ]);
+    return ok(
+      res,
+      200,
+      "Refunds",
+      { refunds },
+      { pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) } }
+    );
   } catch (e) {
-    return fail(res, 500, e.message);
+    return fail(res, e.statusCode || 500, e.message, e.code ? { code: e.code } : undefined);
   }
 };
 
@@ -254,6 +341,7 @@ export const adminCreateCustomerPayoutRefund = async (req, res) => {
     if (!requireStaff(req, res)) return;
     const { refundId, destination } = req.body;
     if (!refundId || !destination) return fail(res, 400, "refundId and destination are required");
+    await assertRefundInAdminDistrict(req, refundId);
 
     const refund = await Refund.findById(refundId);
     if (!refund) return fail(res, 404, "Refund not found");
@@ -268,7 +356,8 @@ export const adminCreateCustomerPayoutRefund = async (req, res) => {
           idempotent: true,
         });
       }
-      return fail(res, 409, "Customer manual bank payout refund already created");
+      // A high-value manual refund may reach "approved" before its payout is
+      // created, so fall through and create the payout now.
     }
     if (refund.providerRefundId) {
       await writeAuditLog({
@@ -447,6 +536,7 @@ export const adminApproveCustomerPayoutRefund = async (req, res) => {
 
 export const adminRecordCustomerPayoutRefund = async (req, res) => {
   try {
+    await assertPayoutInAdminDistrict(req, req.params.payoutId);
     const { utr, payoutMode, mode, proofUrl, proof, transferDate, note } = req.body || {};
     const result = await recordManualCustomerPayout({
       payoutId: req.params.payoutId,
@@ -488,9 +578,59 @@ export const adminExecuteCustomerPayoutRefund = async (req, res) => {
   return adminRecordCustomerPayoutRefund(req, res);
 };
 
+export const adminRecordComplaintManualRefund = async (req, res) => {
+  try {
+    if (!requireStaff(req, res)) return;
+    await assertReportInAdminDistrict(req, req.params.id);
+    const {
+      amountPaise,
+      amount,
+      faultParty,
+      destination,
+      utr,
+      payoutMode,
+      mode,
+      proofUrl,
+      proof,
+      transferDate,
+      note,
+    } = req.body || {};
+
+    const result = await recordComplaintManualRefund({
+      reportId: req.params.id,
+      amountPaise,
+      amount,
+      faultParty,
+      destination,
+      utr,
+      payoutMode: payoutMode || mode || "NEFT",
+      proofUrl: proofUrl || proof,
+      transferDate,
+      note,
+      actor: req.user,
+      actorRole: req.user.role,
+      allowSingleActor: String(req.user.role || "").toLowerCase() === "owner",
+    });
+
+    return ok(
+      res,
+      result.requiresApproval ? 202 : 200,
+      result.requiresApproval
+        ? "Complaint refund created — Owner approval required"
+        : result.idempotent
+          ? "Complaint refund already recorded with this UTR"
+          : "Complaint refund recorded and complaint resolved",
+      result
+    );
+  } catch (e) {
+    return fail(res, e.statusCode || 500, e.message, e.code ? { code: e.code } : undefined);
+  }
+};
+
 export const adminGetRefundDetail = async (req, res) => {
   try {
     if (!requireStaff(req, res)) return;
+    await assertRefundInAdminDistrict(req, req.params.id);
     const refund = await Refund.findById(req.params.id)
       .populate({ path: "customerId", select: "fname lname mobileNumber email" })
       .populate({

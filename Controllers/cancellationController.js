@@ -2,6 +2,11 @@ import mongoose from "mongoose";
 import ServiceBooking from "../Schemas/ServiceBooking.js";
 import Payment from "../Schemas/Payment.js";
 import User from "../Schemas/User.js";
+import Refund from "../Schemas/Refund.js";
+import CustomerRefundPayout from "../Schemas/CustomerRefundPayout.js";
+import Report from "../Schemas/Report.js";
+import AuditLog from "../Schemas/AuditLog.js";
+import { recordCancellationManualRefund } from "../Services/complaintRefundService.js";
 import { writeAuditLog } from "../Utils/audit.js";
 import { postLedgerEntry } from "../Utils/ledger.js";
 import { failFromError } from "../Utils/apiResponse.js";
@@ -79,6 +84,7 @@ const serializeCancellation = (booking) => {
     feeStatus: feeStatusOf(booking),
     refundAmountPaise,
     refundAmount: refundAmountPaise / 100,
+    refundId: booking.cancellationRefundId || null,
     refundStatus: booking.cancellationRefundStatus || null,
     settlementAt: booking.cancellationSettlementAt || null,
     feeWaivedReason: booking.cancellationFeeWaivedReason || null,
@@ -94,9 +100,14 @@ const serializeCancellation = (booking) => {
     cancelledAt: booking.cancelledAt || null,
     needsAction:
       (feePaise > 0 && !["collected", "waived"].includes(feeStatusOf(booking))) ||
-      ["manual_refund_required", "manual_review", "failed", "unretryable"].includes(
-        booking.cancellationRefundStatus
-      ),
+      [
+        "manual_refund_required",
+        "manual_review",
+        "failed",
+        "unretryable",
+        "draft",
+        "verified",
+      ].includes(booking.cancellationRefundStatus),
   };
 };
 
@@ -492,9 +503,32 @@ export const getCancellationDetail = async (req, res) => {
     }
 
     const payment = await Payment.findOne({ bookingId: booking._id })
+      .sort({ createdAt: -1 })
       .select(
         "status provider providerPaymentId capturedAmountPaise totalAmountPaise amountRefundedPaise createdAt"
       )
+      .lean();
+
+    const refund = booking.cancellationRefundId
+      ? await Refund.findById(booking.cancellationRefundId).lean()
+      : await Refund.findOne({
+          idempotencyKey: `cancellation-manual-refund:${booking._id}`,
+        }).lean();
+    const payout = refund
+      ? await CustomerRefundPayout.findOne({ refundId: refund._id }).lean()
+      : null;
+    const linkedComplaint = await Report.findOne({ bookingId: booking._id })
+      .sort({ createdAt: -1 })
+      .select("_id status category penaltyStatus refundId createdAt")
+      .lean();
+    const auditTargets = [
+      { targetType: "ServiceBooking", targetId: booking._id },
+      ...(refund ? [{ targetType: "Refund", targetId: refund._id }] : []),
+      ...(payout ? [{ targetType: "CustomerRefundPayout", targetId: payout._id }] : []),
+    ];
+    const auditTrail = await AuditLog.find({ $or: auditTargets })
+      .sort({ createdAt: -1 })
+      .limit(200)
       .lean();
 
     return res.status(200).json({
@@ -515,11 +549,77 @@ export const getCancellationDetail = async (req, res) => {
               paidAt: payment.createdAt || null,
             }
           : null,
+        refund: refund || null,
+        customerPayout: payout || null,
+        linkedComplaint: linkedComplaint || null,
+        auditTrail,
         cancellationPolicySnapshot: booking.cancellationPolicySnapshot || null,
       },
     });
   } catch (error) {
     return failFromError(res, error, "Failed to fetch cancellation detail");
+  }
+};
+
+/* ============ ADMIN/OWNER: RECORD MANUAL REFUND ============ */
+export const recordCancellationRefund = async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      const err = new Error("Invalid booking ID");
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const booking = await ServiceBooking.findById(id)
+      .select("districtId status cancellationRefundAmountPaise")
+      .lean();
+    if (!booking) {
+      const err = new Error("Booking not found");
+      err.statusCode = 404;
+      throw err;
+    }
+    assertDistrictInScope(req, booking.districtId, "booking");
+
+    const {
+      amountPaise,
+      amount,
+      destination,
+      utr,
+      payoutMode,
+      mode,
+      proofUrl,
+      proof,
+      transferDate,
+      note,
+    } = req.body || {};
+
+    const result = await recordCancellationManualRefund({
+      bookingId: id,
+      amountPaise,
+      amount,
+      destination,
+      utr,
+      payoutMode: payoutMode || mode || "NEFT",
+      proofUrl: proofUrl || proof,
+      transferDate,
+      note,
+      actor: req.user,
+      actorRole: req.user.role,
+      allowSingleActor: false,
+    });
+
+    return res.status(result.requiresApproval ? 202 : 200).json({
+      success: true,
+      message: result.requiresApproval
+        ? "Cancellation refund created — Owner approval required"
+        : result.idempotent
+          ? "Cancellation refund already recorded with this UTR"
+          : "Cancellation refund recorded",
+      result,
+    });
+  } catch (error) {
+    return failFromError(res, error, "Failed to record cancellation refund");
   }
 };
 

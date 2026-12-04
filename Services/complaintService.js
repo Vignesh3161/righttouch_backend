@@ -736,6 +736,16 @@ export const adminGetComplaintInternal = async (reportId) => {
     $or: [{ bookingId: report.bookingId }, { providerOrderId: booking?.providerOrderId || "" }],
   }).lean();
 
+  const populatedRefund = report.refundId && report.refundId._id ? report.refundId : null;
+  const linkedRefund =
+    populatedRefund ||
+    (report.refundId
+      ? await Refund.findById(report.refundId).lean()
+      : await Refund.findOne({ reportId: report._id }).sort({ createdAt: -1 }).lean());
+  const customerPayout = linkedRefund
+    ? await CustomerRefundPayout.findOne({ refundId: linkedRefund._id }).lean()
+    : null;
+
   let defaultRefundPaise = 0;
   if (payment) {
     const capturedPaise = payment.capturedAmountPaise ?? payment.totalAmountPaise ?? 0;
@@ -766,12 +776,17 @@ export const adminGetComplaintInternal = async (reportId) => {
     booking,
     payment,
     reserveHolds: holds,
+    refund: linkedRefund,
+    customerPayout,
     defaults: {
       refundAmountPaise: resolvedRefundPaise,
       penaltyAmountPaise: resolvedPenaltyPaise,
       refundAmount: paiseToRupees(resolvedRefundPaise),
       penaltyAmount: paiseToRupees(resolvedPenaltyPaise),
       faultParty: normalizeRefundFaultParty(report.faultParty || report.againstType),
+      refundRail: linkedRefund?.rail || null,
+      refundStatus: linkedRefund?.status || null,
+      utr: customerPayout?.utr || linkedRefund?.manualReference || null,
     },
   };
 };
@@ -882,6 +897,14 @@ export const adminUpdateComplaintStatusInternal = async ({
         err.statusCode = 409;
         throw err;
       }
+      if (existingRefund.rail === "manual_bank" && existingRefund.status !== "processed") {
+        const err = new Error(
+          "Record the manual bank transfer (UTR) before resolving this complaint"
+        );
+        err.statusCode = 409;
+        err.code = "MANUAL_REFUND_NOT_RECORDED";
+        throw err;
+      }
     } else {
       // No approved refund yet: verify payment, create a DRAFT refund, keep complaint under_review!
       const payment = await Payment.findOne({ bookingId: report.bookingId, status: "success" }).lean();
@@ -890,9 +913,15 @@ export const adminUpdateComplaintStatusInternal = async ({
         err.statusCode = 409;
         throw err;
       }
-      const requestedPaise = resolvedRefundPaise > 0
-        ? resolvedRefundPaise
-        : toPaise(payment.capturedAmountPaise ?? payment.totalAmountPaise);
+      if (!(resolvedRefundPaise > 0)) {
+        const err = new Error(
+          "Refund amount is required to resolve a complaint with a refund"
+        );
+        err.statusCode = 400;
+        err.code = "REFUND_AMOUNT_REQUIRED";
+        throw err;
+      }
+      const requestedPaise = resolvedRefundPaise;
 
       if (prev === "open") {
         transition(report, "status", REPORT_TRANSITIONS, "under_review");

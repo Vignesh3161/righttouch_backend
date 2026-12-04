@@ -359,6 +359,105 @@ const applyPenaltyTransaction = async ({ reportId, note, adminUser }) => {
   }
 };
 
+export const applyPostCompletionPenaltyDirect = async ({
+  reportId,
+  amountPaise = null,
+  compensationPaise = null,
+  note,
+  adminUser,
+}) => {
+  const now = new Date();
+  const existing = await findPenaltyReport(reportId);
+
+  if (existing.penaltyStatus === "applied") {
+    return { report: existing, noChange: true };
+  }
+  if (existing.penaltyStatus === "pending_owner_approval") {
+    fail(
+      "This penalty is already awaiting Owner approval. Use the approval action instead.",
+      409
+    );
+  }
+  if (existing.penaltyStatus === "applying") {
+    fail("Penalty is already being applied", 409);
+  }
+  if (!["none", "pending_investigation"].includes(existing.penaltyStatus)) {
+    fail(
+      `Penalty cannot be applied directly from status ${existing.penaltyStatus}`,
+      409
+    );
+  }
+
+  const resolvedAmountPaise =
+    amountPaise != null
+      ? Math.round(Number(amountPaise))
+      : Math.round(
+          Number(existing.recommendedPenaltyPaise || existing.policyAmountPaise) || 0
+        );
+  if (!Number.isFinite(resolvedAmountPaise) || resolvedAmountPaise <= 0) {
+    fail("Penalty amount must be greater than zero");
+  }
+
+  const resolvedCompensationPaise =
+    compensationPaise != null
+      ? Math.max(0, Math.round(Number(compensationPaise)))
+      : Math.max(0, Math.round(Number(existing.compensationPaise) || 0));
+
+  const report = await Report.findOneAndUpdate(
+    {
+      _id: reportId,
+      penaltyStatus: { $in: ["none", "pending_investigation"] },
+    },
+    {
+      $set: {
+        penaltyPolicy:
+          existing.penaltyPolicy ||
+          existing.category ||
+          POST_COMPLETION_CANCELLATION_POLICY,
+        penaltyStatus: "pending_investigation",
+        policyAmountPaise: resolvedAmountPaise,
+        recommendedPenaltyPaise: resolvedAmountPaise,
+        compensationPaise: resolvedCompensationPaise,
+        penaltyRecommendationNote: note || null,
+      },
+    },
+    { new: true }
+  ).lean();
+
+  if (!report) {
+    const latest = await findPenaltyReport(reportId);
+    if (latest.penaltyStatus === "applied") {
+      return { report: latest, noChange: true };
+    }
+    if (latest.penaltyStatus === "applying") {
+      fail("Penalty is already being applied", 409);
+    }
+    fail(`Penalty cannot be applied directly from status ${latest.penaltyStatus}`, 409);
+  }
+
+  const result = await applyPenaltyTransaction({ reportId, note, adminUser });
+
+  if (!result.noChange) {
+    await writePenaltyAudit({
+      action: "PENALTY_APPLIED_DIRECTLY",
+      report: result.report,
+      adminUser,
+      before: {
+        penaltyStatus: existing.penaltyStatus,
+        recommendedPenaltyPaise: existing.recommendedPenaltyPaise || null,
+      },
+      after: {
+        penaltyStatus: "applied",
+        penaltyAmountPaise: result.report.penaltyAppliedPaise,
+        note: note || null,
+      },
+      reason: note || null,
+    });
+  }
+
+  return { ...result, appliedDirectly: true, directAppliedAt: now };
+};
+
 export const approvePostCompletionPenalty = async ({ reportId, note, adminUser }) => {
   const result = await applyPenaltyTransaction({ reportId, note, adminUser });
   if (result.noChange) return result;

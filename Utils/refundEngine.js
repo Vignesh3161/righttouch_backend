@@ -50,6 +50,43 @@ const RefundError = (code, statusCode, message) => {
 const MANUAL_REFUND_MODES = ["NEFT", "IMPS", "RTGS", "UPI"];
 const MANUAL_UTR_RE = /^[A-Z0-9]{8,30}$/;
 const normalizeManualUtr = (value) => String(value || "").trim().toUpperCase();
+const HTTP_URL_RE = /^https?:\/\/\S+$/i;
+
+const utcDayStart = (date) =>
+  new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
+
+const parseManualTransferDate = (value, now) => {
+  if (!value) return { transferAt: now, dateOnly: false };
+  const text = String(value).trim();
+  const dateOnlyMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
+  if (dateOnlyMatch) {
+    const [, year, month, day] = dateOnlyMatch;
+    const dayStart = new Date(
+      Date.UTC(Number(year), Number(month) - 1, Number(day), 0, 0, 0, 0)
+    );
+    if (Number.isNaN(dayStart.getTime())) {
+      throw RefundError("INVALID_TRANSFER_DATE", 400, "transferDate must be a valid date");
+    }
+    if (dayStart.getTime() > now.getTime()) {
+      throw RefundError("INVALID_TRANSFER_DATE", 400, "transferDate cannot be in the future");
+    }
+    return {
+      transferAt: new Date(
+        Date.UTC(Number(year), Number(month) - 1, Number(day), 23, 59, 59, 999)
+      ),
+      dateOnly: true,
+    };
+  }
+
+  const transferAt = new Date(text);
+  if (Number.isNaN(transferAt.getTime())) {
+    throw RefundError("INVALID_TRANSFER_DATE", 400, "transferDate must be a valid date");
+  }
+  if (transferAt.getTime() > now.getTime()) {
+    throw RefundError("INVALID_TRANSFER_DATE", 400, "transferDate cannot be in the future");
+  }
+  return { transferAt, dateOnly: false };
+};
 
 const runTxn = async (fn, meta = {}) => {
   let session;
@@ -410,6 +447,7 @@ export const createRefund = async ({
   note = null,
   idempotencyKey = null,
   autoProcess = false,
+  rail = null,
 }) => {
   // H9: request-level dedupe — retried calls carrying the same
   // Idempotency-Key return the original refund instead of creating a duplicate.
@@ -446,6 +484,17 @@ export const createRefund = async ({
     const parties = await getBookingParties(payment.bookingId, payment.itemType);
     const idem = idempotencyKey || `refund:${paymentId}:${randomUUID()}`;
     const refundObjectId = new mongoose.Types.ObjectId();
+
+    // Complaint refunds are settled manually (bank/UPI + UTR) — never through
+    // the gateway. Callers may still explicitly request the legacy reverse
+    // rail for non-complaint flows/tests.
+    const resolvedRail =
+      rail ||
+      (reportId
+        ? "manual_bank"
+        : payment.provider === "razorpay" && payment.providerPaymentId
+          ? "razorpay_reverse"
+          : "manual_bank");
 
     // Linkage guard + atomic report claim. This is the mutex that prevents two
     // concurrent refund drafts from being created against the same complaint.
@@ -520,9 +569,9 @@ export const createRefund = async ({
           mdrLossPaise: alloc.mdrLossPaise,
           processingFeePaise: alloc.processingFeePaise,
           gstRecoverable: alloc.gstRecoverable,
-          rail: "razorpay_reverse",
+          rail: resolvedRail,
           speed,
-          autoProcess: Boolean(autoProcess && !initiatedBy),
+          autoProcess: Boolean(autoProcess && !initiatedBy && resolvedRail === "razorpay_reverse"),
           idempotencyKey: idem,
           status: "draft",
           awaitingApproval: false,
@@ -572,7 +621,7 @@ export const createRefund = async ({
   return refund;
 };
 
-export const verifyRefund = async (refundId, verifiedBy, { note = null, actorRole = "Admin", allowSystemActor = false } = {}) => {
+export const verifyRefund = async (refundId, verifiedBy, { note = null, actorRole = "Admin", allowSystemActor = false, allowSingleActor = false } = {}) => {
   if (!verifiedBy && !allowSystemActor) throw RefundError("VERIFIER_REQUIRED", 401);
 
   return runTxn(async (session) => {
@@ -580,15 +629,18 @@ export const verifyRefund = async (refundId, verifiedBy, { note = null, actorRol
     const refund = await Refund.findById(refundId).session(session);
     if (!refund) throw RefundError("REFUND_NOT_FOUND", 404);
 
-    assertDistinctActors(
-      [["Verifier", verifiedBy, "Maker", refund.initiatedBy]],
-      "Refund verifier cannot be the same user who created the draft"
-    );
+    if (!allowSingleActor) {
+      assertDistinctActors(
+        [["Verifier", verifiedBy, "Maker", refund.initiatedBy]],
+        "Refund verifier cannot be the same user who created the draft"
+      );
+    }
 
     const prev = refund.status;
     transition(refund, "status", REFUND_TRANSITIONS, "verified");
     refund.verifiedBy = verifiedBy;
     refund.verifiedAt = new Date();
+    refund.awaitingApproval = true;
     await refund.save(opts);
 
     if (refund.approvalRequestId) {
@@ -598,6 +650,7 @@ export const verifyRefund = async (refundId, verifiedBy, { note = null, actorRol
         actorRole,
         note,
         session,
+        allowSingleActor,
       });
     }
 
@@ -617,7 +670,7 @@ export const verifyRefund = async (refundId, verifiedBy, { note = null, actorRol
   }, { op: "verifyRefund", details: { refundId: String(refundId) } });
 };
 
-export const approveRefund = async (refundId, approvedBy, { note = null, actorRole = "Owner", allowSystemActor = false } = {}) => {
+export const approveRefund = async (refundId, approvedBy, { note = null, actorRole = "Owner", allowSystemActor = false, allowSingleActor = false } = {}) => {
   if (!approvedBy && !allowSystemActor) throw RefundError("APPROVER_REQUIRED", 401);
 
   const policy = await getRefundPolicy();
@@ -627,13 +680,15 @@ export const approveRefund = async (refundId, approvedBy, { note = null, actorRo
     const doc = await Refund.findById(refundId).session(session);
     if (!doc) throw RefundError("REFUND_NOT_FOUND", 404);
 
-    assertDistinctActors(
-      [
-        ["Approver", approvedBy, "Maker", doc.initiatedBy],
-        ["Approver", approvedBy, "Verifier", doc.verifiedBy],
-      ],
-      "Refund approver must be distinct from the draft creator and verifier"
-    );
+    if (!allowSingleActor) {
+      assertDistinctActors(
+        [
+          ["Approver", approvedBy, "Maker", doc.initiatedBy],
+          ["Approver", approvedBy, "Verifier", doc.verifiedBy],
+        ],
+        "Refund approver must be distinct from the draft creator and verifier"
+      );
+    }
 
     const needsHigherApprover = doc.netRefundPaise > policy.REFUND_DUAL_APPROVAL_ABOVE_PAISE;
     if (needsHigherApprover && !["owner", "finance_approver"].includes(String(actorRole || "").toLowerCase())) {
@@ -754,10 +809,13 @@ export const approveRefund = async (refundId, approvedBy, { note = null, actorRo
         actorRole,
         note,
         session,
+        allowSingleActor,
       });
     }
 
-    if (doc.reportId) {
+    // Manual-bank refunds stay unresolved until the UTR is actually recorded;
+    // the gateway reverse rail keeps its historical resolve-on-approval flow.
+    if (doc.reportId && doc.rail !== "manual_bank") {
       await Report.updateOne(
         { _id: doc.reportId, status: { $in: ["open", "under_review"] } },
         {
@@ -819,6 +877,7 @@ export const rejectRefund = async (refundId, rejectedBy, { reason = null, actorR
     doc.rejectedBy = rejectedBy;
     doc.rejectedAt = new Date();
     doc.rejectionReason = String(reason).trim();
+    doc.awaitingApproval = false;
 
     if (doc.sideEffectsApplied) {
       await releaseRefundHolds(doc, { session });
@@ -1218,6 +1277,7 @@ export const approveRefundAbandonment = async ({
       doc.abandonedAt = now;
       doc.abandonedBy = approvedBy;
       doc.abandonApprovedBy = approvedBy;
+      doc.awaitingApproval = false;
       doc.abandonReason = cleanReason;
       doc.abandonmentLedgerKeys = reversedLedgerKeys;
       doc.creditNoteVoidedAt = creditNote ? now : doc.creditNoteVoidedAt;
@@ -1422,6 +1482,7 @@ export const recordManualCustomerPayout = async ({
   executedBy,
   actorRole = "Admin",
   note = null,
+  allowSingleActor = false,
 }) => {
   const recorder = recordedBy || executedBy;
   if (!recorder) throw RefundError("RECORDER_REQUIRED", 401);
@@ -1446,14 +1507,18 @@ export const recordManualCustomerPayout = async ({
   if (!cleanProof) {
     throw RefundError("PROOF_REQUIRED", 400, "Transfer proofUrl is required for manual bank refunds");
   }
+  if (!HTTP_URL_RE.test(cleanProof)) {
+    throw RefundError(
+      "INVALID_PROOF_URL",
+      400,
+      "proofUrl must be a valid http(s) receipt link"
+    );
+  }
   const now = new Date();
-  const transferAt = transferDate ? new Date(transferDate) : now;
-  if (Number.isNaN(transferAt.getTime())) {
-    throw RefundError("INVALID_TRANSFER_DATE", 400, "transferDate must be a valid date");
-  }
-  if (transferAt.getTime() > now.getTime()) {
-    throw RefundError("INVALID_TRANSFER_DATE", 400, "transferDate cannot be in the future");
-  }
+  const { transferAt, dateOnly: transferDateOnly } = parseManualTransferDate(
+    transferDate,
+    now
+  );
 
   let result;
   try {
@@ -1503,22 +1568,30 @@ export const recordManualCustomerPayout = async ({
         entityType: "CustomerRefundPayout",
         entityId: payout._id,
       }).session(session);
-      assertDistinctActors(
-        [
-          ["Recorder", recorder, "Approver", payout.approvedBy || approval?.approvedBy],
-          ["Recorder", recorder, "Requester", approval?.requestedBy],
-        ],
-        "Manual refund recorder must be distinct from the payout requester and approver"
-      );
+      if (!allowSingleActor) {
+        assertDistinctActors(
+          [
+            ["Recorder", recorder, "Approver", payout.approvedBy || approval?.approvedBy],
+            ["Recorder", recorder, "Requester", approval?.requestedBy],
+          ],
+          "Manual refund recorder must be distinct from the payout requester and approver"
+        );
+      }
 
       const approvedDecision = approval?.decisions?.find((d) => d.step === "approve");
       const approvedAt = payout.approvedAt || approvedDecision?.at || approval?.updatedAt || payout.updatedAt;
-      if (approvedAt && transferAt.getTime() < new Date(approvedAt).getTime()) {
-        throw RefundError(
-          "INVALID_TRANSFER_DATE",
-          400,
-          "transferDate cannot be earlier than the payout approval"
-        );
+      if (approvedAt) {
+        const approvedDate = new Date(approvedAt);
+        const earlierThanApproval = transferDateOnly
+          ? utcDayStart(transferAt).getTime() < utcDayStart(approvedDate).getTime()
+          : transferAt.getTime() < approvedDate.getTime();
+        if (earlierThanApproval) {
+          throw RefundError(
+            "INVALID_TRANSFER_DATE",
+            400,
+            "transferDate cannot be earlier than the payout approval"
+          );
+        }
       }
 
       await ensureRefundFundsHeld(refund, { session });
@@ -1633,6 +1706,7 @@ export const recordManualCustomerPayout = async ({
           actorRole,
           note,
           session,
+          allowSingleActor,
         });
       }
 
@@ -1650,6 +1724,7 @@ export const recordManualCustomerPayout = async ({
           proofUrl: cleanProof,
           amountPaise: paid.amountPaise,
           idempotent: false,
+          singleActorOverride: Boolean(allowSingleActor),
         },
         reason: note,
         session,

@@ -32,6 +32,7 @@ import {
 } from "../Services/penaltyPolicyService.js";
 import {
   recommendPostCompletionPenalty,
+  applyPostCompletionPenaltyDirect,
   approvePostCompletionPenalty,
   rejectPostCompletionPenalty,
   waivePostCompletionPenalty,
@@ -268,8 +269,17 @@ export const adminListComplaints = async (req, res) => {
 export const adminGetComplaint = async (req, res) => {
   try {
     await assertReportInAdminDistrict(req, req.params.id);
-    const { report, booking, payment, reserveHolds, defaults } = await adminGetComplaintInternal(req.params.id);
-    return ok(res, 200, "Complaint detail", { report, booking, payment, reserveHolds, defaults });
+    const { report, booking, payment, reserveHolds, refund, customerPayout, defaults } =
+      await adminGetComplaintInternal(req.params.id);
+    return ok(res, 200, "Complaint detail", {
+      report,
+      booking,
+      payment,
+      reserveHolds,
+      refund,
+      customerPayout,
+      defaults,
+    });
   } catch (e) {
     return fail(res, e.statusCode || 500, e.message);
   }
@@ -558,6 +568,36 @@ export const adminRecommendComplaintPenalty = async (req, res) => {
       noChange ? "Penalty recommendation already pending" : "Penalty recommended for Owner approval",
       { report }
     );
+  } catch (e) {
+    return fail(res, e.statusCode || 500, e.message);
+  }
+};
+
+export const ownerApplyComplaintPenalty = async (req, res) => {
+  try {
+    await assertReportInAdminDistrict(req, req.params.id);
+    const { amountPaise, amountRupees, compensationPaise, note } = req.body || {};
+    const parsedAmountPaise =
+      amountPaise != null
+        ? amountPaise
+        : amountRupees != null
+          ? rupeesToPaise(amountRupees)
+          : null;
+
+    const result = await applyPostCompletionPenaltyDirect({
+      reportId: req.params.id,
+      amountPaise: parsedAmountPaise,
+      compensationPaise,
+      note,
+      adminUser: req.user,
+    });
+    return ok(res, 200, result.noChange ? "Penalty already applied" : "Penalty applied", {
+      report: result.report,
+      reserveDebitedPaise: result.reserveDebitedPaise || 0,
+      availableDebitedPaise: result.availableDebitedPaise || 0,
+      duesAddedPaise: result.duesAddedPaise || 0,
+      customerDuesAddedPaise: result.customerDuesAddedPaise || 0,
+    });
   } catch (e) {
     return fail(res, e.statusCode || 500, e.message);
   }

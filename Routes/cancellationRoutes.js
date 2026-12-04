@@ -10,6 +10,7 @@ import {
   getCancellationPolicies,
   listCancellations,
   publishCancellationPolicy,
+  recordCancellationRefund,
   saveCancellationPolicy,
   updateCancellationNote,
   waiveCancellationFee,
@@ -48,6 +49,13 @@ router.put(
   authorizeRoles("Admin", "Owner"),
   requireScreenPermission("scheduling", "modify_bookings"),
   updateCancellationNote
+);
+router.post(
+  "/cancellations/:id/manual-refund",
+  Auth,
+  authorizeRoles("Admin", "Owner"),
+  requireScreenPermission("complaints", "record_manual_refund"),
+  recordCancellationRefund
 );
 router.post(
   "/cancellations/:id/waive",

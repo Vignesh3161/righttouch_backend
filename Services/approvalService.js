@@ -67,6 +67,7 @@ export const verifyApproval = async ({
   actorRole = "Admin",
   note = null,
   session = null,
+  allowSingleActor = false,
 }) => {
   const opts = session ? { session } : {};
   const doc = await ApprovalRequest.findById(approvalId).session(session);
@@ -76,10 +77,12 @@ export const verifyApproval = async ({
     throw err;
   }
 
-  assertDistinctActors(
-    [["Verifier", verifiedBy, "Maker", doc.requestedBy]],
-    "Verifier cannot be the same user who created the request"
-  );
+  if (!allowSingleActor) {
+    assertDistinctActors(
+      [["Verifier", verifiedBy, "Maker", doc.requestedBy]],
+      "Verifier cannot be the same user who created the request"
+    );
+  }
 
   const prev = doc.status;
   transition(doc, "status", APPROVAL_TRANSITIONS, "verified");
@@ -108,6 +111,7 @@ export const approveApproval = async ({
   actorRole = "Owner",
   note = null,
   session = null,
+  allowSingleActor = false,
 }) => {
   const opts = session ? { session } : {};
   const doc = await ApprovalRequest.findById(approvalId).session(session);
@@ -117,13 +121,15 @@ export const approveApproval = async ({
     throw err;
   }
 
-  assertDistinctActors(
-    [
-      ["Approver", approvedBy, "Maker", doc.requestedBy],
-      ["Approver", approvedBy, "Verifier", doc.verifiedBy],
-    ],
-    "Approver must be distinct from maker and verifier"
-  );
+  if (!allowSingleActor) {
+    assertDistinctActors(
+      [
+        ["Approver", approvedBy, "Maker", doc.requestedBy],
+        ["Approver", approvedBy, "Verifier", doc.verifiedBy],
+      ],
+      "Approver must be distinct from maker and verifier"
+    );
+  }
 
   const prev = doc.status;
   transition(doc, "status", APPROVAL_TRANSITIONS, "approved");
@@ -188,6 +194,7 @@ export const markApprovalExecuted = async ({
   actorRole = "Owner",
   note = null,
   session = null,
+  allowSingleActor = false,
 }) => {
   const opts = session ? { session } : {};
   const doc = await ApprovalRequest.findById(approvalId).session(session);
@@ -197,13 +204,15 @@ export const markApprovalExecuted = async ({
     throw err;
   }
 
-  assertDistinctActors(
-    [
-      ["Executor", executedBy, "Maker", doc.requestedBy],
-      ["Executor", executedBy, "Approver", doc.approvedBy],
-    ],
-    "Executor must be distinct from maker and approver"
-  );
+  if (!allowSingleActor) {
+    assertDistinctActors(
+      [
+        ["Executor", executedBy, "Maker", doc.requestedBy],
+        ["Executor", executedBy, "Approver", doc.approvedBy],
+      ],
+      "Executor must be distinct from maker and approver"
+    );
+  }
 
   const prev = doc.status;
   transition(doc, "status", APPROVAL_TRANSITIONS, "executed");

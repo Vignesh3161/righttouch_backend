@@ -16,6 +16,7 @@ import {
   adminGetRefundDetail,
   adminRequestRefundAbandonment,
   adminApproveRefundAbandonment,
+  adminRecordComplaintManualRefund,
 } from "../Controllers/refundController.js";
 import {
   adminListComplaints,
@@ -39,6 +40,7 @@ import {
   adminListPenaltyPolicyRules,
   ownerUpsertPenaltyPolicyRule,
   adminRecommendComplaintPenalty,
+  ownerApplyComplaintPenalty,
   ownerApproveComplaintPenalty,
   ownerRejectComplaintPenalty,
   ownerWaiveComplaintPenalty,
@@ -98,6 +100,13 @@ router.post("/complaints", Auth, admin, canManageComplaints, adminCreateComplain
 router.get("/complaints/:id", Auth, admin, canViewComplaints, adminGetComplaint);
 router.post("/complaints/:id/reject", Auth, admin, canManageComplaints, adminRejectComplaint);
 router.post("/complaints/:id/status", Auth, admin, canManageComplaints, adminUpdateComplaintStatus);
+router.post(
+  "/complaints/:id/manual-refund",
+  Auth,
+  staff,
+  canRecordManualRefund,
+  adminRecordComplaintManualRefund
+);
 router.post("/complaints/:id/assign", Auth, admin, canManageComplaints, adminAssignComplaint);
 router.post("/complaints/:id/notes", Auth, admin, canManageComplaints, adminAddInternalNote);
 router.post("/complaints/:id/request-info", Auth, admin, canManageComplaints, adminRequestComplaintInfo);
@@ -106,9 +115,10 @@ router.post("/complaints/:id/reopen", Auth, owner, ownerReopenComplaint);
 
 // Penalty & Reversal workflow (Admin with adjudicate_penalties can recommend, approve, reject, or waive within assigned district)
 router.post("/complaints/:id/penalty/recommend", Auth, admin, canAdjudicatePenalties, adminRecommendComplaintPenalty);
-router.post("/complaints/:id/penalty/approve", Auth, admin, canAdjudicatePenalties, ownerApproveComplaintPenalty);
-router.post("/complaints/:id/penalty/reject", Auth, admin, canAdjudicatePenalties, ownerRejectComplaintPenalty);
-router.post("/complaints/:id/penalty/waive", Auth, admin, canAdjudicatePenalties, ownerWaiveComplaintPenalty);
+router.post("/complaints/:id/penalty/apply", Auth, owner, ownerApplyComplaintPenalty);
+router.post("/complaints/:id/penalty/approve", Auth, owner, ownerApproveComplaintPenalty);
+router.post("/complaints/:id/penalty/reject", Auth, owner, ownerRejectComplaintPenalty);
+router.post("/complaints/:id/penalty/waive", Auth, owner, ownerWaiveComplaintPenalty);
 router.post("/complaints/:id/penalty/reversal/recommend", Auth, admin, canAdjudicatePenalties, adminRecommendComplaintPenaltyReversal);
 router.post("/complaints/:id/penalty/reversal/approve", Auth, admin, canAdjudicatePenalties, ownerApproveComplaintPenaltyReversal);
 router.post("/complaints/:id/penalty/reversal/reject", Auth, admin, canAdjudicatePenalties, ownerRejectComplaintPenaltyReversal);
