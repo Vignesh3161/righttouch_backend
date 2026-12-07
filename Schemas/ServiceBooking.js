@@ -1017,6 +1017,10 @@ serviceBookingSchema.index({ technicianId: 1, slotKey: 1, status: 1 });
 serviceBookingSchema.index({ slotStartAt: 1, status: 1 });
 serviceBookingSchema.index({ lateCompletionAtRisk: 1, status: 1 });
 
+// Rebroadcast worker hot path (pending/broadcasted jobs due for re-matching).
+serviceBookingSchema.index({ status: 1, technicianId: 1, autoCancelAt: 1, lastRebroadcastAt: 1 });
+serviceBookingSchema.index({ status: 1, lastRebroadcastAt: 1 });
+
 // Scheduled job pool hot paths
 serviceBookingSchema.index({ "scheduledPool.enabled": 1, status: 1, scheduledAt: 1, technicianId: 1 });
 serviceBookingSchema.index({

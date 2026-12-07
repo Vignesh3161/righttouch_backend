@@ -35,6 +35,12 @@ import { assertCustomerCanBook } from "../Services/strikeService.js";
 import { notifyCustomerOfRebroadcast } from "../Utils/sendReminder.js";
 import { emitAdminDashboardEvent } from "../Utils/adminRealtime.js";
 import { SOCKET_EVENTS } from "../Utils/socketConstants.js";
+import {
+  emitBookingStatusToCustomer,
+  haversineKm,
+  estimateEtaMinutes,
+  bookingStatusLabel,
+} from "../Utils/customerRealtime.js";
 import { computeBookingSlaState, buildSlaMongoClauses } from "../Utils/bookingSla.js";
 import {
   assertDistrictInScope,
@@ -190,6 +196,22 @@ export const fireBookingCompletedSideEffects = async (booking, technicianProfile
         message: "Service completed successfully",
         type: "BOOKING_COMPLETED",
       });
+    }
+    try {
+      const technicianForEvent = targetTechId
+        ? await TechnicianProfile.findById(targetTechId)
+            .select("userId profileImage ratingSummary")
+            .populate({ path: "userId", select: "fname lname mobileNumber" })
+            .lean()
+        : null;
+      emitBookingStatusToCustomer({
+        io,
+        booking,
+        status: "completed",
+        technician: technicianForEvent,
+      });
+    } catch (emitErr) {
+      console.error("completion customer emit error:", emitErr.message);
     }
     emitAdminDashboardEvent(SOCKET_EVENTS.BOOKING_COMPLETED, {
       bookingId: String(booking._id),
@@ -2329,6 +2351,27 @@ export const updateBookingStatus = async (req, res) => {
       status,
     });
 
+    // 📱 Customer live status — canonical event + legacy aliases so the
+    // booking detail screen updates without a manual refresh.
+    try {
+      const technicianForEvent = await TechnicianProfile.findById(technicianProfileId)
+        .select("userId profileImage ratingSummary")
+        .populate({ path: "userId", select: "fname lname mobileNumber" })
+        .lean();
+      emitBookingStatusToCustomer({
+        io: req.io,
+        booking: updatedBooking,
+        status,
+        technician: technicianForEvent,
+        extra: {
+          districtId: booking.districtId ? String(booking.districtId) : null,
+          slotStartAt: booking.slotStartAt || null,
+        },
+      });
+    } catch (emitErr) {
+      console.error("updateBookingStatus customer emit error:", emitErr.message);
+    }
+
     return res.status(200).json({
       success: true,
       message: "Status updated",
@@ -2928,6 +2971,14 @@ export const cancelBooking = async (req, res) => {
         type: "BOOKING_CANCELLED",
       });
     }
+    if (req.io) {
+      emitBookingStatusToCustomer({
+        io: req.io,
+        booking: cancelled,
+        status: "cancelled",
+        extra: { cancelReason: "customer_cancel" },
+      });
+    }
 
     let settlement = null;
     let settlementFailed = false;
@@ -3323,6 +3374,15 @@ export const technicianCancelBooking = async (req, res) => {
         req.io.to(`customer_${booking.customerId}`).emit("booking_cancelled", {
           ...toBookingCancelledDTO(booking, "technician_cancel"),
           message: "Your technician had to cancel. The booking has been cancelled."
+        });
+        emitBookingStatusToCustomer({
+          io: req.io,
+          booking,
+          status: "cancelled",
+          extra: {
+            cancelReason: "technician_cancel",
+            message: "Your technician had to cancel. The booking has been cancelled.",
+          },
         });
       }
     }
@@ -4279,6 +4339,104 @@ export const getCustomerBookingById = async (req, res) => {
 };
 
 /* =====================================================
+   GET LIVE TRACKING (CUSTOMER - ISOLATED)
+   Returns technician location + ETA for an active booking.
+===================================================== */
+const TRACKING_ACTIVE_STATUSES = ["accepted", "assigned", "on_the_way", "reached", "in_progress"];
+
+export const getCustomerBookingTracking = async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (req.user?.role !== "Customer") {
+      return res.status(403).json({ success: false, message: "Customer access only" });
+    }
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ success: false, message: "Invalid booking ID" });
+    }
+
+    const booking = await ServiceBooking.findOne({ _id: id, customerId: req.user.userId })
+      .select(
+        "status bookingType scheduledAt scheduledDateLocal scheduledTimeLocal slotLabel addressSnapshot customerId technicianId districtId"
+      )
+      .populate({
+        path: "technicianId",
+        select: "userId profileImage workStatus ratingSummary location locationUpdatedAt",
+        populate: { path: "userId", select: "fname lname mobileNumber" },
+      })
+      .lean();
+
+    if (!booking) {
+      return res.status(404).json({ success: false, message: "Booking not found" });
+    }
+
+    const status = normalizeBookingStatus(booking.status);
+    const technician = booking.technicianId && typeof booking.technicianId === "object"
+      ? booking.technicianId
+      : null;
+
+    let location = null;
+    let distanceKm = null;
+    let etaMinutes = null;
+    let stale = true;
+
+    const coords = technician?.location?.coordinates;
+    if (Array.isArray(coords) && coords.length === 2) {
+      const [lng, lat] = coords;
+      location = {
+        latitude: Number(lat),
+        longitude: Number(lng),
+        updatedAt: technician.locationUpdatedAt || null,
+      };
+      const updatedAtMs = technician.locationUpdatedAt
+        ? new Date(technician.locationUpdatedAt).getTime()
+        : 0;
+      stale = !updatedAtMs || Date.now() - updatedAtMs > 90 * 1000;
+
+      const destLat = booking.addressSnapshot?.latitude;
+      const destLng = booking.addressSnapshot?.longitude;
+      if (destLat != null && destLng != null) {
+        distanceKm = haversineKm(lat, lng, destLat, destLng);
+        etaMinutes = estimateEtaMinutes(distanceKm);
+      }
+    }
+
+    const user = technician?.userId && typeof technician.userId === "object" ? technician.userId : {};
+    return res.status(200).json({
+      success: true,
+      message: "Tracking fetched successfully",
+      result: {
+        bookingId: String(booking._id),
+        status,
+        statusLabel: bookingStatusLabel(status),
+        isActive: TRACKING_ACTIVE_STATUSES.includes(status),
+        technician: technician
+          ? {
+              id: String(technician._id),
+              name: [user.fname, user.lname].filter(Boolean).join(" ").trim() || "Your technician",
+              phone: user.mobileNumber || null,
+              image: technician.profileImage || null,
+              rating:
+                technician.ratingSummary?.average ??
+                technician.ratingSummary?.avg ??
+                null,
+            }
+          : null,
+        location,
+        distanceKm,
+        etaMinutes,
+        stale,
+        updatedAt: new Date().toISOString(),
+      },
+    });
+  } catch (error) {
+    return res.status(error?.statusCode || 500).json({
+      success: false,
+      message: error.message,
+    });
+  }
+};
+
+/* =====================================================
    GET CANCELLATION REASONS (ALL ROLES)
 ===================================================== */
 export const getCancellationReasons = async (req, res) => {
@@ -4674,6 +4832,14 @@ export const adminCancelBooking = async (req, res) => {
         cancelledBy: "admin",
         reason: cleanReason,
       });
+      if (customerId) {
+        emitBookingStatusToCustomer({
+          io,
+          booking: cancelledBooking,
+          status: "cancelled",
+          extra: { cancelReason: cleanReason, cancelledBy: "admin" },
+        });
+      }
     }
 
     return res.status(200).json({

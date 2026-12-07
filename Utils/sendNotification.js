@@ -1,4 +1,5 @@
 import { SOCKET_EVENTS, SOCKET_ROOMS } from "./socketConstants.js";
+import { emitBookingStatusToCustomer } from "./customerRealtime.js";
 import { toJobNewDTO } from "./socketDTO.js";
 import { checkTechnicianActivation } from "./technicianActivation.js";
 import { recordAck } from "./socketMetrics.js";
@@ -680,6 +681,11 @@ export const notifyCustomerJobAccepted = async (io, customerProfileId, jobData) 
     if (io) {
       io.to(userRoom).emit(SOCKET_EVENTS.BOOKING_ACCEPTED, notificationPayload);
       io.to(userRoom).emit(SOCKET_EVENTS.JOB_ACCEPTED_NOTIFY, notificationPayload);
+      io.to(userRoom).emit(SOCKET_EVENTS.BOOKING_STATUS_UPDATED, {
+        ...notificationPayload,
+        status: "accepted",
+        statusLabel: "Technician assigned",
+      });
       io.to(userRoom).emit(SOCKET_EVENTS.NOTIFICATION_NEW, {
         type: "BOOKING_ACCEPTED",
         title: "Technician Assigned!",
@@ -690,6 +696,11 @@ export const notifyCustomerJobAccepted = async (io, customerProfileId, jobData) 
 
       // Legacy room support
       io.to(custRoom).emit(SOCKET_EVENTS.JOB_ACCEPTED_NOTIFY, notificationPayload);
+      io.to(custRoom).emit(SOCKET_EVENTS.BOOKING_STATUS_UPDATED, {
+        ...notificationPayload,
+        status: "accepted",
+        statusLabel: "Technician assigned",
+      });
       // Admin dashboard live feed
       io.to(SOCKET_ROOMS.ADMIN_DASHBOARD).emit(SOCKET_EVENTS.BOOKING_ACCEPTED, notificationPayload);
       console.log(`⚡ [BOOKING_ACCEPTED EMIT] Emitted to Customer ${customerProfileId} (rooms: ${userRoom}, ${custRoom})`);

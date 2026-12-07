@@ -121,6 +121,13 @@ const notifyCustomer = async (booking, message, io) => {
                 ...toBookingCancelledDTO(booking, booking.cancelReason || "no_technician_accept"),
                 message
             });
+            const { emitBookingStatusToCustomer } = await import("./customerRealtime.js");
+            emitBookingStatusToCustomer({
+                io,
+                booking,
+                status: "cancelled",
+                extra: { cancelReason: booking.cancelReason || "no_technician_accept", message },
+            });
         }
     } catch (err) {
         console.error("notifyCustomer error:", err.message);
@@ -306,10 +313,12 @@ export const initBookingCrons = (io) => {
             if (!dbReady()) return;
             const now = new Date();
             const tenMinsAgo = new Date(now.getTime() - 10 * 60 * 1000);
-            
-            // Only re-broadcast jobs that haven't been rebroadcast in 10 mins
-            // AND have had changes (new techs online, location updates, etc.)
-            // Track via jobChangedAt which is updated on tech location changes
+
+            // Only consider jobs that were not re-broadcast recently. The
+            // legacy `$expr: jobChangedAt > lastRebroadcastAt` clause is gone:
+            // `jobChangedAt` is never written anywhere, so it never fired and
+            // every pending job was re-matched every cycle. Instead we rely on
+            // `lastRebroadcastAt` + the live-offer check below.
             const jobsToBroadcast = await ServiceBooking.find({
                 status: { $in: ["pending", "broadcasted"] },
                 technicianId: null,
@@ -319,25 +328,46 @@ export const initBookingCrons = (io) => {
                 $or: [
                   { lastRebroadcastAt: { $exists: false } },
                   { lastRebroadcastAt: { $lt: tenMinsAgo } },
-                  { 
-                    $expr: { $gt: ["$jobChangedAt", "$lastRebroadcastAt"] }
-                  }
                 ],
-            }).select("_id").sort({ createdAt: 1 }).limit(20);
+            })
+              .select("_id")
+              .sort({ createdAt: 1 })
+              .limit(10)
+              .lean();
 
             for (const { _id } of jobsToBroadcast) {
-                const claimed = await claimLease(_id, "rebroadcast-worker");
-                if (!claimed) continue;
-                try {
-                    await matchAndBroadcastBooking(_id, io);
-                    // Update lastRebroadcastAt after successful rebroadcast
+                // ⚡ Skip jobs that still have live, unexpired offers. Re-running
+                // the full matching engine while technicians already hold an
+                // offer is pure waste (and re-notifies them after dedupe).
+                const liveOffer = await JobBroadcast.exists({
+                    bookingId: _id,
+                    status: "sent",
+                    expiresAt: { $gt: now },
+                });
+                if (liveOffer) {
                     await ServiceBooking.updateOne(
                       { _id },
                       { $set: { lastRebroadcastAt: new Date() } }
-                    );
-                    console.log(`[Cron:Broadcast] Re-broadcasted job ${_id}`);
+                    ).catch(() => {});
+                    continue;
+                }
+
+                const claimed = await claimLease(_id, "rebroadcast-worker");
+                if (!claimed) continue;
+                let matched = false;
+                try {
+                    await matchAndBroadcastBooking(_id, io);
+                    matched = true;
+                } catch (err) {
+                    console.error("[Cron:match error]", { bookingId: _id, error: err.message });
                 } finally {
                     await releaseLease(_id, "rebroadcast-worker");
+                    if (matched) {
+                        await ServiceBooking.updateOne(
+                          { _id },
+                          { $set: { lastRebroadcastAt: new Date() } }
+                        ).catch(() => {});
+                    }
                 }
             }
         } catch (err) {

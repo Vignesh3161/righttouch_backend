@@ -70,12 +70,28 @@ export const getMyJobs = async (req, res) => {
     }
 
     const jobs = await fetchTechnicianJobsInternal(technicianProfileId);
-    
+
+    // 📑 Instant vs Scheduled feed separation. The client can request
+    // `?type=instant` or `?type=schedule`; default returns both for
+    // backwards compatibility.
+    const requestedType = String(req.query?.type || "").trim().toLowerCase();
+    const typeFilteredJobs =
+      requestedType === "instant" || requestedType === "schedule"
+        ? jobs.filter((job) => {
+            const raw = job?.bookingType;
+            const normalized = raw === "schedule" ? "schedule" : "instant";
+            return normalized === requestedType;
+          })
+        : jobs;
+
     // Remove basePrice from jobs for technician view (safety)
-    const filteredJobs = jobs.map(job => {
+    const filteredJobs = typeFilteredJobs.map(job => {
       const jobObj = job.toObject ? job.toObject() : job;
       const { basePrice, ...jobData } = jobObj;
-      return jobData;
+      return {
+        ...jobData,
+        bookingType: jobData.bookingType === "schedule" ? "schedule" : "instant",
+      };
     });
 
     return res.status(200).json({ 

@@ -27,6 +27,26 @@ export const maskAccount = (acc) => {
   return `${"X".repeat(s.length - 4)}${s.slice(-4)}`;
 };
 
+// UPI VPA looks like local@bank. Keep the first 2 chars of the local part and
+// the bank handle, mask the rest (e.g. "jo****@okhdfcbank").
+export const maskUpi = (upi) => {
+  if (!upi) return upi;
+  const s = String(upi);
+  const at = s.indexOf("@");
+  if (at <= 0) return s;
+  const local = s.slice(0, at);
+  if (local.length <= 2) return `**${s.slice(at)}`;
+  return `${local.slice(0, 2)}${"*".repeat(local.length - 2)}${s.slice(at)}`;
+};
+
+// IFSC: keep the 4-letter bank code, mask the branch suffix.
+export const maskIfsc = (ifsc) => {
+  if (!ifsc) return ifsc;
+  const s = String(ifsc);
+  if (s.length < 8) return "XXXXXX";
+  return `${s.slice(0, 4)}******`;
+};
+
 /**
  * Single source of truth for bank-account dedup. Both KYC write paths
  * (submitTechnicianBankDetails and User profile update) MUST use this.

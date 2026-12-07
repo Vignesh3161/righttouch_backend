@@ -21,6 +21,7 @@ import CityZone from "../Schemas/CityZone.js";
 import { okLegacy } from "../Utils/apiResponse.js";
 import { getIo } from "../Utils/ioAccess.js";
 import { emitAdminDashboardEvent } from "../Utils/adminRealtime.js";
+import { emitTechnicianStateChanged, emitTechnicianForcedOffline } from "../Utils/technicianRealtime.js";
 import { broadcastAdminUnreadCounts } from "./adminNotificationController.js";
 import { SOCKET_ROOMS, SOCKET_EVENTS } from "../Utils/socketConstants.js";
 import { getDekForKycDoc, decryptBankDetails } from "../Utils/kycFieldCrypto.js";
@@ -1520,7 +1521,7 @@ export const getAllTechnicians = async (req, res) => {
 /* ================= GET TECHNICIAN BY ID ================= */
 // C3: self-or-privileged read. A technician may read only their own profile
 // via this endpoint; Admin/Owner may read any. Bank details are masked except
-// for the owning technician's own read (self-service preserved).
+// for the owning technician's own read and the Owner's view.
 export const getTechnicianById = async (req, res) => {
   try {
     const { id } = req.params;
@@ -1565,8 +1566,9 @@ export const getTechnicianById = async (req, res) => {
     }
 
     // Enrich with activation status AND enforce online prerequisites
+    // Full bank details are visible to the owning technician and to the Owner.
     const enrichedTechnician = await enrichTechnicianWithActivationStatus(technician, {
-      includeFullBank: Boolean(isSelf),
+      includeFullBank: Boolean(isSelf) || viewerRole === "Owner",
     });
     const enforcedTechnician = await enforceOnlinePrerequisites(enrichedTechnician);
 
@@ -1973,6 +1975,17 @@ export const updateTechnician = async (req, res) => {
       technicianId: String(technicianProfileId),
       isOnline: Boolean(updatedProfile?.availability?.isOnline),
     });
+    await emitTechnicianStateChanged({
+      technicianId: technicianProfileId,
+      userId,
+      action: availabilityChanged
+        ? (updatedProfile?.availability?.isOnline ? "went_online" : "went_offline")
+        : "profile_updated",
+      extra: {
+        isOnline: updatedProfile?.availability?.isOnline === true,
+        offlineReason: updatedProfile?.availability?.offlineReason || null,
+      },
+    }).catch(() => {});
 
     // TODO(api-contract): remove legacy broadcast/gps mirrors after clients migrate.
     return okLegacy(
@@ -2130,6 +2143,20 @@ export const updateTechnicianStatus = async (req, res) => {
       technicianId: String(technicianId),
       workStatus: technician.workStatus,
     });
+    await emitTechnicianStateChanged({
+      technicianId,
+      userId: technician.userId,
+      action: "work_status_updated",
+      extra: { workStatus: technician.workStatus },
+    }).catch(() => {});
+    if (workStatus === "suspended" || workStatus === "deleted") {
+      await emitTechnicianForcedOffline({
+        technicianId,
+        userId: technician.userId,
+        reason: `work_status:${workStatus}`,
+        message: `Your account is ${workStatus}. You have been set offline.`,
+      }).catch(() => {});
+    }
     broadcastAdminUnreadCounts(getIo());
 
     return res.status(200).json({
@@ -2382,6 +2409,20 @@ export const updateTechnicianTraining = async (req, res) => {
       technicianId: String(technicianId),
       trainingCompleted: technician.trainingCompleted,
     });
+    await emitTechnicianStateChanged({
+      technicianId,
+      userId: technician.userId,
+      action: "training_updated",
+      extra: { trainingCompleted: technician.trainingCompleted === true },
+    }).catch(() => {});
+    if (!trainingCompleted) {
+      await emitTechnicianForcedOffline({
+        technicianId,
+        userId: technician.userId,
+        reason: "training_incomplete",
+        message: "Training is incomplete. You have been set offline.",
+      }).catch(() => {});
+    }
 
     return res.status(200).json({
       success: true,

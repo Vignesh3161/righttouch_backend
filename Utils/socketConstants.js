@@ -20,6 +20,8 @@ export const SOCKET_EVENTS = {
     BOOKING_ARRIVED: "booking:arrived",
     BOOKING_COMPLETED: "booking:completed",
     BOOKING_CANCELLED: "booking:cancelled",
+    BOOKING_STATUS_UPDATED: "booking:status_updated", // Canonical customer status event
+    BOOKING_ETA_UPDATED: "booking:eta_updated", // Live ETA/distance to customer
     TECHNICIAN_STARTED_TRAVEL: "technician_started_travel",
     TECHNICIAN_ARRIVED: "technician_arrived",
 
@@ -31,6 +33,7 @@ export const SOCKET_EVENTS = {
     TECH_LOCATION_REQUIRED: "technician:location_required",
     TECH_OFFLINE: "technician:offline",
     TECH_SKILLS_UPDATED: "technician:skills_updated",
+    TECH_PROFILE_UPDATED: "technician:profile_updated",
     JOB_CANCELLED_BY_CUSTOMER: "job_cancelled_by_customer",
 
     // 📋 Job/Booking Events

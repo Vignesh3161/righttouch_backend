@@ -2,7 +2,7 @@ import User from "../Schemas/User.js";
 import TechnicianProfile from "../Schemas/TechnicianProfile.js";
 import TechnicianKyc from "../Schemas/TechnicianKYC.js";
 import { getDekForKycDoc, getOrCreateDekForKycDoc, encryptBankDetails, decryptBankDetails } from "../Utils/kycFieldCrypto.js";
-import { hashAccountNumber } from "../Utils/kycPrivacy.js";
+import { hashAccountNumber, maskIfsc, maskUpi } from "../Utils/kycPrivacy.js";
 import { toPlaintext } from "../Utils/kycEncryption.js";
 import { kmsDecryptDek } from "../Utils/kmsClient.js";
 import { normalizeAdminPermissions } from "../Utils/adminAccessCatalog.js";
@@ -28,9 +28,10 @@ const buildLocation = (lat, lng) => {
 };
 
 /**
- * Decrypts KYC identity and bank fields for admin listing.
+ * Decrypts KYC identity and bank fields for admin listing. Banking fields are
+ * only returned in full to the Owner; Admins receive masked IFSC/UPI.
  */
-const decryptAdminUserList = async (users) => {
+const decryptAdminUserList = async (users, { includeFullBank = false } = {}) => {
   const techUsers = users.filter((u) => u.technicianId);
   if (techUsers.length === 0) return;
   const kycDocs = await TechnicianKyc.find({
@@ -60,6 +61,10 @@ const decryptAdminUserList = async (users) => {
       u.bankDetails.accountHolderName = toPlaintext(u.bankDetails.accountHolderName, dek);
       u.bankDetails.ifscCode = toPlaintext(u.bankDetails.ifscCode, dek);
       u.bankDetails.upiId = toPlaintext(u.bankDetails.upiId, dek);
+      if (!includeFullBank) {
+        u.bankDetails.ifscCode = maskIfsc(u.bankDetails.ifscCode);
+        if (u.bankDetails.upiId) u.bankDetails.upiId = maskUpi(u.bankDetails.upiId);
+      }
     }
   }
 };
@@ -330,6 +335,20 @@ export const updateMyProfileInternal = async ({ userId, role, body }) => {
     kyc.bankVerificationStatus = "pending";
     kyc.bankEditableUntil = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
     await kyc.save();
+
+    // Bank data must never be stored in clear on the profile. Purge any
+    // legacy plaintext copy now that the encrypted KYC record is updated.
+    await TechnicianProfile.updateOne(
+      { _id: technicianProfile._id },
+      {
+        $unset: {
+          "bankDetails.accountNumber": "",
+          "bankDetails.ifscCode": "",
+          "bankDetails.accountName": "",
+          "bankDetails.upiId": "",
+        },
+      }
+    ).catch((err) => console.error("TechnicianProfile bank plaintext purge error:", err));
   }
 
   if (role === "Technician") {
@@ -399,6 +418,7 @@ export const getAllUsersInternal = async ({
   search,
   scopedDistrictIds = null,
   scopedDistrictNames = null,
+  includeFullBank = false,
 }) => {
   if (!role) {
     const err = new Error("Role is required");
@@ -745,7 +765,7 @@ export const getAllUsersInternal = async ({
       { $sort: { createdAt: -1 } },
     ]);
 
-    await decryptAdminUserList(users);
+    await decryptAdminUserList(users, { includeFullBank });
   } else {
     users = await User.find({ role, ...searchMatch }).select("-password");
   }

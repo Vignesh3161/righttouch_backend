@@ -3,10 +3,29 @@ import TechnicianProfile from "../Schemas/TechnicianProfile.js";
 import OperationalCity from "../Schemas/OperationalCity.js";
 import TechnicianDistrictPermission from "../Schemas/TechnicianDistrictPermission.js";
 import technicianDistrictService from "../Services/technicianDistrictService.js";
+import { emitTechnicianStateChanged } from "../Utils/technicianRealtime.js";
 import {
   assertDistrictInScope,
   assertTechnicianInAdminDistrict,
 } from "../Utils/districtScope.js";
+
+// Coverage changes must reach the technician instantly and re-run dispatch so
+// newly granted districts start receiving offers (and revoked ones stop).
+const refreshTechnicianCoverage = async ({ technicianId, districtId, io, action }) => {
+  await emitTechnicianStateChanged({ technicianId, action }).catch(() => {});
+  try {
+    const { revalidateTechniciansForService } = await import("../Utils/technicianLocation.js");
+    await revalidateTechniciansForService(null, districtId || null, null, io);
+  } catch (err) {
+    console.error("District coverage revalidation error:", err.message);
+  }
+  try {
+    const { broadcastPendingJobsToTechnician } = await import("../Utils/technicianMatching.js");
+    await broadcastPendingJobsToTechnician(technicianId, io);
+  } catch (err) {
+    console.error("District coverage broadcast error:", err.message);
+  }
+};
 
 const isOwnerOrAdmin = (req) => ["Owner", "Admin"].includes(req.user?.role);
 const isValidObjectId = (v) => mongoose.Types.ObjectId.isValid(v);
@@ -120,6 +139,13 @@ export const addTechnicianDistrictPermission = async (req, res) => {
       adminRole: req.user.role,
     });
 
+    await refreshTechnicianCoverage({
+      technicianId,
+      districtId,
+      io: req.io,
+      action: "district_permission_granted",
+    });
+
     return res.status(200).json({ success: true, message: result.message });
   } catch (err) {
     return res
@@ -166,6 +192,13 @@ export const toggleTechnicianDistrictPermission = async (req, res) => {
       adminRole: req.user.role,
     });
 
+    await refreshTechnicianCoverage({
+      technicianId,
+      districtId,
+      io: req.io,
+      action: isEnabled ? "district_permission_enabled" : "district_permission_disabled",
+    });
+
     return res.status(200).json({ success: true, message: result.message });
   } catch (err) {
     return res
@@ -205,6 +238,13 @@ export const removeTechnicianDistrictPermission = async (req, res) => {
       districtId,
       adminUserId: req.user.userId,
       adminRole: req.user.role,
+    });
+
+    await refreshTechnicianCoverage({
+      technicianId,
+      districtId,
+      io: req.io,
+      action: "district_permission_removed",
     });
 
     return res.status(200).json({ success: true, message: result.message });

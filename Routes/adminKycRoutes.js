@@ -30,15 +30,16 @@ router.get("/kyc/orphaned/list", authorizeRoles("Owner"), getOrphanedKyc);
 router.get("/kyc/:technicianId/full", canViewTech, getTechnicianKycFull);
 router.get("/kyc/:technicianId", canViewTech, getTechnicianKyc);
 
-// Admin edits technician KYC identity + bank details directly
+// Admin edits technician KYC identity details (bank is separate, Owner-only)
 router.put("/kyc/:technicianId", canVerifyKyc, adminUpdateTechnicianKycDetails);
-router.put("/bank/:technicianId", canVerifyKyc, adminUpdateTechnicianBankDetails);
+// Owner edits technician bank details directly (bank data is Owner-only)
+router.put("/bank/:technicianId", authorizeRoles("Owner"), canVerifyKyc, adminUpdateTechnicianBankDetails);
 router.put("/kyc/:technicianId/gstin", canVerifyKyc, adminUpdateTechnicianGstin);
 router.put("/gstin/:technicianId/verify", canVerifyKyc, verifyTechnicianGstin);
 
-// Admin verify / reject KYC + bank details
+// Owner verify / reject KYC + bank details
 router.put("/kyc/:technicianId/verify", canVerifyKyc, verifyTechnicianKyc);
-router.put("/bank/:technicianId/verify", canVerifyKyc, verifyBankDetails);
+router.put("/bank/:technicianId/verify", authorizeRoles("Owner"), canVerifyKyc, verifyBankDetails);
 
 // Cleanup (Owner-only)
 router.delete("/kyc/orphaned/cleanup/all", authorizeRoles("Owner"), deleteAllOrphanedKyc);

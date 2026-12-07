@@ -50,6 +50,7 @@ export const getAllUsers = async (req, res) => {
       search,
       scopedDistrictIds,
       scopedDistrictNames,
+      includeFullBank: req.user?.role === "Owner",
     });
     return res.status(200).json({ success: true, message: "Users fetched", result: users });
   } catch (err) {

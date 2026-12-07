@@ -274,8 +274,8 @@ const kycAdminLimiter = rateLimit({
 router.put("/kyc/verify", Auth, authorizeRoles("Admin", "Owner"), requireScreenPermission("technicians", "verify_kyc"), kycAdminLimiter, verifyTechnicianKyc);
 router.put("/technician/kyc/verify", Auth, authorizeRoles("Admin", "Owner"), requireScreenPermission("technicians", "verify_kyc"), kycAdminLimiter, verifyTechnicianKyc);
 
-router.put("/kyc/bank/verify", Auth, authorizeRoles("Admin", "Owner"), requireScreenPermission("technicians", "verify_kyc"), kycAdminLimiter, verifyBankDetails);
-router.put("/technician/kyc/bank/verify", Auth, authorizeRoles("Admin", "Owner"), requireScreenPermission("technicians", "verify_kyc"), kycAdminLimiter, verifyBankDetails);
+router.put("/kyc/bank/verify", Auth, authorizeRoles("Owner"), requireScreenPermission("technicians", "verify_kyc"), kycAdminLimiter, verifyBankDetails);
+router.put("/technician/kyc/bank/verify", Auth, authorizeRoles("Owner"), requireScreenPermission("technicians", "verify_kyc"), kycAdminLimiter, verifyBankDetails);
 
 router.delete("/deletekyc/:technicianId", Auth, authorizeRoles("Owner"), deleteTechnicianKyc);
 router.delete("/technician/deletekyc/:technicianId", Auth, authorizeRoles("Owner"), deleteTechnicianKyc);

@@ -12,12 +12,21 @@ import { getDistrictFromCoordinates } from "../Services/districtService.js";
 import { recordLocationUpdate } from "./socketMetrics.js";
 import { evaluateTechnicianEligibility } from "../Services/technicianEligibilityService.js";
 import { emitJobExpired, emitJobsChanged } from "./sendNotification.js";
+import { emitCustomerLocationUpdate, haversineKm, estimateEtaMinutes } from "./customerRealtime.js";
+import { emitAdminDashboardEvent } from "./adminRealtime.js";
+import { SOCKET_EVENTS } from "./socketConstants.js";
 import { STALENESS_SECONDS, normalizeCoordinates } from "./locationConfig.js";
 import { writeAuditLog } from "./audit.js";
 
 const STATIONARY_MONGO_WRITE_INTERVAL_MS = 20 * 1000;
 const STATIONARY_HISTORY_INTERVAL_MS = 60 * 1000;
 const lastHistoryWriteByTech = new Map();
+const lastCustomerEmitByBooking = new Map();
+const CUSTOMER_LOCATION_EMIT_INTERVAL_MS = 15 * 1000;
+// Admin dashboard live GPS badge: throttled, movement-only notifications so a
+// fleet of technicians cannot flood the privileged socket room.
+const lastAdminLocationEmitByTech = new Map();
+const ADMIN_LOCATION_EMIT_INTERVAL_MS = 60 * 1000;
 
 /**
  * Common logic to update technician location from HTTP or Socket.
@@ -212,6 +221,75 @@ export const handleLocationUpdate = async (
         geoAdd(technicianProfileId, longitude, latitude).catch(() => {});
     }
 
+    // 🚕 CUSTOMER LIVE TRACKING — if this technician is on an active job,
+    // forward the fresh ping to the customer's rooms (throttled). The customer
+    // booking detail screen renders status + ETA from this without polling.
+    if (isOnlineNow) {
+        try {
+            const activeBooking = await ServiceBooking.findOne({
+                technicianId: technicianProfileId,
+                status: { $in: ["accepted", "on_the_way", "reached", "in_progress"] },
+            })
+                .select("_id customerId status addressSnapshot")
+                .sort({ updatedAt: -1 })
+                .lean();
+
+            if (activeBooking) {
+                const bookingKey = String(activeBooking._id);
+                const lastEmit = lastCustomerEmitByBooking.get(bookingKey) || 0;
+                if (significantMove || nowMs - lastEmit >= CUSTOMER_LOCATION_EMIT_INTERVAL_MS) {
+                    lastCustomerEmitByBooking.set(bookingKey, nowMs);
+
+                    const techForEvent = await TechnicianProfile.findById(technicianProfileId)
+                        .select("userId profileImage ratingSummary")
+                        .populate({ path: "userId", select: "fname lname mobileNumber" })
+                        .lean();
+
+                    const destLat = activeBooking.addressSnapshot?.latitude;
+                    const destLng = activeBooking.addressSnapshot?.longitude;
+                    const distanceKm =
+                        destLat != null && destLng != null
+                            ? haversineKm(latitude, longitude, destLat, destLng)
+                            : null;
+
+                    emitCustomerLocationUpdate({
+                        io,
+                        customerId: activeBooking.customerId,
+                        bookingId: activeBooking._id,
+                        technician: techForEvent,
+                        location: { latitude, longitude },
+                        status: activeBooking.status,
+                        distanceKm,
+                        etaMinutes: distanceKm != null ? estimateEtaMinutes(distanceKm) : null,
+                        accuracy: coords.accuracy,
+                        locationUpdatedAt: nowDate,
+                    });
+                }
+            }
+        } catch (customerEmitErr) {
+            console.error("Customer location emit error:", customerEmitErr.message);
+        }
+    }
+
+    // 🖥 ADMIN LIVE GPS — throttled movement notifications keep the dashboard's
+    // online/GPS badges current without polling every technician row.
+    if (isOnlineNow && (significantMove || restoredOnline)) {
+        const lastAdminEmit = lastAdminLocationEmitByTech.get(techIdStr) || 0;
+        if (restoredOnline || nowMs - lastAdminEmit >= ADMIN_LOCATION_EMIT_INTERVAL_MS) {
+            lastAdminLocationEmitByTech.set(techIdStr, nowMs);
+            emitAdminDashboardEvent(SOCKET_EVENTS.TECH_LOCATION_UPDATE, {
+                technicianId: techIdStr,
+                userId: profile.userId ? String(profile.userId) : null,
+                isOnline: true,
+                latitude,
+                longitude,
+                accuracy: coords.accuracy ?? null,
+                locationUpdatedAt: nowDate.toISOString(),
+                restoredOnline,
+            });
+        }
+    }
+
     // 🏘 ZONE & DISTRICT RESOLUTION — resolve current physical district and zone from live GPS.
     // B-14: includeInactive so GPS inside a DEACTIVATED zone still records
     // that zone (truthful location state) instead of collapsing to null
@@ -259,8 +337,12 @@ export const handleLocationUpdate = async (
         }
 
         if (profile.cityZoneId) {
-            const insideZone = resolvedZoneId && String(resolvedZoneId) === String(profile.cityZoneId);
-            const currentlyMismatched = profile.zoneMismatch;
+            // Re-read fresh profile state from DB so concurrent location updates
+            // don't cause stale-mismatch races. This is cheap (single doc read)
+            // and ensures the flag always reflects the true latest state.
+            const freshProfile = await TechnicianProfile.findById(technicianProfileId).select("zoneMismatch cityZoneId locationUpdatedAt").lean();
+            const insideZone = resolvedZoneId && String(resolvedZoneId) === String(freshProfile.cityZoneId);
+            const currentlyMismatched = freshProfile.zoneMismatch === true;
 
             if (!insideZone && !currentlyMismatched) {
                 // Drifted outside → flag mismatch

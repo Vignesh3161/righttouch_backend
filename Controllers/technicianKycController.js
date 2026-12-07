@@ -1,5 +1,6 @@
 import { SOCKET_ROOMS, SOCKET_EVENTS } from "../Utils/socketConstants.js";
 import { emitAdminDashboardEvent } from "../Utils/adminRealtime.js";
+import { emitTechnicianStateChanged, emitTechnicianForcedOffline } from "../Utils/technicianRealtime.js";
 import { broadcastAdminUnreadCounts } from "./adminNotificationController.js";
 import { getIo } from "../Utils/ioAccess.js";
 import { sendPushNotification } from "../Utils/sendNotification.js";
@@ -9,7 +10,7 @@ import TechnicianKyc from "../Schemas/TechnicianKYC.js";
 import TechnicianProfile from "../Schemas/TechnicianProfile.js";
 import { getTechnicianJobEligibility } from "../Utils/technicianEligibility.js";
 import { getSignedKycUrl } from "../Utils/bunnyUpload.js";
-import { maskAadhaar, maskPan, maskAccount, hashAccountNumber, fingerprintBankDetails } from "../Utils/kycPrivacy.js";
+import { maskAadhaar, maskPan, maskAccount, maskUpi, maskIfsc, hashAccountNumber, fingerprintBankDetails } from "../Utils/kycPrivacy.js";
 import { writeAuditLog } from "../Utils/audit.js";
 import {
   getDekForKycDoc,
@@ -39,6 +40,9 @@ const isValidObjectId = mongoose.Types.ObjectId.isValid;
 const isOwnerOrAdmin = (req) =>
   req.user?.role === "Owner" || req.user?.role === "Admin";
 
+// Sensitive banking data is Owner-only. Admins get masked values.
+const isOwnerActor = (req) => req.user?.role === "Owner";
+
 /* ================= PII SAFETY HELPERS ================= */
 
 // Documents are stored as Cloudinary public_ids (private/authenticated
@@ -67,9 +71,10 @@ const toPlaintextKycCopy = async (kycDoc) => {
   return plain;
 };
 
-// Mask identity/bank PII on every non-self read. Decrypts first (fields are
-// encrypted at rest) then masks.
-const maskKycPii = async (kycDoc) => {
+// Mask identity/bank PII on every non-owner read. Decrypts first (fields are
+// encrypted at rest) then masks. Pass { fullBank: true } for Owner reads so
+// banking identifiers are returned in full while identity stays masked.
+const maskKycPii = async (kycDoc, { fullBank = false } = {}) => {
   if (!kycDoc) return kycDoc;
   const plain = await toPlaintextKycCopy(kycDoc);
   const masked = {
@@ -79,13 +84,33 @@ const maskKycPii = async (kycDoc) => {
     drivingLicenseNumber: maskPan(plain.drivingLicenseNumber),
   };
   if (plain.bankDetails) {
-    masked.bankDetails = {
-      ...plain.bankDetails,
-      accountNumber: maskAccount(plain.bankDetails.accountNumber),
-    };
+    masked.bankDetails = fullBank
+      ? { ...plain.bankDetails }
+      : {
+          ...plain.bankDetails,
+          accountNumber: maskAccount(plain.bankDetails.accountNumber),
+          ifscCode: maskIfsc(plain.bankDetails.ifscCode),
+        };
+    if (!fullBank && masked.bankDetails.upiId) {
+      masked.bankDetails.upiId = maskUpi(masked.bankDetails.upiId);
+    }
     delete masked.bankDetails.accountNumberHash;
   }
   return masked;
+};
+
+// Mask only the banking fields (identity left as-is). Used by the audited
+// full-PII endpoint so non-Owners still see identity but never full bank data.
+const maskBankPii = (plainBank) => {
+  if (!plainBank) return plainBank;
+  const out = {
+    ...plainBank,
+    accountNumber: maskAccount(plainBank.accountNumber),
+    ifscCode: maskIfsc(plainBank.ifscCode),
+  };
+  if (out.upiId) out.upiId = maskUpi(out.upiId);
+  delete out.accountNumberHash;
+  return out;
 };
 
 // Persist offline enforcement — mutating only the response copy is cosmetic
@@ -322,30 +347,20 @@ export const submitTechnicianBankDetails = async (req, res) => {
     kyc.set(updateData);
     await kyc.save();
 
-    // Synchronize plaintext bank details directly to TechnicianProfile for immediate access
+    // Bank details live ONLY in the encrypted KYC record above. Purge any
+    // legacy plaintext copy so account number / IFSC / UPI are never stored
+    // in clear on the technician profile.
     await TechnicianProfile.updateOne(
       { _id: technicianProfileId },
       {
-        $set: {
-          "bankDetails.accountNumber": processedBankDetails.accountNumber
-            ? String(processedBankDetails.accountNumber).trim()
-            : null,
-          "bankDetails.ifscCode": processedBankDetails.ifscCode
-            ? String(processedBankDetails.ifscCode).trim()
-            : null,
-          "bankDetails.accountName": processedBankDetails.accountHolderName
-            ? String(processedBankDetails.accountHolderName).trim()
-            : null,
-          "bankDetails.bankName": processedBankDetails.bankName
-            ? String(processedBankDetails.bankName).trim()
-            : null,
-          "bankDetails.branchName": processedBankDetails.branchName
-            ? String(processedBankDetails.branchName).trim()
-            : null,
-          "bankDetails.upiId": processedBankDetails.upiId || null,
+        $unset: {
+          "bankDetails.accountNumber": "",
+          "bankDetails.ifscCode": "",
+          "bankDetails.accountName": "",
+          "bankDetails.upiId": "",
         },
       }
-    ).catch((err) => console.error("TechnicianProfile bankDetails sync error:", err));
+    ).catch((err) => console.error("TechnicianProfile bank plaintext purge error:", err));
 
     // NOTE: bank verification resets to pending on change; the manual
     // mark-paid flow re-verifies (verified flag + fingerprint) at payout time.
@@ -559,7 +574,7 @@ export const getAllTechnicianKyc = async (req, res) => {
       }
 
       kyc.push({
-        ...(await maskKycPii(k)),
+        ...(await maskKycPii(k, { fullBank: isOwnerActor(req) })),
         documents: signKycDocuments(k.documents),
         technicianId: technicianResult,
         technicianIdRaw,
@@ -666,19 +681,8 @@ export const getTechnicianKyc = async (req, res) => {
       }
     }
 
-    const plain = await toPlaintextKycCopy(kycDoc);
-    const masked = await maskKycPii(kycDoc);
-    const baseKyc = isPrivileged && plain.bankDetails
-      ? {
-          ...masked,
-          bankDetails: {
-            ...plain.bankDetails,
-          },
-        }
-      : masked;
-    if (baseKyc.bankDetails) {
-      delete baseKyc.bankDetails.accountNumberHash;
-    }
+    // Full bank data is Owner-only; Admins receive masked account/IFSC/UPI.
+    const baseKyc = await maskKycPii(kycDoc, { fullBank: isOwnerActor(req) });
 
     const result = {
       ...baseKyc,
@@ -821,8 +825,9 @@ export const getMyTechnicianKyc = async (req, res) => {
 
 /* ================= GET FULL KYC PII (AUDITED, OWNER/ADMIN ONLY) ================= */
 // Unlike the regular reads (which mask PII), this returns the full identity
-// and bank details. Every access is written to the audit log. Use only for
-// fraud cases / document verification where the masked view is insufficient.
+// and, for Owners only, full bank details. Admins receive masked banking
+// fields. Every access is written to the audit log. Use only for fraud cases /
+// document verification where the masked view is insufficient.
 export const getTechnicianKycFull = async (req, res) => {
   try {
     const { technicianId } = req.params;
@@ -867,7 +872,9 @@ export const getTechnicianKycFull = async (req, res) => {
     const dek = await getDekForKycDoc(kycDoc);
     Object.assign(kycDoc, decryptIdentityFields(kycDoc, dek));
     if (kycDoc.bankDetails) {
-      kycDoc.bankDetails = decryptBankDetails(kycDoc.bankDetails, dek);
+      const plainBank = decryptBankDetails(kycDoc.bankDetails, dek);
+      // Full banking data is Owner-only; Admins get masked account/UPI.
+      kycDoc.bankDetails = isOwnerActor(req) ? plainBank : maskBankPii(plainBank);
       delete kycDoc.bankDetails.accountNumberHash;
     }
     kycDoc.documents = signKycDocuments(kycDoc.documents);
@@ -1032,6 +1039,23 @@ export const verifyTechnicianKyc = async (req, res) => {
     const kycObj = await maskKycPii(kyc.toObject());
     kycObj.documents = signKycDocuments(kycObj.documents);
 
+    // 📡 Notify the technician immediately (approval / rejection).
+    await emitTechnicianStateChanged({
+      technicianId,
+      action: status === "approved" ? "kyc_approved" : "kyc_rejected",
+      extra: { rejectionReason: status === "approved" ? null : rejectionReason || null },
+    }).catch(() => {});
+    if (status !== "approved") {
+      await emitTechnicianForcedOffline({
+        technicianId,
+        reason: status === "rejected" ? "kyc_rejected" : "kyc_ineligible",
+        message:
+          status === "rejected"
+            ? `Your KYC was rejected${rejectionReason ? `: ${rejectionReason}` : "."}`
+            : "Your KYC is no longer eligible. You have been set offline.",
+      }).catch(() => {});
+    }
+
     return res.status(200).json({
       success: true,
       message: `KYC ${status} successfully`,
@@ -1059,10 +1083,10 @@ export const verifyBankDetails = async (req, res) => {
   try {
     const { technicianId, verified, bankRejectionReason } = req.body;
 
-    if (!isOwnerOrAdmin(req)) {
+    if (!isOwnerActor(req)) {
       return res.status(403).json({
         success: false,
-        message: "Owner/Admin access only",
+        message: "Owner access only",
         result: {},
       });
     }
@@ -1152,6 +1176,12 @@ export const verifyBankDetails = async (req, res) => {
 
     const kycObj = await maskKycPii(kyc.toObject());
     kycObj.documents = signKycDocuments(kycObj.documents);
+
+    await emitTechnicianStateChanged({
+      technicianId,
+      action: verified ? "bank_verified" : "bank_rejected",
+      extra: { bankRejectionReason: verified ? null : bankRejectionReason || null },
+    }).catch(() => {});
 
     return res.status(200).json({
       success: true,
@@ -1604,6 +1634,12 @@ export const adminUpdateTechnicianKycDetails = async (req, res) => {
     const kycObj = await maskKycPii(kyc.toObject());
     kycObj.documents = signKycDocuments(kycObj.documents);
 
+    await emitTechnicianStateChanged({
+      technicianId,
+      action: "kyc_details_updated",
+      extra: { verificationStatus: "pending" },
+    }).catch(() => {});
+
     return res.status(200).json({
       success: true,
       message: "KYC details updated successfully",
@@ -1624,8 +1660,8 @@ export const adminUpdateTechnicianBankDetails = async (req, res) => {
     const { technicianId } = req.params;
     const bankDetails = req.body || {};
 
-    if (!isOwnerOrAdmin(req)) {
-      return res.status(403).json({ success: false, message: "Owner/Admin access only", result: {} });
+    if (!isOwnerActor(req)) {
+      return res.status(403).json({ success: false, message: "Owner access only", result: {} });
     }
     if (!technicianId || !isValidObjectId(technicianId)) {
       return res.status(400).json({ success: false, message: "Valid technicianId is required", result: {} });
@@ -1703,20 +1739,19 @@ export const adminUpdateTechnicianBankDetails = async (req, res) => {
     });
     await kyc.save();
 
-    // Synchronize plaintext bank details directly to TechnicianProfile for immediate access
+    // Bank details live ONLY in the encrypted KYC record. Remove any legacy
+    // plaintext copy from the technician profile (never store bank data in clear).
     await TechnicianProfile.updateOne(
       { _id: technicianId },
       {
-        $set: {
-          "bankDetails.accountNumber": trimmedAccountNumber || null,
-          "bankDetails.ifscCode": processedBankDetails.ifscCode || null,
-          "bankDetails.accountName": processedBankDetails.accountHolderName || null,
-          "bankDetails.bankName": processedBankDetails.bankName || null,
-          "bankDetails.branchName": processedBankDetails.branchName || null,
-          "bankDetails.upiId": processedBankDetails.upiId || null,
+        $unset: {
+          "bankDetails.accountNumber": "",
+          "bankDetails.ifscCode": "",
+          "bankDetails.accountName": "",
+          "bankDetails.upiId": "",
         },
       }
-    ).catch((err) => console.error("TechnicianProfile bankDetails sync error:", err));
+    ).catch((err) => console.error("TechnicianProfile bank plaintext purge error:", err));
 
     // NOTE: bank verification resets to pending on change; the manual
     // mark-paid flow re-verifies (verified flag + fingerprint) at payout time.
@@ -1731,13 +1766,14 @@ export const adminUpdateTechnicianBankDetails = async (req, res) => {
       metadata: { technicianId },
     });
 
-    const plain = await toPlaintextKycCopy(kyc.toObject());
-    const kycObj = await maskKycPii(kyc.toObject());
-    if (plain.bankDetails) {
-      kycObj.bankDetails = { ...plain.bankDetails };
-      delete kycObj.bankDetails.accountNumberHash;
-    }
+    const kycObj = await maskKycPii(kyc.toObject(), { fullBank: true });
     kycObj.documents = signKycDocuments(kycObj.documents);
+
+    await emitTechnicianStateChanged({
+      technicianId,
+      action: "bank_details_updated",
+      extra: { bankVerificationStatus: "pending", bankUpdateRequired: false },
+    }).catch(() => {});
 
     return res.status(200).json({
       success: true,
