@@ -158,8 +158,27 @@ const sanitizeNoSqlPayload = (value) => {
 
 // Global Middlewares (None - consolidated downstream)
 
+const allowedOriginsArray = () => {
+  const raw = process.env.ALLOWED_ORIGINS;
+  if (!raw || !raw.trim()) return true; // allow all if not configured
+  return raw.split(",").map((s) => s.trim()).filter(Boolean);
+};
+
 App.use(cors({
-  exposedHeaders: ["x-new-token", "x-rtb-fingerprint-id", "request-id", "x-request-id"]
+  origin: allowedOriginsArray(),
+  credentials: true,
+  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  allowedHeaders: [
+    "Content-Type",
+    "Authorization",
+    "x-request-id",
+    "x-rtb-fingerprint-id",
+    "x-new-token",
+    "Cache-Control",
+    "Pragma",
+  ],
+  exposedHeaders: ["x-new-token", "x-rtb-fingerprint-id", "request-id", "x-request-id"],
+  optionsSuccessStatus: 204,
 }));
 App.use(helmet({
   contentSecurityPolicy: false,
