@@ -129,10 +129,10 @@ export const getAllRatings = async (req, res) => {
     const ratings = await Rating.find(query)
       .populate("serviceId", "serviceName")
       .populate("productId", "productName")
-      .populate("userId", "email")
+      .populate("userId", "fname lname email mobileNumber")
       .populate({
         path: "technicianId",
-        populate: { path: "userId", select: "username email" },
+        populate: { path: "userId", select: "fname lname username email mobileNumber" },
       })
       .sort({ createdAt: -1 });
 

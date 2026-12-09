@@ -1386,7 +1386,7 @@ export const getBookings = async (req, res) => {
 
     const bookings = await ServiceBooking.find(filter)
       .populate("customerId", "fname lname mobileNumber email")
-      .populate("serviceId", "serviceName serviceType serviceCost serviceDiscountPercentage discountedPrice sellingPricePaise")
+      .populate("serviceId", "serviceName serviceType serviceCost serviceDiscountPercentage discountedPrice sellingPricePaise categoryId")
       .populate({
         path: "technicianId",
         select: "userId profileImage workStatus",

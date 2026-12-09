@@ -66,24 +66,28 @@ export const getFinanceSummary = async (req, res) => {
       },
     ]);
 
-    // Service booking payment status breakdown (paid vs unpaid/pending)
+    // Service booking payment status breakdown (paid vs unpaid/pending).
+    // Amounts live in financialSnapshot (written at booking creation); the
+    // old top-level fields are only a fallback for legacy rows. Cancelled
+    // and expired bookings are not "unpaid": nobody owes for them.
+    const snap = (field) => ({
+      $max: [
+        { $ifNull: [`$financialSnapshot.${field}Paise`, 0] },
+        { $ifNull: [`$${field}Paise`, 0] },
+        { $multiply: [{ $ifNull: [`$${field}`, 0] }, 100] },
+      ],
+    });
     const bookingPaymentsFacet = await ServiceBooking.aggregate([
+      { $match: { status: { $nin: ["cancelled", "expired"] } } },
       {
         $group: {
           _id: { $ifNull: ["$paymentStatus", "pending"] },
           count: { $sum: 1 },
-          totalAmountPaise: {
-            $sum: { $ifNull: ["$totalAmountPaise", { $multiply: [{ $ifNull: ["$totalAmount", 0] }, 100] }] }
-          },
-          baseAmountPaise: {
-            $sum: { $ifNull: ["$baseAmountPaise", { $multiply: [{ $ifNull: ["$baseAmount", 0] }, 100] }] }
-          },
-          gstAmountPaise: {
-            $sum: { $ifNull: ["$gstAmountPaise", { $multiply: [{ $ifNull: ["$gstAmount", 0] }, 100] }] }
-          },
-          commissionAmountPaise: {
-            $sum: { $ifNull: ["$commissionAmountPaise", { $multiply: [{ $ifNull: ["$commissionAmount", 0] }, 100] }] }
-          }
+          totalAmountPaise: { $sum: snap("totalAmount") },
+          baseAmountPaise: { $sum: snap("baseAmount") },
+          gstAmountPaise: { $sum: snap("gstAmount") },
+          commissionAmountPaise: { $sum: snap("commissionAmount") },
+          technicianAmountPaise: { $sum: snap("technicianAmount") },
         }
       }
     ]);
@@ -149,7 +153,12 @@ export const getFinanceSummary = async (req, res) => {
 
     const bookingStatusMap = new Map(bookingPaymentsFacet.map((b) => [b._id, b]));
     const paidBooking = bookingStatusMap.get("paid") || {};
-    const pendingBooking = bookingStatusMap.get("pending") || bookingStatusMap.get("unpaid") || {};
+    const mergeRows = (...rows) =>
+      rows.filter(Boolean).reduce((acc, r) => {
+        for (const k of Object.keys(r)) if (k !== "_id") acc[k] = (acc[k] || 0) + (r[k] || 0);
+        return acc;
+      }, {});
+    const pendingBooking = mergeRows(bookingStatusMap.get("pending"), bookingStatusMap.get("unpaid"));
     const failedBooking = bookingStatusMap.get("failed") || {};
 
     const paidServicesPaise = paidBooking.totalAmountPaise || 0;
@@ -157,11 +166,15 @@ export const getFinanceSummary = async (req, res) => {
 
     const p = paymentsFacet[0] || {};
     const collectedPaise = toPaise(p.collectedPaise ?? 0);
-    const servicePaise = toPaise(p.servicePaise ?? 0);
-    const gstPaise = toPaise(p.gstPaise ?? 0);
+    // Payment rows default their breakdown to 0, so when a payment carries
+    // no breakdown use the paid bookings' immutable snapshot instead.
+    const orSnap = (fromPayment, fromBooking) =>
+      toPaise(fromPayment > 0 ? fromPayment : fromBooking || 0);
+    const servicePaise = orSnap(p.servicePaise, paidBooking.baseAmountPaise);
+    const gstPaise = orSnap(p.gstPaise, paidBooking.gstAmountPaise);
     const tipPaise = toPaise(p.tipPaise ?? 0);
-    const commissionPaise = toPaise(p.commissionPaise ?? 0);
-    const technicianPayablePaise = toPaise(p.technicianPayablePaise ?? 0);
+    const commissionPaise = orSnap(p.commissionPaise, paidBooking.commissionAmountPaise);
+    const technicianPayablePaise = orSnap(p.technicianPayablePaise, paidBooking.technicianAmountPaise);
     const paidOutPaise = sumOf("paid");
     const heldPaise = collectedPaise - paidOutPaise;
 

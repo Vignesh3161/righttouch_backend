@@ -744,6 +744,40 @@ export const getAllWithdrawalRequests = async (req, res) => {
       WithdrawalRequest.countDocuments(query),
     ]);
 
+    // Masked beneficiary for the list (P17 A8). Full numbers never leave the
+    // details endpoint; one KYC read per distinct technician on the page.
+    const bankByTech = new Map();
+    for (const w of data) {
+      const profileId = String(w.technicianId?._id || w.technicianId || "");
+      if (!profileId || bankByTech.has(profileId)) continue;
+      let bank = null;
+      try {
+        const kyc = await TechnicianKyc.findOne({ technicianId: profileId })
+          .select("bankDetails encryptedDek bankVerified")
+          .lean();
+        if (kyc?.bankDetails) {
+          const dek = await getDekForKycDoc(kyc);
+          const plain = decryptBankDetails(kyc.bankDetails, dek) || {};
+          const acc = String(plain.accountNumber || "").replace(/\s/g, "");
+          bank = {
+            accountHolderName: plain.accountHolderName || "",
+            bankName: plain.bankName || "",
+            accountNumber: acc ? `XXXX${acc.slice(-4)}` : "",
+            ifscCode: plain.ifscCode || "",
+            upiId: plain.upiId || "",
+            verified: Boolean(kyc.bankVerified),
+          };
+        }
+      } catch (decErr) {
+        console.warn(`[withdrawals] bank decrypt failed for technician ${profileId}:`, decErr.message);
+      }
+      bankByTech.set(profileId, bank);
+    }
+    for (const w of data) {
+      const profileId = String(w.technicianId?._id || w.technicianId || "");
+      if (!w.bankDetails && bankByTech.get(profileId)) w.bankDetails = bankByTech.get(profileId);
+    }
+
     res.json({
       success: true,
       result: data,
