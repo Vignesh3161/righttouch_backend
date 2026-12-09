@@ -23,6 +23,7 @@ import {
 import {
   assertTechnicianInAdminDistrict,
   buildTechnicianDistrictFilter,
+  getAssignedDistrictObjectIds,
   resolveScopedDistrictIds,
   shouldEnforceDistrictScope,
 } from "../Utils/districtScope.js";
@@ -95,6 +96,11 @@ const maskKycPii = async (kycDoc, { fullBank = false } = {}) => {
       masked.bankDetails.upiId = maskUpi(masked.bankDetails.upiId);
     }
     delete masked.bankDetails.accountNumberHash;
+  }
+  // P17 #10: never return the encrypted change-request payload to admin views.
+  if (masked.pendingBankChange) {
+    masked.pendingBankChange = { ...masked.pendingBankChange, details: undefined };
+    delete masked.pendingBankChange.details;
   }
   return masked;
 };
@@ -334,6 +340,43 @@ export const submitTechnicianBankDetails = async (req, res) => {
       kyc = new TechnicianKyc({ technicianId: technicianProfileId });
     }
     const dek = await getOrCreateDekForKycDoc(kyc);
+
+    // P17 #10: verified details are never overwritten directly. The edit
+    // becomes a change request; payouts keep using the verified account.
+    if (kyc.bankVerified && kyc.bankVerificationStatus === "approved") {
+      kyc.set("pendingBankChange", {
+        details: encryptBankDetails(processedBankDetails, dek),
+        status: "pending",
+        requestedAt: new Date(),
+        reviewedAt: null,
+        reviewedBy: null,
+        rejectionReason: null,
+      });
+      await kyc.save();
+      await writeAuditLog({
+        actor: req.user?.userId,
+        actorRole: req.user?.role,
+        action: "BANK_CHANGE_REQUESTED",
+        targetType: "TechnicianKyc",
+        targetId: kyc._id,
+        metadata: { technicianId: String(technicianProfileId), accountLast4: maskAccount(processedBankDetails.accountNumber) },
+      }).catch(() => {});
+      emitAdminDashboardEvent("bank_change:new", { technicianId: String(technicianProfileId) });
+      return res.status(202).json({
+        success: true,
+        code: "BANK_CHANGE_PENDING",
+        message: "Change request sent. Your current account stays active until admin approves the new details.",
+        result: {
+          pendingBankChange: {
+            status: "pending",
+            requestedAt: kyc.pendingBankChange.requestedAt,
+            accountNumberMasked: maskAccount(processedBankDetails.accountNumber),
+            ifscCode: processedBankDetails.ifscCode,
+            bankName: processedBankDetails.bankName,
+          },
+        },
+      });
+    }
 
     const updateData = {
       bankDetails: encryptBankDetails(processedBankDetails, dek),
@@ -801,6 +844,21 @@ export const getMyTechnicianKyc = async (req, res) => {
       kycObj.bankDetails = decryptBankDetails(kycObj.bankDetails, dek);
       delete kycObj.bankDetails.accountNumberHash;
     }
+    // P17 #10: expose the change-request state, masked, never the ciphertext.
+    if (kycObj.pendingBankChange) {
+      const pendingPlain = kycObj.pendingBankChange.details
+        ? decryptBankDetails(kycObj.pendingBankChange.details, dek) || {}
+        : null;
+      kycObj.pendingBankChange = {
+        status: kycObj.pendingBankChange.status || "none",
+        requestedAt: kycObj.pendingBankChange.requestedAt || null,
+        reviewedAt: kycObj.pendingBankChange.reviewedAt || null,
+        rejectionReason: kycObj.pendingBankChange.rejectionReason || null,
+        accountNumberMasked: pendingPlain ? maskAccount(pendingPlain.accountNumber) : null,
+        ifscCode: pendingPlain?.ifscCode || null,
+        bankName: pendingPlain?.bankName || null,
+      };
+    }
     kycObj.documents = signKycDocuments(kycObj.documents);
 
     return res.status(200).json({
@@ -1079,6 +1137,127 @@ export const verifyTechnicianKyc = async (req, res) => {
 };
 
 /* ================= ADMIN VERIFY / REJECT BANK DETAILS ================= */
+/* P17 #10: admin list of pending bank change requests (masked). */
+export const listBankChangeRequests = async (req, res) => {
+  try {
+    const status = ["pending", "approved", "rejected"].includes(req.query.status) ? req.query.status : "pending";
+    const filter = { "pendingBankChange.status": status };
+    const scoped = getAssignedDistrictObjectIds(req);
+    if (Array.isArray(scoped)) {
+      const techFilter = await buildTechnicianDistrictFilter(scoped);
+      if (!techFilter) return res.json({ success: true, message: "Bank change requests", result: [] });
+      const techIds = await TechnicianProfile.find(techFilter).distinct("_id");
+      filter.technicianId = { $in: techIds };
+    }
+    const rows = await TechnicianKyc.find(filter).sort({ "pendingBankChange.requestedAt": -1 }).limit(200);
+    const result = [];
+    for (const kyc of rows) {
+      const dek = await getDekForKycDoc(kyc);
+      const current = decryptBankDetails(kyc.bankDetails, dek) || {};
+      const next = decryptBankDetails(kyc.pendingBankChange?.details, dek) || {};
+      const tech = await TechnicianProfile.findById(kyc.technicianId)
+        .select("userId")
+        .populate({ path: "userId", select: "fname lname mobileNumber" })
+        .lean();
+      const view = (b) => ({
+        accountHolderName: b.accountHolderName || null,
+        bankName: b.bankName || null,
+        accountNumberMasked: maskAccount(b.accountNumber),
+        ifscCode: b.ifscCode || null,
+        branchName: b.branchName || null,
+        upiId: b.upiId ? maskUpi(b.upiId) : null,
+      });
+      result.push({
+        technicianId: String(kyc.technicianId),
+        technicianName: [tech?.userId?.fname, tech?.userId?.lname].filter(Boolean).join(" ") || null,
+        technicianMobile: tech?.userId?.mobileNumber || null,
+        status: kyc.pendingBankChange?.status,
+        requestedAt: kyc.pendingBankChange?.requestedAt,
+        reviewedAt: kyc.pendingBankChange?.reviewedAt,
+        rejectionReason: kyc.pendingBankChange?.rejectionReason || null,
+        current: view(current),
+        requested: view(next),
+      });
+    }
+    return res.json({ success: true, message: "Bank change requests", result });
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({ success: false, message: error.message, result: {} });
+  }
+};
+
+/* P17 #10: approve or reject a bank change request (Owner only, like verify). */
+export const reviewBankChangeRequest = async (req, res) => {
+  try {
+    if (!isOwnerActor(req)) {
+      return res.status(403).json({ success: false, message: "Owner access only", result: {} });
+    }
+    const { technicianId } = req.params;
+    const approve = req.body?.approve === true;
+    const reason = String(req.body?.reason || "").trim();
+    if (!isValidObjectId(technicianId)) {
+      return res.status(400).json({ success: false, message: "Invalid technician id", result: {} });
+    }
+    if (!approve && reason.length < 3) {
+      return res.status(400).json({ success: false, code: "REASON_REQUIRED", message: "A reason is required to reject", result: {} });
+    }
+    await assertTechIdInAdminDistrict(req, technicianId);
+    const kyc = await TechnicianKyc.findOne({ technicianId, "pendingBankChange.status": "pending" });
+    if (!kyc) {
+      return res.status(409).json({ success: false, code: "NO_PENDING_CHANGE", message: "No pending bank change for this technician", result: {} });
+    }
+    const dek = await getDekForKycDoc(kyc);
+    const now = new Date();
+    if (approve) {
+      const next = decryptBankDetails(kyc.pendingBankChange.details, dek);
+      const check = validateBankDetails(next);
+      if (!check.valid) {
+        return res.status(400).json({ success: false, message: "Invalid bank details", result: { errors: check.errors } });
+      }
+      kyc.bankDetails = kyc.pendingBankChange.details;
+      kyc.bankVerified = true;
+      kyc.bankVerificationStatus = "approved";
+      kyc.bankRejectionReason = null;
+      kyc.bankVerifiedAt = now;
+      kyc.bankVerifiedBy = req.user.userId;
+      kyc.bankUpdateRequired = false;
+      kyc.bankDetailsFingerprint = fingerprintBankDetails(next);
+    }
+    kyc.set("pendingBankChange.status", approve ? "approved" : "rejected");
+    kyc.set("pendingBankChange.details", null);
+    kyc.set("pendingBankChange.reviewedAt", now);
+    kyc.set("pendingBankChange.reviewedBy", req.user.userId);
+    kyc.set("pendingBankChange.rejectionReason", approve ? null : reason);
+    await kyc.save();
+
+    await writeAuditLog({
+      actor: req.user.userId,
+      actorRole: req.user.role,
+      action: approve ? "BANK_CHANGE_APPROVED" : "BANK_CHANGE_REJECTED",
+      targetType: "TechnicianKyc",
+      targetId: kyc._id,
+      reason: approve ? null : reason,
+      metadata: { technicianId },
+    }).catch(() => {});
+    await sendPushNotification(String(technicianId), {
+      title: approve ? "Bank details updated" : "Bank change rejected",
+      body: approve ? "Your new bank account is approved for payouts." : `Your bank change was rejected: ${reason}`,
+      data: { type: approve ? "BANK_CHANGE_APPROVED" : "BANK_CHANGE_REJECTED" },
+    }, { recipientType: "technician" }).catch(() => {});
+    await emitTechnicianStateChanged({
+      technicianId,
+      action: approve ? "bank_change_approved" : "bank_change_rejected",
+    }).catch(() => {});
+
+    return res.json({
+      success: true,
+      message: approve ? "Bank change approved" : "Bank change rejected",
+      result: { technicianId, status: approve ? "approved" : "rejected" },
+    });
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({ success: false, code: error.code, message: error.message, result: {} });
+  }
+};
+
 export const verifyBankDetails = async (req, res) => {
   try {
     const { technicianId, verified, bankRejectionReason } = req.body;

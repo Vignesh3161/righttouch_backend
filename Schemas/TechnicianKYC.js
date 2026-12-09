@@ -210,6 +210,18 @@ const technicianKycSchema = new mongoose.Schema(
       type: Date, // After verification, this is set to null
     },
 
+    // P17 #10: change request for already-verified bank details. The current
+    // verified account keeps receiving payouts until an admin approves this.
+    // Sensitive fields are encrypted with the same per-document DEK.
+    pendingBankChange: {
+      details: { type: mongoose.Schema.Types.Mixed, default: null },
+      status: { type: String, enum: ["none", "pending", "approved", "rejected"], default: "none", index: true },
+      requestedAt: { type: Date, default: null },
+      reviewedAt: { type: Date, default: null },
+      reviewedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+      rejectionReason: { type: String, trim: true, default: null },
+    },
+
     /* ==========================
        🔐 ENVELOPE ENCRYPTION
        Per-document Data Encryption Key, itself encrypted by the KMS master

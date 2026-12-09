@@ -107,6 +107,7 @@ import { closeActiveChallengesForBooking } from "../Utils/completionOtp.js";
 import { evaluateReacceptEligibility } from "../Utils/bookingReaccept.js";
 import { haversineMeters } from "../Utils/feasibility.js";
 import { getCallLogForNoShow } from "../Services/callLogService.js";
+import { computeTechnicianCancelPenalty } from "../Services/technicianCancelPenaltyPolicy.js";
 import {
   CUSTOMER_NO_SHOW_WAIT_MINUTES,
   CUSTOMER_NO_SHOW_RESPONSE_MINUTES,
@@ -2265,6 +2266,16 @@ export const updateBookingStatus = async (req, res) => {
       });
     }
 
+    // P17 #8: a before photo is mandatory before work can start.
+    if (status === "in_progress" && !booking.workImages?.beforeImage) {
+      return res.status(400).json({
+        success: false,
+        code: "BEFORE_IMAGE_REQUIRED",
+        message: "Take the before photo before starting work",
+        result: {},
+      });
+    }
+
     // Check workStatus
     if (technician.workStatus !== "approved") {
       return res.status(403).json({
@@ -2786,17 +2797,22 @@ export const reportCustomerNoShow = async (req, res) => {
     const { sendPushNotification } = await import("../Utils/sendNotification.js");
     await sendPushNotification(updated.customerId.toString(), {
       title: "Technician waiting",
-      body: "Your technician reported you were not available. Please respond within 10 minutes.",
+      body: CUSTOMER_NO_SHOW_RESPONSE_MINUTES > 0
+        ? `Your technician reported you were not available. Please respond within ${CUSTOMER_NO_SHOW_RESPONSE_MINUTES} minutes.`
+        : "Your technician waited at your location and could not reach you. The booking is marked as a no-show and will be reviewed.",
       data: { bookingId: String(updated._id), type: "CUSTOMER_NO_SHOW_RESPONSE" },
     }, { recipientType: "customer" }).catch(() => {});
 
     return res.status(200).json({
       success: true,
-      message: "No-show reported. The customer has 10 minutes to respond.",
+      message: CUSTOMER_NO_SHOW_RESPONSE_MINUTES > 0
+        ? `No-show reported. The customer has ${CUSTOMER_NO_SHOW_RESPONSE_MINUTES} minutes to respond.`
+        : "No-show reported. The booking is marked as a no-show and sent for admin review.",
       result: {
         bookingId: updated._id,
         customerNoShowStatus: updated.customerNoShowStatus,
         responseDeadline,
+        responseWindowMinutes: CUSTOMER_NO_SHOW_RESPONSE_MINUTES,
       },
     });
   } catch (error) {
@@ -3099,12 +3115,30 @@ export const cancelBooking = async (req, res) => {
 /* =====================================================
    TECHNICIAN CANCEL BOOKING (PENALTY ₹200 + RE-DISPATCH)
 ===================================================== */
+/* P17 #13: what a technician cancel would cost, shown before confirming. */
+export const getTechnicianCancelQuote = async (req, res) => {
+  try {
+    const techId = req.user.technicianProfileId;
+    const booking = await ServiceBooking.findById(req.params.id).lean();
+    if (!booking) return res.status(404).json({ success: false, message: "Booking not found" });
+    if (String(booking.technicianId) !== String(techId)) {
+      return res.status(403).json({ success: false, message: "Not authorized for this booking" });
+    }
+    const reasonCode = String(req.query.reasonCode || "").trim().toLowerCase();
+    const quote = await computeTechnicianCancelPenalty({ booking, techId, reasonCode });
+    return res.json({ success: true, message: "Cancellation quote", result: quote });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
 export const technicianCancelBooking = async (req, res) => {
   const session = await mongoose.startSession();
   session.startTransaction();
   try {
     const { id } = req.params;
     const { reason } = req.body;
+    const reasonCode = String(req.body?.reasonCode || req.body?.reason || "").trim().toLowerCase();
     const techId = req.user.technicianProfileId;
 
     const booking = await ServiceBooking.findById(id).session(session);
@@ -3129,11 +3163,12 @@ export const technicianCancelBooking = async (req, res) => {
 
     // 💰 PENALTY — paise-based, policy-configurable. This is a recorded
     // liability on the technician wallet, NOT platform revenue.
-    const PENALTY_PAISE = Number(process.env.TECHNICIAN_CANCEL_PENALTY_PAISE) || 20000; // ₹200
-    const penaltyPaise = PENALTY_PAISE;
+    // P17 #13: penalty depends on the reason and timing (policy service).
+    const now = new Date();
+    const penaltyQuote = await computeTechnicianCancelPenalty({ booking, techId, reasonCode, now, session });
+    const penaltyPaise = penaltyQuote.penaltyPaise;
     const eventId = crypto.randomUUID();
     const idempotencyKey = `penalty:${id}:${techId}:${eventId}`;
-    const now = new Date();
 
     // 1. Atomic wallet debit (only if sufficient funds); shortfall tracked
     //    as an outstanding receivable on the booking for reconciliation.
@@ -3143,6 +3178,7 @@ export const technicianCancelBooking = async (req, res) => {
       const wallet = technician;
       const available = wallet.availableBalancePaise || 0;
       debitedPaise = Math.min(available, penaltyPaise);
+      let balanceAfterPaise = available;
       if (debitedPaise > 0) {
         const debitResult = await TechnicianProfile.findOneAndUpdate(
           { _id: techId, availableBalancePaise: { $gte: debitedPaise } },
@@ -3167,16 +3203,32 @@ export const technicianCancelBooking = async (req, res) => {
 
       // 2. Penalty transaction — idempotency key makes double-processing
       //    impossible even if this request is retried.
-      const [penaltyTxn] = await WalletTransaction.create([{
-        technicianId: techId,
-        bookingId: id,
-        amountPaise: debitedPaise,
-        amount: debitedPaise / 100,
-        type: "debit",
-        source: "penalty",
-        idempotencyKey,
-        note: `Penalty for cancelling job after acceptance: ${reason || "No reason provided"}`,
-      }], { session });
+      // P17 #1: full ledger fields so the passbook shows the row clearly.
+      // A waived cancellation (penalty 0) writes no ledger row.
+      let penaltyTxn = null;
+      if (penaltyPaise > 0) {
+        if (debitedPaise > 0) balanceAfterPaise = available - debitedPaise;
+        const duesPart = penaltyPaise - debitedPaise;
+        [penaltyTxn] = await WalletTransaction.create([{
+          technicianId: techId,
+          bookingId: id,
+          amountPaise: debitedPaise,
+          amount: debitedPaise / 100,
+          type: "debit",
+          source: "penalty",
+          entryType: "PENALTY",
+          direction: "DEBIT",
+          netAmountPaise: -debitedPaise,
+          balanceAfterPaise,
+          referenceId: booking.bookingCode || String(id),
+          idempotencyKey,
+          note: `Cancellation penalty ₹${penaltyPaise / 100}: ${reason || reasonCode || "No reason provided"}`,
+          reasonNote: duesPart > 0
+            ? `₹${debitedPaise / 100} from wallet, ₹${duesPart / 100} added to outstanding dues`
+            : penaltyQuote.label,
+          createdBy: { actorType: "SYSTEM", label: "technician_cancel" },
+        }], { session });
+      }
 
       // 3. Increment rejection count ONCE (guarded by the atomic claim below)
       await TechnicianProfile.updateOne(
@@ -3202,6 +3254,7 @@ export const technicianCancelBooking = async (req, res) => {
             cancellationFeeComputedAt: now,
             technicianPenaltyPaise: penaltyPaise,
             technicianPenaltyDebitedPaise: debitedPaise,
+            technicianCancelPenaltyRule: penaltyQuote.rule,
           },
           $inc: { version: 1 },
         },
@@ -3225,7 +3278,10 @@ export const technicianCancelBooking = async (req, res) => {
               acceptedAt: booking.assignedAt || null,
               releasedAt: now,
               releaseReason: "technician_cancel",
-              penaltyTransactionId: penaltyTxn._id,
+              reason: reason || reasonCode || null,
+              penaltyRule: penaltyQuote.rule,
+              penaltyReasonCode: penaltyQuote.reasonCode,
+              penaltyTransactionId: penaltyTxn?._id || null,
             },
           },
         }
@@ -3481,13 +3537,35 @@ export const technicianCancelBooking = async (req, res) => {
       }
     }
 
+    // P17 #1/#13 (terms §6.5): tell the technician what was charged and why,
+    // and nudge their wallet screen to refresh.
+    try {
+      req.io?.to(`technician_${techId}`).emit("wallet:updated", {
+        reason: "technician_cancel_penalty",
+        bookingId: String(id),
+        penaltyPaise,
+        debitedPaise,
+      });
+      if (penaltyPaise > 0) {
+        const { sendPushNotification } = await import("../Utils/sendNotification.js");
+        await sendPushNotification(String(techId), {
+          title: `Cancellation penalty ₹${penaltyPaise / 100}`,
+          body: `${penaltyQuote.label}. To dispute it, contact support within ${penaltyQuote.disputeHours} hours.`,
+          data: { bookingId: String(id), type: "TECH_CANCEL_PENALTY" },
+        }, { recipientType: "technician" }).catch(() => {});
+      }
+    } catch (_) { /* notification is best-effort */ }
+
     return res.status(200).json({
       success: true,
-      message: redispatched
-        ? `Booking cancelled. A penalty of ₹${(penaltyPaise / 100)} has been debited. We are searching for a replacement technician.`
-        : `Booking cancelled. A penalty of ₹${(penaltyPaise / 100)} has been debited from your wallet.`,
+      message: penaltyPaise > 0
+        ? `Booking cancelled. A penalty of ₹${penaltyPaise / 100} applies (${penaltyQuote.label}). To dispute it, contact support within ${penaltyQuote.disputeHours} hours.`
+        : `Booking cancelled. No penalty: ${penaltyQuote.label}.`,
       result: {
         penaltyPaise,
+        penaltyRule: penaltyQuote.rule,
+        penaltyLabel: penaltyQuote.label,
+        disputeHours: penaltyQuote.disputeHours,
         penaltyDebitedPaise: debitedPaise,
         penaltyOutstandingPaise: penaltyPaise - debitedPaise,
         walletBalance: (technician?.availableBalancePaise || 0) / 100,

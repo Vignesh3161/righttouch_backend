@@ -11,6 +11,8 @@ import QuotationDelivery from "../Schemas/QuotationDelivery.js";
 import Quotation from "../Schemas/Quotation.js";
 import Notification from "../Schemas/Notification.js";
 import { paiseToRupees } from "../Utils/money.js";
+import { sendPushNotification } from "../Utils/sendNotification.js";
+import { getIo } from "../Utils/ioAccess.js";
 
 const MAX_ATTEMPTS = 5;
 const BACKOFF_MS = 30 * 60 * 1000; // 30 min
@@ -71,6 +73,28 @@ const sendInApp = async (delivery, quotation) => {
     sourceType: "Quotation",
     sourceId: String(quotation._id),
   });
+  // P17 #15: in-app rows alone never reached the phone. Push + live socket
+  // ride on the in-app delivery (best-effort; the in-app row is the record).
+  const title = delivery.title || "Quotation update";
+  const body = delivery.body || buildMessage(quotation);
+  const data = {
+    type: delivery.notificationType,
+    quotationId: String(quotation._id),
+    requestId: quotation.quoteRequestId?.toString?.() || "",
+  };
+  try {
+    await sendPushNotification(String(delivery.customerId), { title, body, data }, { recipientType: "customer" });
+  } catch (e) {
+    console.warn("[QuotationDelivery] push failed:", e.message);
+  }
+  try {
+    const io = getIo();
+    if (io) {
+      for (const room of [`customer_${delivery.customerId}`, `user:${delivery.customerId}`]) {
+        io.to(room).emit("quotation:updated", { ...data, title, body });
+      }
+    }
+  } catch (_) { /* socket is best-effort */ }
   await markDelivered(delivery._id, { status: "delivered", sentAt: new Date(), deliveredAt: new Date() });
   // In-app is reliable — reflect success on the quotation (see architecture §13).
   await Quotation.findByIdAndUpdate(delivery.quotationId, { notificationStatus: "sent" });

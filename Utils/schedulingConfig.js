@@ -40,9 +40,12 @@ export const CUSTOMER_NO_SHOW_WAIT_MINUTES = Math.max(
   1,
   Math.floor(envNumber("CUSTOMER_NO_SHOW_WAIT_MINUTES", 15))
 );
+// P17 #6 (owner 2026-12-09): no customer response window by default. The
+// technician has already waited, called and stood within the geofence, so
+// the claim is confirmed on the next cron tick and goes to admin review.
 export const CUSTOMER_NO_SHOW_RESPONSE_MINUTES = Math.max(
-  1,
-  Math.floor(envNumber("CUSTOMER_NO_SHOW_RESPONSE_MINUTES", 10))
+  0,
+  Math.floor(envNumber("CUSTOMER_NO_SHOW_RESPONSE_MINUTES", 0))
 );
 // GF1: arrival proof for the "reached" status.
 export const ARRIVAL_GEOFENCE_ENFORCED = envBool("ARRIVAL_GEOFENCE_ENFORCED", true);

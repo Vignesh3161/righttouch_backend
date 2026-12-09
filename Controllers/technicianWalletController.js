@@ -21,6 +21,7 @@ import { SOCKET_ROOMS } from "../Utils/socketConstants.js";
 import { atomicWalletDebit } from "../Utils/walletDebit.js";
 import { getIo } from "../Utils/ioAccess.js";
 import { fail, okLegacy } from "../Utils/apiResponse.js";
+import { getTechnicianEarningsSummary } from "../Utils/technicianEarnings.js";
 
 const isValidObjectId = mongoose.Types.ObjectId.isValid;
 
@@ -275,29 +276,12 @@ export const getTechnicianWallet = async (req, res) => {
 
     // Total earnings = job/bonus/tip credits only (excludes refund adjustments
     // that restore previously-reserved money — those are not earnings).
-    const totalEarningsResult = await WalletTransaction.aggregate([
-      {
-        $match: {
-          technicianId: techId,
-          type: "credit",
-          source: { $in: ["job", "bonus", "tip"] }
-        }
-      },
-      {
-        $group: {
-          _id: null,
-          total: { $sum: "$amount" },
-          job: { $sum: { $cond: [{ $eq: ["$source", "job"] }, "$amount", 0] } },
-          tips: { $sum: { $cond: [{ $eq: ["$source", "tip"] }, "$amount", 0] } },
-          bonuses: { $sum: { $cond: [{ $eq: ["$source", "bonus"] }, "$amount", 0] } },
-        }
-      }
-    ]);
-
-    const totalEarnings = totalEarningsResult[0]?.total || 0;
-    const totalJobEarnings = totalEarningsResult[0]?.job || 0;
-    const totalTips = totalEarningsResult[0]?.tips || 0;
-    const totalBonuses = totalEarningsResult[0]?.bonuses || 0;
+    // P17 #12: sum paise (amount is null on new ledger rows).
+    const earningsSummary = await getTechnicianEarningsSummary(techId);
+    const totalEarnings = paiseToRupees(earningsSummary.totalEarningsPaise);
+    const totalJobEarnings = paiseToRupees(earningsSummary.jobPaise);
+    const totalTips = paiseToRupees(earningsSummary.tipsPaise);
+    const totalBonuses = paiseToRupees(earningsSummary.bonusesPaise);
 
     // Calculate withdrawal stats
     //sk
@@ -446,6 +430,8 @@ export const getTechnicianWallet = async (req, res) => {
         "nextAutoPayoutEstimate",
       ],
       totalEarnings,
+      totalEarningsPaise: earningsSummary.totalEarningsPaise,
+      jobsCompleted: earningsSummary.jobsCompleted,
       totalJobEarnings,
       totalTips,
       totalBonuses,

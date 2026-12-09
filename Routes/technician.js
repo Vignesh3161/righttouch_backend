@@ -52,12 +52,14 @@ import {
   getAllTechnicianKyc,
   verifyTechnicianKyc,
   verifyBankDetails,
+  listBankChangeRequests,
+  reviewBankChangeRequest,
   deleteTechnicianKyc,
   getOrphanedKyc,
   deleteOrphanedKyc,
   deleteAllOrphanedKyc,
 } from "../Controllers/technicianKycController.js";
-import { updateBookingStatus, getTechnicianJobHistory, getTechnicianCurrentJobs, uploadWorkImages, getAdminJobHistory, technicianCancelBooking, getAllAcceptedJobs, getAcceptedScheduledJobs, getTechnicianScheduledCalendar, acceptCancelledJob, requestCompletionOtp, resendCompletionOtp, verifyCompletionOtp, getCompletionStatus, reportCustomerNoShow } from "../Controllers/serviceBookController.js";
+import { updateBookingStatus, getTechnicianJobHistory, getTechnicianCurrentJobs, uploadWorkImages, getAdminJobHistory, technicianCancelBooking, getTechnicianCancelQuote, getAllAcceptedJobs, getAcceptedScheduledJobs, getTechnicianScheduledCalendar, acceptCancelledJob, requestCompletionOtp, resendCompletionOtp, verifyCompletionOtp, getCompletionStatus, reportCustomerNoShow } from "../Controllers/serviceBookController.js";
 import { createWalletTransaction, getWalletTransactions, requestWithdrawal, getMyWithdrawalRequests, cancelMyWithdrawal } from "../Controllers/technicianWalletController.js";
 import { getMyZone, getServicesInMyZone } from "../Controllers/zoneAvailabilityController.js";
 import {
@@ -280,6 +282,9 @@ router.put("/technician/kyc/verify", Auth, authorizeRoles("Admin", "Owner"), req
 
 router.put("/kyc/bank/verify", Auth, authorizeRoles("Owner"), requireScreenPermission("technicians", "verify_kyc"), kycAdminLimiter, verifyBankDetails);
 router.put("/technician/kyc/bank/verify", Auth, authorizeRoles("Owner"), requireScreenPermission("technicians", "verify_kyc"), kycAdminLimiter, verifyBankDetails);
+// P17 #10: bank change requests (technician edits verified details).
+router.get("/kyc/bank-change-requests", Auth, authorizeRoles("Admin", "Owner"), requireScreenPermission("technicians", "verify_kyc"), listBankChangeRequests);
+router.put("/kyc/bank-change-requests/:technicianId/review", Auth, authorizeRoles("Owner"), requireScreenPermission("technicians", "verify_kyc"), kycAdminLimiter, reviewBankChangeRequest);
 
 router.delete("/deletekyc/:technicianId", Auth, authorizeRoles("Owner"), deleteTechnicianKyc);
 router.delete("/technician/deletekyc/:technicianId", Auth, authorizeRoles("Owner"), deleteTechnicianKyc);
@@ -304,6 +309,7 @@ router.get("/scheduled-pool", Auth, isTechnician, technicianListScheduledPool);
 router.get("/scheduled-pool/:id", Auth, isTechnician, technicianGetScheduledJobDetails);
 router.post("/scheduled-pool/:id/claim", Auth, isTechnician, technicianClaimScheduledPoolJob);
 router.post("/scheduled-pool/:id/decline", Auth, isTechnician, technicianDeclineScheduledPoolJob);
+router.get("/booking/technician/cancel/:id/quote", Auth, isTechnician, getTechnicianCancelQuote);
 router.put("/booking/technician/cancel/:id", Auth, isTechnician, technicianCancelBooking);
 router.put("/booking/reaccept/:id", Auth, isTechnician, acceptCancelledJob); // Re-accept cancelled job (optional % penalty, admin-configured)
 

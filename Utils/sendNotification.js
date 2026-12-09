@@ -230,6 +230,7 @@ export const sendPushNotification = async (recipientId, payload, options = {}) =
     );
 
     if (!tokens.length) {
+      console.warn(`[push] no FCM token for ${recipientType} ${recipientId}; push skipped`);
       return { success: true, skipped: true, reason: "no_fcm_token" };
     }
 

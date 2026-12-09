@@ -7,6 +7,7 @@ import TechnicianProfile from "../Schemas/TechnicianProfile.js";
 import PlatformLedgerEntry from "../Schemas/PlatformLedgerEntry.js";
 import { toPaise, paiseToRupees } from "../Utils/money.js";
 import { buildPaymentDetailsSummary } from "../Utils/paymentReadModel.js";
+import { getTechnicianEarningsSummary } from "../Utils/technicianEarnings.js";
 
 /**
  * 💹 FINANCE TRACKING API
@@ -590,20 +591,8 @@ export const getMyEarnings = async (req, res) => {
     const tech = await TechnicianProfile.findById(techId).select("walletBalance").lean();
     if (!tech) return res.status(404).json({ success: false, message: "Technician profile not found" });
 
-    const ledger = await WalletTransaction.aggregate([
-      { $match: { technicianId: new mongoose.Types.ObjectId(techId) } },
-      {
-        $group: {
-          _id: null,
-          job: { $sum: { $cond: [{ $and: [{ $eq: ["$type", "credit"] }, { $eq: ["$source", "job"] }] }, "$amount", 0] } },
-          tips: { $sum: { $cond: [{ $and: [{ $eq: ["$type", "credit"] }, { $eq: ["$source", "tip"] }] }, "$amount", 0] } },
-          bonuses: { $sum: { $cond: [{ $and: [{ $eq: ["$type", "credit"] }, { $eq: ["$source", "bonus"] }] }, "$amount", 0] } },
-          withdrawn: { $sum: { $cond: [{ $eq: ["$type", "debit"] }, "$amount", 0] } },
-        },
-      },
-    ]);
-    const l = ledger[0] || {};
-    const totalEarnings = round2((l.job || 0) + (l.tips || 0) + (l.bonuses || 0));
+    const summary = await getTechnicianEarningsSummary(techId);
+    const totalEarnings = paiseToRupees(summary.totalEarningsPaise);
 
     // Pending withdrawals (reserved, not yet approved)
     const pendingWithdrawals = await WithdrawalRequest.aggregate([
@@ -617,10 +606,13 @@ export const getMyEarnings = async (req, res) => {
       result: {
         balance: tech.walletBalance || 0,
         totalEarnings,
-        totalJobEarnings: round2(l.job || 0),
-        totalTips: round2(l.tips || 0),
-        totalBonuses: round2(l.bonuses || 0),
-        totalWithdrawn: round2(l.withdrawn || 0),
+        totalEarningsPaise: summary.totalEarningsPaise,
+        totalJobEarnings: paiseToRupees(summary.jobPaise),
+        totalTips: paiseToRupees(summary.tipsPaise),
+        totalBonuses: paiseToRupees(summary.bonusesPaise),
+        totalPenalties: paiseToRupees(summary.penaltiesPaise),
+        totalWithdrawn: paiseToRupees(summary.withdrawnPaise),
+        jobsCompleted: summary.jobsCompleted,
         pendingWithdrawals: { amount: round2(pw.amount || 0), count: pw.count || 0 },
       },
     });

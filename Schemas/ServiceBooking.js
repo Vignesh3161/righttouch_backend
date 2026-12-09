@@ -528,6 +528,9 @@ const serviceBookingSchema = new mongoose.Schema(
         releasedAt: { type: Date, default: null },
         releaseReason: { type: String, default: null },
         reason: { type: String, trim: true, default: null },
+        // P17 #13: which penalty rule applied on a technician cancel.
+        penaltyRule: { type: String, default: null },
+        penaltyReasonCode: { type: String, default: null },
         assignedBy: {
           type: mongoose.Schema.Types.ObjectId,
           ref: "User",
@@ -779,6 +782,7 @@ const serviceBookingSchema = new mongoose.Schema(
       default: 0,
       min: 0,
     },
+    technicianCancelPenaltyRule: { type: String, default: null },
 
     retryCount: {
       type: Number,

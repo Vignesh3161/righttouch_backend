@@ -370,6 +370,13 @@ const assertCompletionEligible = async (booking) => {
   if (booking.cancellationStatus && booking.cancellationStatus !== "active") {
     throw fail(409, OTP_ERRORS.NOT_PENDING, "Booking is not active");
   }
+  // P17 #8: before and after photos are mandatory for every service.
+  if (!booking.workImages?.beforeImage) {
+    throw fail(400, "BEFORE_IMAGE_REQUIRED", "Upload the before photo before completing the job");
+  }
+  if (!booking.workImages?.afterImage) {
+    throw fail(400, "AFTER_IMAGE_REQUIRED", "Upload the after photo before completing the job");
+  }
   const dispute = await Report.findOne({
     bookingId: booking._id,
     status: { $in: ["open", "under_review"] },
