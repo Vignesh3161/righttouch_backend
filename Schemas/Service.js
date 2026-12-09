@@ -282,7 +282,7 @@ const computeServiceDerivedPricing = ({
 };
 
 // ================= AUTO CALCULATIONS =================
-serviceSchema.pre("save", function () {
+serviceSchema.pre("save", function (next) {
   const derived = computeServiceDerivedPricing({
     serviceCost: this.serviceCost,
     serviceDiscountPercentage: this.serviceDiscountPercentage,
@@ -296,9 +296,10 @@ serviceSchema.pre("save", function () {
   this.commissionAmount = derived.commissionAmount;
   this.technicianAmount = derived.technicianAmount;
 
+  next();
 });
 
-async function recomputePricingOnQueryUpdate() {
+async function recomputePricingOnQueryUpdate(next) {
   const update = this.getUpdate() || {};
   const setObj = update.$set || {};
   const touchesPricing =
@@ -309,7 +310,7 @@ async function recomputePricingOnQueryUpdate() {
     setObj.serviceDiscountPercentage !== undefined ||
     setObj.commissionPercentage !== undefined;
 
-  if (!touchesPricing) return;
+  if (!touchesPricing) return next();
 
   const incomingCost = setObj.serviceCost !== undefined ? setObj.serviceCost : update.serviceCost;
   const incomingDisc =
@@ -351,6 +352,7 @@ async function recomputePricingOnQueryUpdate() {
   }
 
   this.setUpdate(update);
+  next();
 }
 
 serviceSchema.pre("findOneAndUpdate", recomputePricingOnQueryUpdate);

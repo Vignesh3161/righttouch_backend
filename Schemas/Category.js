@@ -53,7 +53,7 @@ const categorySchema = new mongoose.Schema({
 });
 
 // Auto-generate slug
-categorySchema.pre("save", function () {
+categorySchema.pre("save", function (next) {
   if (this.category) {
     const typeSuffix = this.categoryType ? `-${this.categoryType}` : "";
     this.slug =
@@ -63,6 +63,7 @@ categorySchema.pre("save", function () {
         .replace(/[^a-z0-9]+/g, "-")
         .replace(/^-+|-+$/g, "") + typeSuffix;
   }
+  next();
 });
 
 export default mongoose.models.Category || mongoose.model("Category", categorySchema);

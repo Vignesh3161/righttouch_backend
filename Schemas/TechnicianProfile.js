@@ -425,7 +425,7 @@ technicianProfileSchema.index({
 });
 
 // Financial integrity: keep legacy rupee walletBalance and authoritative availableBalancePaise in sync
-technicianProfileSchema.pre("validate", function () {
+technicianProfileSchema.pre("validate", function (next) {
   if (this.availableBalancePaise !== undefined && this.availableBalancePaise !== null) {
     this.availableBalancePaise = Math.max(0, Math.round(Number(this.availableBalancePaise) || 0));
     this.walletBalance = Math.round(this.availableBalancePaise) / 100;
@@ -445,6 +445,7 @@ technicianProfileSchema.pre("validate", function () {
   if (this.outstandingDuesPaise !== undefined && this.outstandingDuesPaise !== null) {
     this.outstandingDuesPaise = Math.max(0, Math.round(Number(this.outstandingDuesPaise) || 0));
   }
+  next();
 });
 
 export default mongoose.models.TechnicianProfile ||

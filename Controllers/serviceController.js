@@ -743,7 +743,7 @@ export const toggleZoneRestriction = async (req, res) => {
     const service = await Service.findByIdAndUpdate(
       id,
       { $set: { zoneRestricted } },
-      { returnDocument: "after" }
+      { new: true }
     ).select("_id serviceName zoneRestricted isActive");
 
     if (!service) {
@@ -948,7 +948,7 @@ export const deleteService = async (req, res) => {
     }
 
     const { result } = await withZoneWriteTransaction(async (session) => {
-      const opts = { returnDocument: "after", ...(session ? { session } : {}) };
+      const opts = { new: true, ...(session ? { session } : {}) };
       const deleted = await Service.findByIdAndUpdate(
         id,
         {
@@ -1031,7 +1031,7 @@ export const setServicePolygon = async (req, res) => {
     const service = await Service.findByIdAndUpdate(
       req.params.id,
       { $set: { coveragePolygon: polygon } },
-      { returnDocument: "after", runValidators: true }
+      { new: true, runValidators: true }
     ).select("serviceName coveragePolygon");
     if (!service) {
       return res.status(404).json({ success: false, message: "Service not found", result: {} });

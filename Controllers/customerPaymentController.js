@@ -317,14 +317,6 @@ export const getRefunds = async (req, res) => {
 /* 3.7 Cash declare (phase 2, minimal — awaits technician confirmation) */
 export const declareCashPayment = async (req, res) => {
   if (!requireCustomer(req, res)) return;
-  // BF1: completion requires an authoritative online payment
-  // (completionVerificationService) and no flow ever confirms cash, so a cash
-  // declaration left the job stuck in_progress and blocked online retry.
-  // Refuse it until a technician cash-confirmation + commission-debit flow exists.
-  return fail(res, 409, "Cash payment is not available. Please pay online to receive your completion OTP.", {
-    code: "CASH_NOT_SUPPORTED",
-  });
-  // eslint-disable-next-line no-unreachable
   try {
     const booking = await findBookingForCustomer(req.user.userId, req.params.bookingId);
     if (!booking) return fail(res, 404, "Booking not found");

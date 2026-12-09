@@ -204,7 +204,7 @@ export const productBookingUpdate = async (req, res) => {
     const updateBooking = await ProductBooking.findOneAndUpdate(
       { _id: id, customerId },
       update,
-      { returnDocument: "after", runValidators: true, context: "query" }
+      { new: true, runValidators: true, context: "query" }
     );
 
     if (!updateBooking) {

@@ -30,13 +30,7 @@ export const searchAddress = async (req, res) => {
 export const reverseAddress = async (req, res) => {
   try {
     const { lat, lng } = req.query;
-    // V2: validate before spending a geocoder call (and leaking its error).
-    const la = Number(lat);
-    const ln = Number(lng);
-    if (lat == null || lng == null || !Number.isFinite(la) || !Number.isFinite(ln) || Math.abs(la) > 90 || Math.abs(ln) > 180) {
-      return res.status(400).json({ success: false, message: "Valid lat and lng query parameters are required" });
-    }
-    const result = await reverseAddressInternal(la, ln);
+    const result = await reverseAddressInternal(lat, lng);
     res.json({ success: true, result });
   } catch (error) {
     res.status(error.statusCode || 500).json({ success: false, message: error.message || "Reverse geocode failed" });

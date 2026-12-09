@@ -168,7 +168,7 @@ export const createWalletTransaction = async (req, res) => {
             updatedProfile = await TechnicianProfile.findOneAndUpdate(
               { _id: technicianId, availableBalancePaise: { $gte: amountPaiseNum } },
               { $inc: { availableBalancePaise: -amountPaiseNum, walletVersion: 1 } },
-              { returnDocument: "after", session }
+              { new: true, session }
             );
             if (!updatedProfile) {
               const err = new Error("Insufficient balance for manual debit");
@@ -179,7 +179,7 @@ export const createWalletTransaction = async (req, res) => {
             updatedProfile = await TechnicianProfile.findOneAndUpdate(
               { _id: technicianId },
               { $inc: { availableBalancePaise: amountPaiseNum, lifetimeEarnedPaise: amountPaiseNum, walletVersion: 1 } },
-              { returnDocument: "after", session }
+              { new: true, session }
             );
           }
 
@@ -948,7 +948,7 @@ export const requestWithdrawal = async (req, res) => {
               },
             },
           ],
-          { updatePipeline: true, session, returnDocument: "after" }
+          { session, new: true }
         );
         if (!moved) {
           const err = new Error("Insufficient withdrawable balance (maintenance floor required)");
@@ -1138,7 +1138,7 @@ export const cancelMyWithdrawal = async (req, res) => {
             adminNote: "Cancelled by technician",
           },
         },
-        { session, returnDocument: "after" }
+        { session, new: true }
       );
 
       if (!updated) {
@@ -1174,7 +1174,7 @@ export const cancelMyWithdrawal = async (req, res) => {
               },
             },
           ],
-          { updatePipeline: true, session, returnDocument: "after" }
+          { session, new: true }
         );
 
         if (moved) {

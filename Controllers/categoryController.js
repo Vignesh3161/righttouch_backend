@@ -431,7 +431,7 @@ export const updateCategory = async (req, res) => {
     const updatedCategory = await Category.findByIdAndUpdate(
       id,
       updatePayload,
-      { returnDocument: "after", runValidators: true }
+      { new: true, runValidators: true }
     );
 
     return res.status(200).json({

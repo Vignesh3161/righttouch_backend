@@ -798,7 +798,7 @@ export const toggleZoneAvailability = async (req, res) => {
           updatedBy: adminId || null,
         },
       },
-      { upsert: true, returnDocument: "after" }
+      { upsert: true, new: true }
     );
 
     // Keep ZoneServiceMapping in sync for ZONE scope so both admin UIs
@@ -1062,7 +1062,7 @@ export const toggleServiceStatus = async (req, res) => {
     const service = await Service.findByIdAndUpdate(
       serviceId,
       { $set: { isActive } },
-      { returnDocument: "after" }
+      { new: true }
     );
 
     if (!service) {

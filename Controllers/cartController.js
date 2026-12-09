@@ -230,7 +230,7 @@ export const addToCart = async (req, res) => {
             { customerId, itemType, itemId: targetItemId },
             cartUpdate,
             {
-                returnDocument: "after",
+                new: true,
                 runValidators: true,
                 upsert: true,
                 setDefaultsOnInsert: true
@@ -373,7 +373,7 @@ export const updateCartItem = async (req, res) => {
         const cartItem = await Cart.findOneAndUpdate(
             { customerId, itemType, itemId },
             updateFields,
-            { returnDocument: "after", runValidators: true }
+            { new: true, runValidators: true }
         ).populate({
             path: "itemId",
             model: "Service",
@@ -594,7 +594,7 @@ export const updateCartById = async (req, res) => {
         const cartItem = await Cart.findOneAndUpdate(
             { _id: id, customerId },
             updateFields,
-            { returnDocument: "after", runValidators: true }
+            { new: true, runValidators: true }
         ).populate({ path: "itemId", model: "Service" });
 
         if (!cartItem) {
@@ -815,7 +815,7 @@ export const setCartItemSchedule = async (req, res) => {
         let cartItem = await Cart.findOneAndUpdate(
             { customerId, itemType, itemId },
             updateData,
-            { returnDocument: "after", runValidators: true }
+            { new: true, runValidators: true }
         ).populate(populateItem).lean();
 
         // Compatibility fallback: some clients send the Cart document _id.
@@ -826,7 +826,7 @@ export const setCartItemSchedule = async (req, res) => {
             cartItem = await Cart.findOneAndUpdate(
                 { _id: itemId, customerId, itemType },
                 updateData,
-                { returnDocument: "after", runValidators: true }
+                { new: true, runValidators: true }
             ).populate(populateItem).lean();
         }
 

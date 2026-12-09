@@ -343,7 +343,7 @@ export const updateOperationalCity = async (req, res) => {
     // B-05: district save + history row commit atomically on geometry change.
     const actorId = req.user?.userId || null;
     const { result: cityDoc } = await withZoneWriteTransaction(async (session) => {
-      const opts = { returnDocument: "after", runValidators: true, ...(session ? { session } : {}) };
+      const opts = { new: true, runValidators: true, ...(session ? { session } : {}) };
       const updated = await OperationalCity.findByIdAndUpdate(id, update, opts);
       if (sanitizedPolygon && updated) {
         const bumped = (updated.version || 1) + 1;
@@ -444,7 +444,7 @@ export const updateDistrictStatus = async (req, res) => {
     const cityDoc = await OperationalCity.findByIdAndUpdate(
       id,
       { active: targetActive, updatedBy: req.user?.userId || null },
-      { returnDocument: "after" }
+      { new: true }
     );
 
     if (!cityDoc) {
@@ -502,7 +502,7 @@ export const updateDistrictRegistration = async (req, res) => {
     const cityDoc = await OperationalCity.findByIdAndUpdate(
       id,
       { isRegistrationEnabled: parseBoolean(isRegistrationEnabled), updatedBy: req.user?.userId || null },
-      { returnDocument: "after" }
+      { new: true }
     );
 
     if (!cityDoc) {
@@ -548,7 +548,7 @@ export const updateDistrictJobs = async (req, res) => {
     const cityDoc = await OperationalCity.findByIdAndUpdate(
       id,
       { isJobEnabled: parseBoolean(isJobEnabled), updatedBy: req.user?.userId || null },
-      { returnDocument: "after" }
+      { new: true }
     );
 
     if (!cityDoc) {
@@ -653,7 +653,7 @@ export const activateOperationalCity = async (req, res) => {
     try {
       await OperationalCity.updateMany({ _id: { $ne: id } }, { $set: { active: false } }, { session });
       const city = await OperationalCity.findByIdAndUpdate(id, { $set: { active: true } }, {
-        returnDocument: "after",
+        new: true,
         session: session,
       });
       if (!city) {

@@ -72,9 +72,7 @@ rewardTransactionSchema.index(
   {
     unique: true,
     partialFilterExpression: {
-      // $ne is not allowed in partialFilterExpression (CannotCreateIndex);
-      // $type matches only real ObjectIds, so null/missing rows stay outside.
-      bookingId: { $type: "objectId" },
+      bookingId: { $exists: true, $ne: null },
       type: "EARN",
     },
     name: "uniq_earn_per_booking",

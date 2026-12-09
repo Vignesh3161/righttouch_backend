@@ -20,7 +20,6 @@ import { getAvailabilitySnapshot } from "../Services/serviceAvailabilityService.
 import CityZone from "../Schemas/CityZone.js";
 import { okLegacy } from "../Utils/apiResponse.js";
 import { getIo } from "../Utils/ioAccess.js";
-import { emitJobsChanged, sendPushNotification } from "../Utils/sendNotification.js";
 import { emitAdminDashboardEvent } from "../Utils/adminRealtime.js";
 import { emitTechnicianStateChanged, emitTechnicianForcedOffline } from "../Utils/technicianRealtime.js";
 import { broadcastAdminUnreadCounts } from "./adminNotificationController.js";
@@ -28,7 +27,6 @@ import { SOCKET_ROOMS, SOCKET_EVENTS } from "../Utils/socketConstants.js";
 import { getDekForKycDoc, decryptBankDetails } from "../Utils/kycFieldCrypto.js";
 import { maskAccount } from "../Utils/kycPrivacy.js";
 import { writeAuditLog } from "../Utils/audit.js";
-import { assertNoUnreviewedSkillAdds } from "../Services/skillRequestService.js";
 import { getAllowedDistrictIds, getAllowedZoneIds } from "../Services/technicianEligibilityService.js";
 import {
   assertTechnicianInAdminDistrict,
@@ -405,12 +403,6 @@ export const addTechnicianSkills = async (req, res) => {
       });
     }
 
-    try {
-      assertNoUnreviewedSkillAdds(technician, [...(technician.skills || []), ...serviceIds]);
-    } catch (gateErr) {
-      return res.status(gateErr.statusCode || 403).json({ success: false, code: gateErr.code, message: gateErr.message, result: gateErr.details || {} });
-    }
-
     // Filter out serviceIds that the technician already has
     const existingServiceIds = technician.skills.map((skill) => String(skill.serviceId));
     const alreadyHadIds = serviceIds.filter((sid) => existingServiceIds.includes(String(sid)));
@@ -547,7 +539,7 @@ export const removeTechnicianSkills = async (req, res) => {
           skills: { serviceId: { $in: serviceObjectIds } },
         },
       },
-      { returnDocument: "after", runValidators: true }
+      { new: true, runValidators: true }
     )
       .populate("skills.serviceId", "serviceName category image price description")
       .select("-password");
@@ -1253,12 +1245,6 @@ export const createTechnician = async (req, res) => {
     }
 
     if (skills !== undefined && Array.isArray(skills)) {
-      const gateTech = await TechnicianProfile.findById(technicianProfileId).select("skills workStatus").lean();
-      try {
-        assertNoUnreviewedSkillAdds(gateTech, skills);
-      } catch (gateErr) {
-        return res.status(gateErr.statusCode || 403).json({ success: false, code: gateErr.code, message: gateErr.message, result: gateErr.details || {} });
-      }
       profileUpdate.skills = skills.map((s) => {
         const sid = s?.serviceId?._id || s?.serviceId || s;
         const exp = s?.experienceYears !== undefined ? Number(s.experienceYears) : (experienceYears !== undefined ? Number(experienceYears) : 0);
@@ -1325,7 +1311,7 @@ export const createTechnician = async (req, res) => {
 
     if (Object.keys(userUpdate).length > 0) {
       await mongoose.model("User").findByIdAndUpdate(req.user?.userId, userUpdate, {
-        returnDocument: "after",
+        new: true,
         runValidators: true,
       });
     }
@@ -1333,7 +1319,7 @@ export const createTechnician = async (req, res) => {
     const technician = await TechnicianProfile.findByIdAndUpdate(
       technicianProfileId,
       profileUpdate,
-      { returnDocument: "after", runValidators: true }
+      { new: true, runValidators: true }
     )
       .populate("skills.serviceId", "serviceName")
       .populate("primaryDistrictId", "name code")
@@ -1732,13 +1718,6 @@ export const updateTechnician = async (req, res) => {
     let technician = await TechnicianProfile.findById(technicianProfileId);
     if (!technician) {
       return res.status(404).json({ success: false, message: "Technician not found", result: {} });
-    }
-    if (skills !== undefined && Array.isArray(skills)) {
-      try {
-        assertNoUnreviewedSkillAdds(technician, skills);
-      } catch (gateErr) {
-        return res.status(gateErr.statusCode || 403).json({ success: false, code: gateErr.code, message: gateErr.message, result: gateErr.details || {} });
-      }
     }
     technician.availability = technician.availability || {};
 
@@ -2140,6 +2119,12 @@ export const updateTechnicianStatus = async (req, res) => {
       );
     }
 
+    // 🔐 Session invalidation (Socket Analysis B1.5): a suspended/deleted
+    // technician's connected sockets must be revoked NOW — their JWT claims
+    // are frozen until re-auth, so only a forced disconnect stops alerts.
+    if (workStatus === "suspended" || workStatus === "deleted") {
+      revokeSocketSession(req.io, technicianId, `workStatus: ${workStatus}`);
+    }
 
     // 🔄 Revalidate active broadcasts for this technician (work status changed)
     const { revalidateActiveBroadcasts } = await import("../Utils/technicianLocation.js");
@@ -2171,24 +2156,6 @@ export const updateTechnicianStatus = async (req, res) => {
         reason: `work_status:${workStatus}`,
         message: `Your account is ${workStatus}. You have been set offline.`,
       }).catch(() => {});
-      // RT5: released jobs must disappear from the app, and a push reaches a
-      // backgrounded/killed app that has no socket.
-      emitJobsChanged(req.io || getIo(), technicianId, {
-        action: `work_status_${workStatus}`,
-        userId: technician.userId,
-      });
-      await sendPushNotification(
-        technicianId,
-        {
-          title: workStatus === "suspended" ? "Account suspended" : "Account removed",
-          body: `Your account is ${workStatus}. Your upcoming jobs were released. Contact support for details.`,
-          data: { type: "ACCOUNT_STATUS", workStatus },
-        },
-        { recipientType: "technician" }
-      ).catch(() => {});
-      // 🔐 Session invalidation (B1.5) — only AFTER the notices above, otherwise
-      // the forced disconnect drops them and the app never learns why.
-      revokeSocketSession(req.io || getIo(), technicianId, `workStatus: ${workStatus}`);
     }
     broadcastAdminUnreadCounts(getIo());
 
@@ -2509,7 +2476,7 @@ export const uploadProfileImage = async (req, res) => {
     const technician = await TechnicianProfile.findByIdAndUpdate(
       technicianProfileId,
       { profileImage: req.file.path },
-      { returnDocument: "after", runValidators: true }
+      { new: true, runValidators: true }
     ).select("-password");
 
     if (!technician) {
@@ -2636,7 +2603,7 @@ const applyServiceBaseLocation = async ({ technician, latitude, longitude, sourc
         serviceBaseLocationVerified: verified === true,
       },
     },
-    { returnDocument: "after", runValidators: true }
+    { new: true, runValidators: true }
   ).select("serviceBaseLocation serviceBaseLocationSource serviceBaseLocationUpdatedAt serviceBaseLocationVerified location enabledDistrictIds allowedCityIds enabledCityZoneIds");
 
   await writeAuditLog({
