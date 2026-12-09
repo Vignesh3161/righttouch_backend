@@ -146,7 +146,7 @@ const tick = async () => {
       const leased = await NotificationOutbox.findOneAndUpdate(
         { _id: ob._id, status: ob.status },
         { status: "published", publishedAt: new Date() },
-        { returnDocument: "after" }
+        { new: true }
       );
       if (!leased) continue;
       await processOutboxRecord(leased);

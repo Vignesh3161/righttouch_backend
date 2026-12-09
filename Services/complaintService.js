@@ -1429,7 +1429,7 @@ export const reopenComplaintCore = async ({
       },
       $inc: { reopenCount: 1 },
     },
-    { returnDocument: "after", ...opts }
+    { new: true, ...opts }
   );
   if (!report) {
     const err = new Error("Complaint changed state; refresh and retry");
@@ -1722,7 +1722,7 @@ export const adminAssignComplaintInternal = async ({ reportId, assignedAdminId, 
   const report = await Report.findByIdAndUpdate(
     reportId,
     { $set: { assignedAdminId, firstResponseAt: new Date() } },
-    { returnDocument: "after" }
+    { new: true }
   ).lean();
   if (!report) {
     const err = new Error("Complaint not found");
@@ -1759,7 +1759,7 @@ export const adminAddInternalNoteInternal = async ({ reportId, note, adminUser }
       },
       $set: { firstResponseAt: new Date() },
     },
-    { returnDocument: "after" }
+    { new: true }
   ).lean();
   if (!report) {
     const err = new Error("Complaint not found");

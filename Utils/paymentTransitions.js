@@ -70,7 +70,7 @@ const markRewardBackingReview = async ({
   const payment = await Payment.findOneAndUpdate(
     { _id: paymentId, status: { $ne: "success" } },
     { $set: set },
-    { returnDocument: "after" }
+    { new: true }
   );
   await raiseReconciliationException({
     code: "REWARD_REDEMPTION_UNBACKED",
@@ -108,13 +108,12 @@ const settleAfterCommit = async ({ bookingId, itemType, source }) => {
 
 /**
  * Reconcile the provider-captured amount against Payment.totalAmountPaise.
- * A missing amount is NOT a verified capture (ok=false, missing=true).
- * @returns {{ok: boolean, mismatch: boolean, missing: boolean, capturedAmountPaise: number|null}}
+ * @returns {{ok: boolean, mismatch: boolean, capturedAmountPaise: number|null}}
  */
 export const verifyCapturedAmount = (payment, providerAmountPaise) => {
   const captured = providerAmountPaise != null ? toPaise(providerAmountPaise) : null;
   if (captured == null) {
-    return { ok: false, mismatch: false, missing: true, capturedAmountPaise: null };
+    return { ok: true, mismatch: false, capturedAmountPaise: null };
   }
   const expected = toPaise(payment?.totalAmountPaise ?? payment?.totalAmount);
   return {
@@ -123,9 +122,6 @@ export const verifyCapturedAmount = (payment, providerAmountPaise) => {
     capturedAmountPaise: captured,
   };
 };
-
-// Sources whose success claim comes from Razorpay and must be amount-checked.
-const PROVIDER_SOURCES = new Set(["verify", "webhook", "reconciliation"]);
 
 /**
  * Write a reconciliation exception (deduped by fingerprint).
@@ -258,14 +254,6 @@ export const markPaymentSucceeded = async (
   paymentId,
   { providerPaymentId = null, razorpaySignature = null, providerAmountPaise = null, source, actor = null, reason = null }
 ) => {
-  // I3: a provider-sourced success must carry the captured amount. Only
-  // internal sources (free, manual, admin_offline, …) may omit it.
-  if (PROVIDER_SOURCES.has(source) && providerAmountPaise == null) {
-    throw Object.assign(new Error("Provider captured amount is required to mark a payment successful"), {
-      statusCode: 502,
-      code: "PROVIDER_AMOUNT_MISSING",
-    });
-  }
   const doNonTransactional = async () => {
     const payment = await Payment.findById(paymentId);
     if (!payment) throw Object.assign(new Error("Payment not found"), { statusCode: 404 });
@@ -435,7 +423,7 @@ export const resolveManualReview = async (
       const payment = await Payment.findOneAndUpdate(
         { _id: paymentId, status: "manual_review" },
         { $set: { status: decision === "confirm-success" ? "pending" : "failed" } },
-        { returnDocument: "after", session }
+        { new: true, session }
       );
       if (!payment) {
         const current = await Payment.findById(paymentId).session(session).lean();

@@ -157,7 +157,7 @@ export const setAutoPayoutConfig = async (updates = {}, actor = null) => {
           lastUpdatedAt: new Date(),
         },
       },
-      { upsert: true, returnDocument: "after" }
+      { upsert: true, new: true }
     );
   }
 

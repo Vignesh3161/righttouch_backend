@@ -275,7 +275,7 @@ const writeSetting = async ({ key, value, actor, session = null }) => {
         lastUpdatedAt: new Date(),
       },
     },
-    { returnDocument: "after", upsert: true, session }
+    { new: true, upsert: true, session }
   );
   return query.lean();
 };

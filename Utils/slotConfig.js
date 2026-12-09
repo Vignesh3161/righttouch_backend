@@ -162,7 +162,7 @@ export const saveSlotConfig = async (input = {}, actor = null) => {
         lastUpdatedAt: new Date(),
       },
     },
-    { returnDocument: "after", upsert: true }
+    { new: true, upsert: true }
   ).lean();
 
   applySettingDoc(doc);

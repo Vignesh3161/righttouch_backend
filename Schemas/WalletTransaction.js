@@ -96,13 +96,10 @@ walletTransactionSchema.index(
   {
     unique: true,
     partialFilterExpression: {
-      // $ne is not allowed in partialFilterExpression (CannotCreateIndex);
-      // $type matches only real ObjectIds, so null/missing rows stay outside.
-      bookingId: { $type: "objectId" },
+      bookingId: { $exists: true, $ne: null },
       type: "credit",
       source: "job",
     },
-    name: "uniq_job_credit_per_booking",
   }
 );
 
@@ -112,10 +109,10 @@ walletTransactionSchema.index({ technicianId: 1, entryType: 1, createdAt: -1 });
 walletTransactionSchema.index({ technicianId: 1, createdAt: -1 });
 
 // Append-only passbook invariant: ledger entries cannot be mutated or deleted.
-const blockLedgerMutation = function () {
+const blockLedgerMutation = function (next) {
   const err = new Error("WalletTransaction is append-only and immutable");
   err.statusCode = 403;
-  throw err;
+  next(err);
 };
 
 for (const op of [

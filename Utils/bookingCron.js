@@ -57,7 +57,7 @@ export const claimLease = async (bookingId, owner, ttlMs = LEASE_TTL_MS) => {
       $or: [{ leaseUntil: null }, { leaseUntil: { $lte: now } }],
     },
     { $set: { leaseUntil: new Date(now.getTime() + ttlMs), leaseOwner: owner } },
-    { returnDocument: "after" }
+    { new: true }
   );
   return result;
 };
@@ -78,7 +78,7 @@ export const renewLease = async (bookingId, owner, ttlMs = LEASE_TTL_MS) => {
       leaseUntil: { $gt: now },
     },
     { $set: { leaseUntil: new Date(now.getTime() + ttlMs) } },
-    { returnDocument: "after" }
+    { new: true }
   );
 };
 
@@ -146,8 +146,6 @@ const releaseTechnicianAssignment = async (bookingId, releaseReason, { autoCance
     {
       $set: {
         technicianId: null,
-        // CS1: clear the snapshot the customer app displays.
-        technicianSnapshot: { name: null, mobile: null, deleted: false },
         status: "pending",
         assignmentStatus: "unassigned",
         autoCancelAt: autoCancelAt || new Date(now.getTime() + 5 * 60 * 1000),
@@ -156,7 +154,7 @@ const releaseTechnicianAssignment = async (bookingId, releaseReason, { autoCance
       },
       $inc: { version: 1 },
     },
-    { returnDocument: "before" }
+    { new: false }
   );
 
   if (booking) {
@@ -178,16 +176,6 @@ const releaseTechnicianAssignment = async (bookingId, releaseReason, { autoCance
     await closeActiveChallengesForBooking(bookingId, { to: "cancelled", now }).catch((err) => {
       console.error(`[Cron:Release] Challenge cleanup failed for ${bookingId}:`, err.message);
     });
-    try {
-      const { emitBookingStatusToCustomer } = await import("./customerRealtime.js");
-      emitBookingStatusToCustomer({
-        booking,
-        status: "pending",
-        extra: { technicianReleased: true, releaseReason, customerStatusLabel: "Awaiting technician" },
-      });
-    } catch {
-      // realtime is best-effort
-    }
   }
   return booking;
 };
@@ -246,7 +234,7 @@ export const initBookingCrons = (io) => {
      * Rechecks state after claiming (never expires an accepted booking).
      * ─────────────────────────────────────────────────────────────────────
      */
-    cron.schedule("* * * * *", async () => {
+    cron.schedule("*/5 * * * *", async () => {
         try {
             if (!dbReady()) return;
             const now = new Date();
@@ -311,47 +299,6 @@ export const initBookingCrons = (io) => {
             }
         } catch (err) {
             console.error("[Cron:Expiry Error]", err);
-        }
-    });
-
-    /**
-     * ─── BF4: NO TECHNICIAN AVAILABLE (every minute) ──────────────────────
-     * An instant booking whose offers were all declined/expired (or that never
-     * had a candidate) used to sit "searching" until autoCancelAt = creation +
-     * 60 min. After a short grace with no live offer, pull autoCancelAt to now
-     * so the expiry cron closes it with the "couldn't find a technician"
-     * message and a full refund.
-     * ──────────────────────────────────────────────────────────────────────
-     */
-    cron.schedule("* * * * *", async () => {
-        try {
-            if (!dbReady()) return;
-            const now = new Date();
-            // Terms §13.1: 20-minute technician-acceptance target.
-            const graceMs = Math.max(2, Number(process.env.INSTANT_NO_TECH_GRACE_MINUTES) || 20) * 60 * 1000;
-            const stuck = await ServiceBooking.find({
-                bookingType: "instant",
-                status: { $in: ["pending", "broadcasted"] },
-                technicianId: null,
-                createdAt: { $lte: new Date(now.getTime() - graceMs) },
-                autoCancelAt: { $gt: now },
-            }).select("_id").limit(100).lean();
-
-            for (const { _id } of stuck) {
-                const liveOffer = await JobBroadcast.exists({
-                    bookingId: _id,
-                    status: "sent",
-                    $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }],
-                });
-                if (liveOffer) continue;
-                const res = await ServiceBooking.updateOne(
-                    { _id, status: { $in: ["pending", "broadcasted"] }, technicianId: null, autoCancelAt: { $gt: now } },
-                    { $set: { autoCancelAt: now, customerStatusLabel: "No technician available" } }
-                );
-                if (res.modifiedCount) console.log(`[Cron:NoTech] ${_id} has no live offer — expiring now`);
-            }
-        } catch (err) {
-            console.error("[Cron:NoTech Error]", err);
         }
     });
 

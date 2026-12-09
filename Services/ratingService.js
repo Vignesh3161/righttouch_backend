@@ -321,7 +321,7 @@ export const updateRating = async (id, userId, { rates, comment }) => {
   const rating = await Rating.findOneAndUpdate(
     { _id: id, userId },
     allowed,
-    { returnDocument: "after", runValidators: true }
+    { new: true, runValidators: true }
   );
 
   if (!rating) {
@@ -364,7 +364,7 @@ export const adminUpdateRating = async (id, { rates, comment }) => {
   }
 
   const rating = await Rating.findByIdAndUpdate(id, allowed, {
-    returnDocument: "after",
+    new: true,
     runValidators: true,
   });
 

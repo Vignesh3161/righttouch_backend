@@ -227,30 +227,6 @@ const assertPassword = (password) => {
       "VALIDATION_ERROR"
     );
   }
-  assertPasswordStrength(password);
-};
-
-/**
- * PW1: privileged accounts need more than a length check. Reject passwords
- * with fewer than 3 character classes, a single repeated character, or a
- * plain run of consecutive digits/letters (e.g. "12345678", "abcdefgh").
- */
-const assertPasswordStrength = (password) => {
-  const classes = [/[a-z]/, /[A-Z]/, /[0-9]/, /[^A-Za-z0-9]/].filter((rx) => rx.test(password)).length;
-  const repeated = /^(.)\1+$/.test(password);
-  const codes = [...password].map((c) => c.charCodeAt(0));
-  const sequential =
-    codes.length > 2 &&
-    (codes.every((c, i) => i === 0 || c - codes[i - 1] === 1) ||
-      codes.every((c, i) => i === 0 || c - codes[i - 1] === -1));
-  if (classes < 3 || repeated || sequential) {
-    const err = new Error(
-      "Password is too weak. Use at least 3 of: lowercase, uppercase, digits, symbols — and avoid repeated or sequential characters."
-    );
-    err.statusCode = 400;
-    err.code = "WEAK_PASSWORD";
-    throw err;
-  }
 };
 
 const isDuplicateKeyError = (err) => err?.code === 11000;

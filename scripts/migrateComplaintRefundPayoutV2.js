@@ -41,7 +41,7 @@ export const runMigration = async () => {
           suspensionRecommended: { $ifNull: ["$suspensionRecommended", false] },
         },
       },
-    ], { updatePipeline: true }
+    ]
   );
 
   // 2. User: customerDuesPaise & strikeCount defaults
@@ -60,7 +60,7 @@ export const runMigration = async () => {
           bookingBlocked: { $ifNull: ["$bookingBlocked", false] },
         },
       },
-    ], { updatePipeline: true }
+    ]
   );
 
   // 3. Refund & CustomerRefundPayout: rename razorpayx_payout -> manual_bank
@@ -106,7 +106,7 @@ export const runMigration = async () => {
           },
         },
       },
-    ], { updatePipeline: true }
+    ]
   );
 
   return {

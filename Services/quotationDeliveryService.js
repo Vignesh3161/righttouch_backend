@@ -49,7 +49,7 @@ export const enqueueDeliveries = async ({
         },
         $setOnInsert: { attempts: 0 },
       },
-      { upsert: true, returnDocument: "after", ...(session ? { session } : {}) }
+      { upsert: true, new: true, ...(session ? { session } : {}) }
     );
     rows.push(row);
   }

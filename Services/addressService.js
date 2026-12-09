@@ -357,7 +357,7 @@ export const setDefaultAddressInternal = async ({ customerId, addressId }) => {
   }
 
   await Address.updateMany({ customerId, _id: { $ne: addressId } }, { isDefault: false });
-  const updatedAddress = await Address.findByIdAndUpdate(addressId, { isDefault: true }, { returnDocument: "after" });
+  const updatedAddress = await Address.findByIdAndUpdate(addressId, { isDefault: true }, { new: true });
   return updatedAddress;
 };
 

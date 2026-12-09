@@ -171,7 +171,7 @@ export const rotateRefreshToken = async ({ rawToken, meta = {} }) => {
   const claimed = await RefreshToken.findOneAndUpdate(
     { _id: existing._id, revokedAt: null },
     { $set: { revokedAt: now, revokedReason: "rotated" } },
-    { returnDocument: "after" }
+    { new: true }
   );
 
   if (!claimed) {

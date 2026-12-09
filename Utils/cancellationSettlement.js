@@ -6,79 +6,6 @@ import { postLedgerEntry } from "./ledger.js";
 import { toPaise } from "./money.js";
 import { autoProcessRefund, createRefund } from "./refundEngine.js";
 import { getRefundPolicy } from "./refundPolicy.js";
-import mongoose from "mongoose";
-import TechnicianProfile from "../Schemas/TechnicianProfile.js";
-import WalletTransaction from "../Schemas/WalletTransaction.js";
-import { paiseToRupees } from "./money.js";
-import { CANCELLATION_FEE_TECH_SHARE_PERCENT } from "./schedulingConfig.js";
-
-/**
- * QA BF2: credit the assigned technician a share of a fee retained from a
- * customer cancellation. Idempotent per booking; the ledger row is inserted
- * first and the balance moves only when that insert wins.
- */
-export const creditTechnicianCancellationShare = async ({
-  booking,
-  retainedFeePaise,
-  sharePercent = CANCELLATION_FEE_TECH_SHARE_PERCENT,
-}) => {
-  const technicianId = booking?.technicianId;
-  if (!technicianId || retainedFeePaise <= 0 || sharePercent <= 0) return { creditedPaise: 0 };
-  if (booking.cancellationStatus && booking.cancellationStatus !== "customer_cancelled") {
-    return { creditedPaise: 0 };
-  }
-  const sharePaise = Math.floor((retainedFeePaise * sharePercent) / 100);
-  if (sharePaise <= 0) return { creditedPaise: 0 };
-
-  const session = await mongoose.startSession();
-  try {
-    let credited = 0;
-    await session.withTransaction(async () => {
-      credited = 0;
-      try {
-        await WalletTransaction.create(
-          [
-            {
-              technicianId,
-              bookingId: booking._id,
-              amountPaise: sharePaise,
-              amount: paiseToRupees(sharePaise),
-              type: "credit",
-              source: "bonus",
-              entryType: "BONUS",
-              direction: "CREDIT",
-              grossAmountPaise: sharePaise,
-              netAmountPaise: sharePaise,
-              idempotencyKey: `cancellation-share:${booking._id}`,
-              note: `Cancellation compensation (${sharePercent}% of ₹${paiseToRupees(retainedFeePaise)} fee)`,
-              reason: "customer_cancellation_fee_share",
-              createdBy: { actorType: "SYSTEM", actorId: null, label: "SYSTEM" },
-            },
-          ],
-          { session }
-        );
-      } catch (e) {
-        if (e?.code === 11000) return; // already credited
-        throw e;
-      }
-      const tech = await TechnicianProfile.findOneAndUpdate(
-        { _id: technicianId },
-        { $inc: { availableBalancePaise: sharePaise, lifetimeEarnedPaise: sharePaise, walletVersion: 1 } },
-        { returnDocument: "after", session, projection: { availableBalancePaise: 1 } }
-      );
-      if (!tech) throw new Error("Technician profile not found for cancellation share");
-      await TechnicianProfile.updateOne(
-        { _id: technicianId },
-        { $set: { walletBalance: paiseToRupees(tech.availableBalancePaise || 0) } },
-        { session }
-      );
-      credited = sharePaise;
-    });
-    return { creditedPaise: credited };
-  } finally {
-    await session.endSession();
-  }
-};
 
 const AUTO_FEE_REFERENCE = "auto_retained_from_prepayment";
 const CANCELLATION_RECOVERY_MAX_ATTEMPTS = 5;
@@ -173,14 +100,6 @@ export const settleCancellationPayment = async ({
         refundAmountPaise,
       },
     });
-  }
-
-  if (retainedFeePaise > 0) {
-    try {
-      await creditTechnicianCancellationShare({ booking: currentBooking, retainedFeePaise });
-    } catch (error) {
-      console.error(`[CancellationSettlement] tech share booking ${id}: ${error?.message || error}`);
-    }
   }
 
   if (!refund && refundAmountPaise > 0 && autoRefund && isOnlineRefundSource(payment)) {
@@ -332,7 +251,7 @@ export const recoverPendingCancellationSettlements = async ({
           cancellationRecoveryNextAt: new Date(now.getTime() + CANCELLATION_RECOVERY_WINDOW_MS),
         },
       },
-      { returnDocument: "after" }
+      { new: true }
     ).lean();
     if (!claimed) continue;
     summary.checked += 1;

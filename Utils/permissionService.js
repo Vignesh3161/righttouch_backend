@@ -197,7 +197,7 @@ export const upsertPermissions = async ({
         },
       },
     },
-    { upsert: true, returnDocument: "after", setDefaultsOnInsert: true }
+    { upsert: true, new: true, setDefaultsOnInsert: true }
   ).lean();
 
   if (historyWrites.length) {

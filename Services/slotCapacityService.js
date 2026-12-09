@@ -69,7 +69,7 @@ const acquireOne = async (key) => {
       $expr: { $lt: [{ $add: ["$held", "$confirmed"] }, "$capacity"] },
     },
     { $inc: { held: 1 } },
-    { returnDocument: "after" }
+    { new: true }
   ).lean();
 };
 
@@ -419,7 +419,7 @@ export const expireStaleSlotHolds = async ({ now = new Date(), limit = 100 } = {
           releaseReason: "hold_expired",
         },
       },
-      { returnDocument: "after" }
+      { new: true }
     );
     if (result) {
       await releaseSlotCapacity(hold.capacityKeys, { confirmed: false });

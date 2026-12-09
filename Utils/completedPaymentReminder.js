@@ -160,7 +160,7 @@ export const claimPaymentReminderStage = async (bookingId, stage, now = new Date
       $set: { [`paymentReminders.${field}`]: now, "paymentReminders.lastAttemptAt": now },
       $inc: { "paymentReminders.attempts": 1 },
     },
-    { returnDocument: "after" }
+    { new: true }
   );
 };
 

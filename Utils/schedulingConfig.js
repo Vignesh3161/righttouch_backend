@@ -44,17 +44,6 @@ export const CUSTOMER_NO_SHOW_RESPONSE_MINUTES = Math.max(
   1,
   Math.floor(envNumber("CUSTOMER_NO_SHOW_RESPONSE_MINUTES", 10))
 );
-// GF1: arrival proof for the "reached" status.
-export const ARRIVAL_GEOFENCE_ENFORCED = envBool("ARRIVAL_GEOFENCE_ENFORCED", true);
-export const ARRIVAL_GEOFENCE_METERS = Math.max(
-  50,
-  Math.floor(envNumber("ARRIVAL_GEOFENCE_METERS", 300))
-);
-export const ARRIVAL_GPS_MAX_AGE_SECONDS = Math.max(
-  30,
-  Math.floor(envNumber("ARRIVAL_GPS_MAX_AGE_SECONDS", 120))
-);
-
 export const CUSTOMER_NO_SHOW_GEOFENCE_METERS = Math.max(
   10,
   Math.floor(envNumber("CUSTOMER_NO_SHOW_GEOFENCE_METERS", 100))
@@ -63,12 +52,6 @@ export const CUSTOMER_NO_SHOW_COMPENSATION_ENABLED = envBool("CUSTOMER_NO_SHOW_C
 export const CUSTOMER_NO_SHOW_COMPENSATION_PERCENT = Math.min(
   100,
   Math.max(0, envNumber("CUSTOMER_NO_SHOW_COMPENSATION_PERCENT", 50))
-);
-// QA BF2: share of a retained customer-cancellation fee credited to the
-// assigned technician's wallet (0 disables).
-export const CANCELLATION_FEE_TECH_SHARE_PERCENT = Math.min(
-  100,
-  Math.max(0, envNumber("CANCELLATION_FEE_TECH_SHARE_PERCENT", 80))
 );
 export const CUSTOMER_NO_SHOW_MIN_COMPENSATION_PAISE = Math.max(
   0,
@@ -101,13 +84,6 @@ export const SCHEDULED_QUIET_END_HOUR = Math.min(
 export const SCHEDULED_CANDIDATE_CAP = Math.max(
   1,
   Math.floor(envNumber("SCHEDULED_CANDIDATE_CAP", 20))
-);
-
-// BF3: how long an instant booking dropped by its technician keeps searching
-// for a replacement before it auto-cancels.
-export const INSTANT_REDISPATCH_WINDOW_MINUTES = Math.max(
-  5,
-  Math.floor(envNumber("INSTANT_REDISPATCH_WINDOW_MINUTES", 15))
 );
 
 export const SCHEDULED_REDISPATCH_WINDOW_MINUTES = Math.max(

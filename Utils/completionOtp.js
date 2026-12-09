@@ -120,7 +120,7 @@ export const recordCompletionAttempt = async (challengeId, { session = null } = 
         },
       },
     ],
-    { updatePipeline: true, returnDocument: "after", ...opts }
+    { new: true, ...opts }
   );
 };
 
@@ -153,7 +153,7 @@ export const registerCompletionResend = async (
       },
       $inc: { resendCount: 1 },
     },
-    { returnDocument: "after", ...opts }
+    { new: true, ...opts }
   );
 };
 
@@ -183,7 +183,7 @@ export const prepareCompletionChallengeDelivery = async (
         lastSentAt: new Date(),
       },
     },
-    { returnDocument: "after", ...opts }
+    { new: true, ...opts }
   );
 };
 
@@ -204,7 +204,7 @@ export const rollbackCompletionResend = async (
       resendCount: { $gt: 0 },
     },
     { $inc: { resendCount: -1 } },
-    { returnDocument: "after", ...opts }
+    { new: true, ...opts }
   );
 };
 
@@ -220,7 +220,7 @@ export const markChallengeDelivering = async (
   return ServiceCompletionChallenge.findOneAndUpdate(
     { _id: challengeId, status: "pending_delivery", generation: expectedGeneration },
     { $set: { status: "pending" } },
-    { returnDocument: "after", ...opts }
+    { new: true, ...opts }
   );
 };
 
@@ -242,7 +242,7 @@ export const consumeCompletionChallenge = async (
       expiresAt: { $gt: now },
     },
     { $set: { status: "verified", verifiedAt: now, consumedAt: now } },
-    { returnDocument: "after", ...opts }
+    { new: true, ...opts }
   );
 };
 
@@ -259,7 +259,7 @@ export const closeCompletionChallenge = async (
   return ServiceCompletionChallenge.findOneAndUpdate(
     { _id: challengeId, status: { $in: ["pending", "pending_delivery"] } },
     { $set: { status: to, ...(field ? { [field]: now } : {}) } },
-    { returnDocument: "after", ...opts }
+    { new: true, ...opts }
   );
 };
 

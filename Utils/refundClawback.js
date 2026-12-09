@@ -149,7 +149,7 @@ const reverseClawbackInner = async ({ technicianId, refundId, session = null }) 
             },
           },
         ],
-        { ...opts, updatePipeline: true }
+        opts
       );
     } else if (step === "reserve") {
       await TechnicianProfile.updateOne(

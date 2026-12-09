@@ -42,7 +42,7 @@ const creditEarningsRecoverDues = async ({ technicianId, credit, session = null,
         },
       },
     ],
-    { updatePipeline: true, ...opts, returnDocument: "after" }
+    { ...opts, new: true }
   )
     .select("availableBalancePaise outstandingDuesPaise")
     .lean();

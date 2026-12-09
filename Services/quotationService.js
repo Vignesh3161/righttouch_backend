@@ -642,7 +642,7 @@ export const viewQuotation = async ({ customerId, id }) => {
   const quotation = await Quotation.findOneAndUpdate(
     { _id: id, customerId, status: "sent" },
     { $set: { status: "viewed", viewedAt: new Date() }, $inc: { version: 1 } },
-    { returnDocument: "after" }
+    { new: true }
   );
   // Already viewed (or not found/sent) — return current doc without error.
   const result =

@@ -61,7 +61,7 @@ export const REFUND_TRANSITIONS = {
 export const WITHDRAWAL_TRANSITIONS = {
   pending: ["approved", "rejected", "cancelled"],
   requested: ["approved", "rejected", "cancelled"],
-  approved: ["processing", "paid", "rejected", "failed"], // QA R6: processing/manual_review reachable for automated payouts
+  approved: ["paid", "rejected", "failed"],
   processing: ["paid", "failed", "manual_review"],
   manual_review: ["paid", "failed"],
   paid: ["failed"],

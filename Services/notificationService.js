@@ -6,7 +6,6 @@ import NotificationPreference from "../Schemas/NotificationPreference.js";
 import { getEventPolicy, isValidEventType } from "../config/notificationEvents.js";
 import { renderTemplate } from "../Utils/notificationTemplates.js";
 import { hasNotificationPushAllowed } from "../Utils/permissionService.js";
-import TechnicianProfile from "../Schemas/TechnicianProfile.js";
 
 // Channels actually wired in this deployment. WhatsApp/email reserved.
 const ENABLED_CHANNELS = new Set(["socket", "push", "sms"]);
@@ -81,17 +80,7 @@ export const notify = async (input = {}) => {
       return { success: true, idempotencyHit: true, notificationId: existing._id };
     }
 
-    // RT5: technician notifications are addressed by TechnicianProfile id (the
-    // socket room key), but preferences, permissions and device tokens are keyed
-    // by User id. Checking the profile id found no device token, so every
-    // technician push was withheld as "permission not granted".
-    let prefUserId = recipientId;
-    if (recipientType === "technician") {
-      const profile = await TechnicianProfile.findById(recipientId).select("userId").lean().catch(() => null);
-      if (profile?.userId) prefUserId = profile.userId;
-    }
-
-    const pref = await NotificationPreference.findOne({ userId: prefUserId }).lean().catch(() => null);
+    const pref = await NotificationPreference.findOne({ userId: recipientId }).lean().catch(() => null);
     const language = pref?.language || "en";
 
     const rendered = renderTemplate(eventType, language, data);
@@ -115,7 +104,7 @@ export const notify = async (input = {}) => {
     // permission to use it.
     if (channels.includes("push")) {
       const pushAllowed = await hasNotificationPushAllowed({
-        userId: prefUserId,
+        userId: recipientId,
         role: recipientType,
       }).catch(() => true);
       if (!pushAllowed) {

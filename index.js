@@ -71,7 +71,6 @@ import telephonyRoutes from "./Routes/telephony.js";
 
 // Technician Route Imports
 import TechnicianRoutes from "./Routes/technician.js";
-import adminSkillRequestRoutes from "./Routes/adminSkillRequestRoutes.js";
 import technicianWalletRoutes from "./Routes/technicianWalletRoutes.js";
 import technicianRefundsRoutes from "./Routes/technicianRefunds.js";
 
@@ -159,17 +158,9 @@ const sanitizeNoSqlPayload = (value) => {
 
 // Global Middlewares (None - consolidated downstream)
 
-// E5: with credentials:true, origin:true reflects ANY origin. Outside
-// development an empty ALLOWED_ORIGINS now fails closed for browsers; native
-// apps send no Origin header and are unaffected. Set ALLOWED_ORIGINS to the
-// admin dashboard origin(s).
 const allowedOriginsArray = () => {
   const raw = process.env.ALLOWED_ORIGINS;
-  if (!raw || !raw.trim()) {
-    if ((process.env.NODE_ENV || "development") === "development") return true;
-    console.warn("[CORS] ALLOWED_ORIGINS is empty — browser origins are refused. Set it to the admin dashboard origin.");
-    return false;
-  }
+  if (!raw || !raw.trim()) return true; // allow all if not configured
   return raw.split(",").map((s) => s.trim()).filter(Boolean);
 };
 
@@ -234,8 +225,7 @@ App.set("trust proxy", trustProxy);
 // clients on large payloads).
 const allowedOrigins = () => {
   const raw = process.env.ALLOWED_ORIGINS;
-  // E5: same fail-closed rule as HTTP CORS (native clients send no Origin).
-  if (!raw || !raw.trim()) return (process.env.NODE_ENV || "development") === "development";
+  if (!raw || !raw.trim()) return true; // native mobile clients have no Origin; keep open unless configured
   return raw.split(",").map((s) => s.trim()).filter(Boolean);
 };
 
@@ -784,7 +774,6 @@ App.get("/health/socket-rooms/:userId", Auth, authorizeRoles("Admin", "Owner"), 
    1. ADMIN & OWNER MANAGEMENT ROUTES (/api/admin)
    -------------------------------------------------------------------------- */
 App.use("/api/admin", adminWalletRoutes);
-App.use("/api/admin", adminSkillRequestRoutes);
 App.use("/api/admin", operationalCityRoutes);
 App.use("/api/admin", adminTechnicianDistrictRoutes);
 App.use("/api/admin", adminZoneRoutes);

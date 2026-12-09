@@ -201,13 +201,13 @@ export const completeProfileInternal = async ({ userId, role, body }) => {
     updateData.profileComplete = true;
 
     if (Object.keys(userUpdateData).length > 0) {
-      await User.findByIdAndUpdate(userId, userUpdateData, { returnDocument: "after", runValidators: true });
+      await User.findByIdAndUpdate(userId, userUpdateData, { new: true, runValidators: true });
     }
 
     const updated = await TechnicianProfile.findOneAndUpdate(
       { userId },
       updateData,
-      { returnDocument: "after", runValidators: true }
+      { new: true, runValidators: true }
     ).select("-password");
 
     return updated || {};
@@ -225,7 +225,7 @@ export const completeProfileInternal = async ({ userId, role, body }) => {
     const updated = await User.findByIdAndUpdate(
       userId,
       updateData,
-      { returnDocument: "after", runValidators: true }
+      { new: true, runValidators: true }
     ).select("-password");
 
     return updated || {};
@@ -381,7 +381,7 @@ export const updateMyProfileInternal = async ({ userId, role, body }) => {
     const updated = await TechnicianProfile.findOneAndUpdate(
       { userId },
       updateData,
-      { returnDocument: "after", runValidators: true }
+      { new: true, runValidators: true }
     ).select("-password");
     return updated || {};
   } else {
@@ -403,7 +403,7 @@ export const updateMyProfileInternal = async ({ userId, role, body }) => {
     const updated = await User.findByIdAndUpdate(
       userId,
       updateData,
-      { returnDocument: "after", runValidators: true }
+      { new: true, runValidators: true }
     ).select("-password");
 
     return updated || {};

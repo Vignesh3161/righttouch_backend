@@ -85,7 +85,7 @@ export const setScheduledPoolConfig = async ({ enabled, escalationLeadMinutes, a
           lastUpdatedAt: now,
         },
       },
-      { upsert: true, returnDocument: "after" }
+      { upsert: true, new: true }
     );
   }
 

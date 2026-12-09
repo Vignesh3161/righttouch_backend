@@ -94,7 +94,7 @@ export const recommendPostCompletionPenalty = async ({ reportId, amountPaise = n
         penaltyRecommendationNote: note || null,
       },
     },
-    { returnDocument: "after" }
+    { new: true }
   ).lean();
 
   if (!report) {
@@ -158,7 +158,7 @@ const applyPenaltyTransaction = async ({ reportId, note, adminUser }) => {
             penaltyDecisionNote: note || null,
           },
         },
-        { returnDocument: "after", session }
+        { new: true, session }
       ).lean();
 
       if (!report) {
@@ -333,7 +333,7 @@ const applyPenaltyTransaction = async ({ reportId, note, adminUser }) => {
             faultParty: targetParty,
           },
         },
-        { returnDocument: "after", session }
+        { new: true, session }
       ).lean();
 
       if (!applied) fail("Penalty case could not be finalised", 409);
@@ -421,7 +421,7 @@ export const applyPostCompletionPenaltyDirect = async ({
         penaltyRecommendationNote: note || null,
       },
     },
-    { returnDocument: "after" }
+    { new: true }
   ).lean();
 
   if (!report) {
@@ -521,7 +521,7 @@ const decidePenalty = async ({ reportId, note, adminUser, decision }) => {
         penaltyDecisionNote: note?.trim() || null,
       },
     },
-    { returnDocument: "after" }
+    { new: true }
   ).lean();
 
   if (!report) {
@@ -609,7 +609,7 @@ export const recommendPenaltyReversal = async ({ reportId, amountPaise, note, ad
         reversalRecommendationNote: note || null,
       },
     },
-    { returnDocument: "after" }
+    { new: true }
   ).lean();
 
   await writePenaltyAudit({
@@ -782,7 +782,7 @@ export const rejectPenaltyReversal = async ({ reportId, note, adminUser }) => {
         reversalNote: note ? `Rejection reason: ${note}` : null,
       },
     },
-    { returnDocument: "after" }
+    { new: true }
   ).lean();
 
   await writePenaltyAudit({
