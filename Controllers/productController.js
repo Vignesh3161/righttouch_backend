@@ -627,7 +627,7 @@ export const updateProduct = async (req, res) => {
     const updatedProduct = await Product.findByIdAndUpdate(
       id,
       updateData,
-      { new: true, runValidators: true, context: "query" }
+      { returnDocument: "after", runValidators: true, context: "query" }
     ).populate("categoryId", "category categoryType description");
 
     res.status(200).json({
@@ -661,7 +661,7 @@ export const deleteProduct = async (req, res) => {
 
     const activeBooking = await ProductBooking.findOne({ productId: id });
     if (activeBooking) {
-      const archived = await Product.findByIdAndUpdate(id, { isActive: false }, { new: true });
+      const archived = await Product.findByIdAndUpdate(id, { isActive: false }, { returnDocument: "after" });
       if (!archived) {
         return res.status(404).json({
           success: false,

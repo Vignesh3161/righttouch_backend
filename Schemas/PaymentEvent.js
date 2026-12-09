@@ -8,6 +8,10 @@ const paymentEventSchema = new mongoose.Schema(
     paymentId: mongoose.Schema.Types.ObjectId,
     eventType: String,
     payload: Object,
+    // Set only after the event's state change committed. A row without it
+    // is a failed/in-flight attempt and must be re-processed on retry.
+    appliedAt: { type: Date, default: null },
+    lastError: { type: String, default: null },
   },
   { timestamps: true }
 );

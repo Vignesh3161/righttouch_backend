@@ -6,7 +6,8 @@ import TempUser from "../Schemas/TempUser.js";
 import TechnicianProfile from "../Schemas/TechnicianProfile.js";
 import { isStandaloneTransactionError } from "../Utils/mongoTransactions.js";
 import { normalizeIndianMobile } from "../Utils/phoneValidation.js";
-import { generateSecureOtp } from "../Utils/otpGenerator.js";
+import { generateSecureOtp, generateAuthOtp, AUTH_OTP_LENGTH } from "../Utils/otpGenerator.js";
+import { reserveOtpSend, assertOtpVerifyAllowed, recordOtpFailure, clearOtpFailures } from "../Utils/otpGuard.js";
 import {
   signToken,
   accessTokenExpiresIn,
@@ -29,6 +30,23 @@ import { normalizeAdminPermissions } from "../Utils/adminAccessCatalog.js";
  * Internal Auth Service
  * Encapsulates authentication, OTP handling, JWT issuance, and login/signup business logic.
  */
+
+// V3: request fields may arrive as objects/arrays; never call .trim() on them.
+const asTrimmedString = (v) => (typeof v === "string" ? v.trim() : typeof v === "number" ? String(v) : "");
+
+// OT1: wrong-guess budget is carried across resends only inside this window.
+// Carrying it forever let anyone lock a number out of login permanently with
+// 5 bad guesses; resetting on every resend allowed unlimited guessing.
+const OTP_ATTEMPT_WINDOW_MS = Math.max(5, Number(process.env.OTP_ATTEMPT_WINDOW_MINUTES) || 15) * 60 * 1000;
+const carriedOtpAttempts = (record, max) => {
+  if (!record?.createdAt) return 0;
+  if (Date.now() - new Date(record.createdAt).getTime() > OTP_ATTEMPT_WINDOW_MS) return 0;
+  return Math.min(Number(record.attempts) || 0, max);
+};
+
+// PW2: Owner/Admin password lockout policy.
+const PASSWORD_MAX_FAILED_ATTEMPTS = Math.max(3, Number(process.env.PASSWORD_MAX_FAILED_ATTEMPTS) || 5);
+const PASSWORD_LOCKOUT_MS = Math.max(5, Number(process.env.PASSWORD_LOCKOUT_MINUTES) || 15) * 60 * 1000;
 
 // Shared with service-completion OTP; re-exported for existing callers/tests.
 export { generateSecureOtp };
@@ -106,7 +124,7 @@ export const issueSessionForUser = async ({
     const updated = await User.findOneAndUpdate(
       { _id: user._id, role: "Technician" },
       { $inc: { tokenVersion: 1 } },
-      { new: true }
+      { returnDocument: "after" }
     )
       .select("tokenVersion")
       .lean();
@@ -174,7 +192,7 @@ export const issueSessionForUser = async ({
  */
 export const signupAndSendOtpInternal = async ({ identifier, role, termsAndServices, privacyPolicy, inviteCode }) => {
   const normRole = normalizeRole(role);
-  const rawIdentifier = (identifier || "")?.trim();
+  const rawIdentifier = asTrimmedString(identifier);
   const normalizedIdentifier = normalizeIndianMobile(rawIdentifier);
 
   if (!normalizedIdentifier) {
@@ -258,7 +276,7 @@ export const signupAndSendOtpInternal = async ({ identifier, role, termsAndServi
   const tempUser = await TempUser.findOneAndUpdate(
     { identifier: normalizedIdentifier, role: normRole },
     updateFields,
-    { upsert: true, new: true }
+    { upsert: true, returnDocument: "after" }
   );
 
   if (!tempUser) {
@@ -288,7 +306,7 @@ export const signupAndSendOtpInternal = async ({ identifier, role, termsAndServi
       throw err;
     }
     // Carry the verification budget forward — never reset it on reissue.
-    const carriedAttempts = Math.min(Number(latest?.attempts) || 0, OTP_MAX_ATTEMPTS);
+    const carriedAttempts = carriedOtpAttempts(latest, OTP_MAX_ATTEMPTS);
 
     // Clean old SIGNUP OTPs
     await Otp.deleteMany(
@@ -301,7 +319,7 @@ export const signupAndSendOtpInternal = async ({ identifier, role, termsAndServi
     );
 
     // Generate CSPRNG OTP
-    const otp = generateSecureOtp();
+    const otp = generateAuthOtp();
     const hashedOtp = await bcrypt.hash(otp, 10);
 
     // Store OTP
@@ -322,6 +340,8 @@ export const signupAndSendOtpInternal = async ({ identifier, role, termsAndServi
   });
   const otp = issuedOtp;
 
+  // QA OT2: per-number daily send budget (across IPs).
+  await reserveOtpSend(normalizedIdentifier);
   // Send SMS
   try {
     await sendSms(normalizedIdentifier, otp);
@@ -337,6 +357,7 @@ export const signupAndSendOtpInternal = async ({ identifier, role, termsAndServi
     role: normRole,
     purpose: "SIGNUP",
     expiresInSeconds: 300,
+    otpLength: AUTH_OTP_LENGTH,
   };
 };
 
@@ -387,7 +408,7 @@ const withOtpTxn = async (fn, label = "OTP operation") => {
  * serializes concurrent ones on a replica set.
  */
 export const resendOtpInternal = async ({ identifier, mobileNumber }) => {
-  const finalIdentifier = normalizeIndianMobile((identifier || mobileNumber)?.trim());
+  const finalIdentifier = normalizeIndianMobile(asTrimmedString(identifier) || asTrimmedString(mobileNumber));
   if (!finalIdentifier) {
     const err = new Error("Valid mobile number required (10 digits, optional +91 prefix)");
     err.statusCode = 400;
@@ -424,11 +445,11 @@ export const resendOtpInternal = async ({ identifier, mobileNumber }) => {
     }
 
     // H1: carry the verification budget forward — never reset it on resend.
-    const carriedAttempts = Math.min(Number(lastOtp.attempts) || 0, OTP_MAX_ATTEMPTS);
+    const carriedAttempts = carriedOtpAttempts(lastOtp, OTP_MAX_ATTEMPTS);
 
     await Otp.deleteMany({ identifier: finalIdentifier, role, purpose }, opts);
 
-    const otp = generateSecureOtp();
+    const otp = generateAuthOtp();
     const hashedOtp = await bcrypt.hash(otp, 10);
 
     const [created] = await Otp.create(
@@ -447,6 +468,7 @@ export const resendOtpInternal = async ({ identifier, mobileNumber }) => {
     return { created, otp, role, purpose };
   });
 
+  await reserveOtpSend(finalIdentifier);
   try {
     await sendSms(finalIdentifier, issued.otp);
   } catch (smsErr) {
@@ -462,6 +484,7 @@ export const resendOtpInternal = async ({ identifier, mobileNumber }) => {
     purpose: issued.purpose,
     expiresInSeconds: 300,
     cooldownSeconds: 60,
+    otpLength: AUTH_OTP_LENGTH,
   };
 };
 
@@ -541,7 +564,7 @@ const completeSignup = async ({ record, finalIdentifier, session }) => {
         },
         {
           upsert: true,
-          new: true,
+          returnDocument: "after",
           session: session || undefined,
           setDefaultsOnInsert: true,
         }
@@ -577,7 +600,7 @@ export const verifyOtpInternal = async ({
   role,
   meta = {},
 }) => {
-  const finalIdentifier = normalizeIndianMobile((identifier || mobileNumber)?.trim());
+  const finalIdentifier = normalizeIndianMobile(asTrimmedString(identifier) || asTrimmedString(mobileNumber));
   if (!finalIdentifier || !otp) {
     const err = new Error("Identifier and OTP required");
     err.statusCode = 400;
@@ -592,6 +615,8 @@ export const verifyOtpInternal = async ({
   // (MAX+1)-th concurrent guess always fails closed — no read-then-increment
   // race. A correct guess also consumes its attempt; the record is deleted
   // on success below, so the budget never wrongly blocks a valid OTP.
+  // QA OT2: per-number daily failure lock (across OTP records and IPs).
+  await assertOtpVerifyAllowed(finalIdentifier);
   const record = await Otp.findOneAndUpdate(
     {
       identifier: finalIdentifier,
@@ -601,7 +626,7 @@ export const verifyOtpInternal = async ({
       attempts: { $lt: OTP_MAX_ATTEMPTS },
     },
     { $inc: { attempts: 1 } },
-    { new: true, sort: { createdAt: -1 } }
+    { returnDocument: "after", sort: { createdAt: -1 } }
   );
   if (!record) {
     const exhausted = await Otp.findOne({
@@ -627,6 +652,7 @@ export const verifyOtpInternal = async ({
 
   const isMatch = await bcrypt.compare(otp, record.otp);
   if (!isMatch) {
+    await recordOtpFailure(finalIdentifier);
     const remainingAttempts = Math.max(0, OTP_MAX_ATTEMPTS - record.attempts);
     const err = new Error(`Invalid OTP. ${remainingAttempts} attempts remaining`);
     err.statusCode = 400;
@@ -634,6 +660,7 @@ export const verifyOtpInternal = async ({
     err.details = { attemptsRemaining: remainingAttempts };
     throw err;
   }
+  await clearOtpFailures(finalIdentifier);
 
   if (record.purpose === "SIGNUP") {
     // C1: OTP completion cannot bypass the public-signup allowlist, even if a
@@ -780,6 +807,30 @@ export const verifyOtpInternal = async ({
 /**
  * Sets password for Owner post-OTP verification.
  */
+
+/**
+ * PW1: privileged accounts need more than a length check. Reject passwords
+ * with fewer than 3 character classes, a single repeated character, or a
+ * plain run of consecutive digits/letters (e.g. "12345678", "abcdefgh").
+ */
+const assertPasswordStrength = (password) => {
+  const classes = [/[a-z]/, /[A-Z]/, /[0-9]/, /[^A-Za-z0-9]/].filter((rx) => rx.test(password)).length;
+  const repeated = /^(.)\1+$/.test(password);
+  const codes = [...password].map((c) => c.charCodeAt(0));
+  const sequential =
+    codes.length > 2 &&
+    (codes.every((c, i) => i === 0 || c - codes[i - 1] === 1) ||
+      codes.every((c, i) => i === 0 || c - codes[i - 1] === -1));
+  if (classes < 3 || repeated || sequential) {
+    const err = new Error(
+      "Password is too weak. Use at least 3 of: lowercase, uppercase, digits, symbols — and avoid repeated or sequential characters."
+    );
+    err.statusCode = 400;
+    err.code = "WEAK_PASSWORD";
+    throw err;
+  }
+};
+
 export const setPasswordInternal = async ({ userId, password }) => {
   if (!userId) {
     const err = new Error("Unauthorized");
@@ -812,6 +863,7 @@ export const setPasswordInternal = async ({ userId, password }) => {
     err.code = "VALIDATION_ERROR";
     throw err;
   }
+  assertPasswordStrength(password);
 
   const user = await User.findById(userId);
   if (!user) {
@@ -846,7 +898,7 @@ export const bumpTokenVersion = async (userId) => {
   const updated = await User.findByIdAndUpdate(
     userId,
     { $inc: { tokenVersion: 1 } },
-    { new: true }
+    { returnDocument: "after" }
   ).select("tokenVersion");
   if (!updated) {
     const err = new Error("User not found");
@@ -867,7 +919,7 @@ export const loginInternal = async ({
   privileged,
   meta = {},
 }) => {
-  const finalIdentifier = normalizeIndianMobile((identifier || mobileNumber)?.trim());
+  const finalIdentifier = normalizeIndianMobile(asTrimmedString(identifier) || asTrimmedString(mobileNumber));
   const requestedRole = privileged ? null : normalizeRole(role);
 
   if (!finalIdentifier) {
@@ -878,8 +930,16 @@ export const loginInternal = async ({
   }
 
   const user = await User.findOne({ mobileNumber: finalIdentifier })
-    .select("+password role status tokenVersion assignedDistricts adminPermissions")
+    .select("+password role status tokenVersion assignedDistricts adminPermissions failedPasswordAttempts passwordLockedUntil")
     .populate("assignedDistricts", "_id name city state active");
+  const wantsPassword = privileged || ["Owner", "Admin"].includes(requestedRole);
+  if (!user && wantsPassword) {
+    // N1: the Owner/Admin password path must not reveal which numbers exist.
+    const err = new Error("Invalid mobile number or password");
+    err.statusCode = 401;
+    err.code = "INVALID_CREDENTIALS";
+    throw err;
+  }
   if (!user) {
     const err = new Error("User not found. Please signup first.");
     err.statusCode = 404;
@@ -938,15 +998,39 @@ export const loginInternal = async ({
       throw err;
     }
 
+    // PW2: per-account lockout (the IP limiter alone allows distributed guessing).
+    if (user.passwordLockedUntil && new Date(user.passwordLockedUntil) > new Date()) {
+      const retryAfterSeconds = Math.ceil((new Date(user.passwordLockedUntil).getTime() - Date.now()) / 1000);
+      const err = new Error(`Too many failed attempts. Try again in ${Math.ceil(retryAfterSeconds / 60)} minute(s).`);
+      err.statusCode = 429;
+      err.code = "ACCOUNT_LOCKED";
+      err.retryAfterSeconds = retryAfterSeconds;
+      throw err;
+    }
+
     const isMatch = await bcrypt.compare(password, user.password);
     if (!isMatch) {
-      const err = new Error("Invalid password");
+      const updated = await User.findOneAndUpdate(
+        { _id: user._id },
+        { $inc: { failedPasswordAttempts: 1 } },
+        { returnDocument: "after", projection: { failedPasswordAttempts: 1 } }
+      );
+      if ((updated?.failedPasswordAttempts || 0) >= PASSWORD_MAX_FAILED_ATTEMPTS) {
+        await User.updateOne(
+          { _id: user._id },
+          { $set: { passwordLockedUntil: new Date(Date.now() + PASSWORD_LOCKOUT_MS), failedPasswordAttempts: 0 } }
+        );
+      }
+      const err = new Error("Invalid mobile number or password");
       err.statusCode = 401;
       err.code = "INVALID_CREDENTIALS";
       throw err;
     }
 
-    await User.updateOne({ _id: user._id }, { $set: { lastLoginAt: new Date() } });
+    await User.updateOne(
+      { _id: user._id },
+      { $set: { lastLoginAt: new Date(), failedPasswordAttempts: 0, passwordLockedUntil: null } }
+    );
 
     // Owner/Admin remain multi-device: every login gets its own family.
     const session = await issueSessionForUser({
@@ -991,13 +1075,29 @@ export const loginInternal = async ({
     }
   }
 
+  // QA OT2: login OTPs share the resend cooldown and carry the attempt budget,
+  // so repeated /login calls cannot mint fresh 5-guess budgets.
+  const lastLoginOtp = await Otp.findOne({
+    identifier: finalIdentifier,
+    role: normalizedRole,
+    purpose: "LOGIN",
+  }).sort({ createdAt: -1 });
+  if (lastLoginOtp && Date.now() - new Date(lastLoginOtp.createdAt).getTime() < OTP_RESEND_COOLDOWN_MS) {
+    const err = new Error("An OTP was sent recently. Please wait before requesting another.");
+    err.statusCode = 429;
+    err.code = "OTP_COOLDOWN";
+    throw err;
+  }
+  const carriedLoginAttempts = carriedOtpAttempts(lastLoginOtp, OTP_MAX_ATTEMPTS);
+  await reserveOtpSend(finalIdentifier);
+
   await Otp.deleteMany({
     identifier: finalIdentifier,
     role: normalizedRole,
     purpose: "LOGIN",
   });
 
-  const otp = generateSecureOtp();
+  const otp = generateAuthOtp();
   const hashedOtp = await bcrypt.hash(otp, 10);
 
   await Otp.create({
@@ -1005,7 +1105,8 @@ export const loginInternal = async ({
     role: normalizedRole,
     purpose: "LOGIN",
     otp: hashedOtp,
-    expiresAt: Date.now() + 5 * 60 * 1000,
+    attempts: carriedLoginAttempts,
+    expiresAt: Date.now() + OTP_TTL_MS,
   });
 
   try {
@@ -1023,6 +1124,7 @@ export const loginInternal = async ({
     role: normalizedRole,
     purpose: "LOGIN",
     expiresInSeconds: 300,
+    otpLength: AUTH_OTP_LENGTH,
   };
 };
 
@@ -1054,7 +1156,7 @@ export const acceptTermsInternal = async ({ userId, termsAndServices, privacyPol
     throw err;
   }
 
-  const user = await User.findByIdAndUpdate(userId, updateData, { new: true }).select("-password");
+  const user = await User.findByIdAndUpdate(userId, updateData, { returnDocument: "after" }).select("-password");
   if (!user) {
     const err = new Error("User not found");
     err.statusCode = 404;

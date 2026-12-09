@@ -1,5 +1,10 @@
 import TechnicianProfile from "../Schemas/TechnicianProfile.js";
 import WalletTransaction from "../Schemas/WalletTransaction.js";
+import IdempotencyLock from "../Schemas/IdempotencyLock.js";
+
+const LOCK_WAIT_MS = 5000;
+const LOCK_POLL_MS = 50;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
  * 🔐 ATOMIC WALLET DEBIT
@@ -40,7 +45,7 @@ const claimBucket = async (technicianId, field, need, opts) => {
   const fast = await TechnicianProfile.updateOne(
     { _id: technicianId, [field]: { $gte: want } },
     [clampedSubtract(field, want)],
-    opts
+    { ...opts, updatePipeline: true }
   );
   if (fast.modifiedCount > 0) return want;
   const current = await TechnicianProfile.findById(technicianId).select(field).lean();
@@ -50,7 +55,7 @@ const claimBucket = async (technicianId, field, need, opts) => {
   const slow = await TechnicianProfile.updateOne(
     { _id: technicianId, [field]: { $gte: take } },
     [clampedSubtract(field, take)],
-    opts
+    { ...opts, updatePipeline: true }
   );
   return slow.modifiedCount > 0 ? take : 0;
 };
@@ -91,7 +96,8 @@ export const atomicWalletDebit = async ({
   const idempotencyKeys = idempotencyKey
     ? ["reserve", "available", "dues"].map((step) => `${idempotencyKey}:${step}`)
     : [];
-  if (idempotencyKeys.length > 0) {
+
+  const findApplied = async () => {
     const existing = await WalletTransaction.find({
       technicianId,
       idempotencyKey: { $in: idempotencyKeys },
@@ -99,26 +105,62 @@ export const atomicWalletDebit = async ({
       .select("_id amountPaise idempotencyKey")
       .session(session || null)
       .lean();
-    if (existing.length > 0) {
-      const byStep = new Map(existing.map((row) => [row.idempotencyKey, row]));
-      const sum = (step) => Math.max(0, Math.round(byStep.get(`${idempotencyKey}:${step}`)?.amountPaise || 0));
-      const current = await TechnicianProfile.findById(technicianId)
-        .select("availableBalancePaise outstandingDuesPaise")
-        .session(session || null)
-        .lean();
-      return {
-        reserve: sum("reserve"),
-        available: sum("available"),
-        dues: sum("dues"),
-        netBalancePaise:
-          (Math.round(current?.availableBalancePaise) || 0) -
-          (Math.round(current?.outstandingDuesPaise) || 0),
-        transactionIds: existing.map((row) => row._id),
-        alreadyApplied: true,
-      };
+    if (existing.length === 0) return null;
+    const byStep = new Map(existing.map((row) => [row.idempotencyKey, row]));
+    const sum = (step) => Math.max(0, Math.round(byStep.get(`${idempotencyKey}:${step}`)?.amountPaise || 0));
+    const current = await TechnicianProfile.findById(technicianId)
+      .select("availableBalancePaise outstandingDuesPaise")
+      .session(session || null)
+      .lean();
+    return {
+      reserve: sum("reserve"),
+      available: sum("available"),
+      dues: sum("dues"),
+      netBalancePaise:
+        (Math.round(current?.availableBalancePaise) || 0) -
+        (Math.round(current?.outstandingDuesPaise) || 0),
+      transactionIds: existing.map((row) => row._id),
+      alreadyApplied: true,
+    };
+  };
+
+  let lockKey = null;
+  if (idempotencyKeys.length > 0) {
+    const applied = await findApplied();
+    if (applied) return applied;
+
+    // W1: checking the ledger and then debiting is a race: N concurrent
+    // retries all see "no rows" and all debit. Claim the key first with a
+    // unique insert; only the winner mutates balances. Losers wait for the
+    // winner's ledger rows and return them as already applied.
+    lockKey = `wallet-debit:${technicianId}:${idempotencyKey}`;
+    try {
+      await IdempotencyLock.create([{ key: lockKey, scope: "wallet-debit" }], opts);
+    } catch (e) {
+      if (e?.code !== 11000) throw e;
+      const deadline = Date.now() + LOCK_WAIT_MS;
+      while (Date.now() < deadline) {
+        const done = await findApplied();
+        if (done) return done;
+        await sleep(LOCK_POLL_MS);
+      }
+      const err = new Error("Wallet debit with this idempotency key is already in progress");
+      err.statusCode = 409;
+      err.code = "IDEMPOTENCY_IN_PROGRESS";
+      throw err;
     }
   }
 
+  try {
+    return await applyDebit();
+  } catch (e) {
+    // Release the claim so a genuine retry can run. Inside a caller's
+    // transaction the abort already discards it.
+    if (lockKey && !session) await IdempotencyLock.deleteOne({ key: lockKey }).catch(() => {});
+    throw e;
+  }
+
+  async function applyDebit() {
   const profileExists = await TechnicianProfile.findById(technicianId)
     .select("_id")
     .session(session || null)
@@ -233,6 +275,7 @@ export const atomicWalletDebit = async ({
     netBalancePaise: finalNetBalancePaise,
     transactionIds,
   };
+  }
 };
 
 /**

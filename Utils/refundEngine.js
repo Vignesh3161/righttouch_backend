@@ -300,7 +300,7 @@ const releaseRefundReservationFor = async (refund, session = null) => {
       ],
     },
     { $set: { reservationHeld: false, reservationReleasedAt: now } },
-    { new: true, ...opts }
+    { returnDocument: "after", ...opts }
   );
   if (!claimed) return false;
 
@@ -534,7 +534,7 @@ export const createRefund = async ({
             refundAmount: paiseToRupees(alloc.netRefundPaise),
           },
         },
-        { new: true, ...opts }
+        { returnDocument: "after", ...opts }
       );
       if (!claimed) {
         throw RefundError("REFUND_ALREADY_ACTIVE", 409, "Another refund is already active for this complaint");
@@ -710,7 +710,7 @@ export const approveRefund = async (refundId, approvedBy, { note = null, actorRo
         $expr: { $lte: [{ $add: ["$amountRefundedPaise", doc.netRefundPaise] }, captured] },
       },
       { $inc: { amountRefundedPaise: doc.netRefundPaise } },
-      { new: true, ...opts }
+      { returnDocument: "after", ...opts }
     );
     if (!reserved) throw RefundError("REFUND_EXCEEDS_CAPTURED", 422);
     doc.reservationHeld = true;
@@ -1641,7 +1641,7 @@ export const recordManualCustomerPayout = async ({
             failureReason: null,
           },
         },
-        { new: true, ...opts }
+        { returnDocument: "after", ...opts }
       );
       if (!paid) {
         throw RefundError(
@@ -1800,7 +1800,7 @@ export const executeRefund = async (refundId, deps = {}) => {
     const owned = await RefundOutbox.findOneAndUpdate(
       { refundId, status: "new" },
       { $set: { status: "processing" } },
-      { new: true }
+      { returnDocument: "after" }
     ).lean();
     if (!owned) {
       const current = await Refund.findById(refundId).lean();
@@ -1811,7 +1811,7 @@ export const executeRefund = async (refundId, deps = {}) => {
   const refund = await Refund.findOneAndUpdate(
     { _id: refundId, status: { $in: ["executing", "retrying"] } },
     { $inc: { attempts: 1 } },
-    { new: true }
+    { returnDocument: "after" }
   );
   if (!refund) {
     const current = await Refund.findById(refundId).lean();
@@ -2014,7 +2014,7 @@ export const refundWorker = async (limit = 25, deps = {}) => {
     const claimed = await RefundOutbox.findOneAndUpdate(
       { _id: item._id, status: "new" },
       { $set: { status: "processing" } },
-      { new: true }
+      { returnDocument: "after" }
     ).lean();
     if (!claimed) continue;
     processed += 1;
@@ -2104,7 +2104,7 @@ export const reconcileRefunds = async (deps = {}) => {
             clawbackSettledAt: new Date(),
           },
         },
-        { new: true }
+        { returnDocument: "after" }
       );
       if (settled) {
         await CreditNote.updateOne({ refundId: r._id }, { $set: { declared: true } });
@@ -2204,7 +2204,7 @@ export const retryRefund = async (refundId, adminId) => {
   const pre = await Refund.findOneAndUpdate(
     { _id: refundId, status: { $in: ["failed", "manual_review"] }, attempts: { $lt: 3 } },
     { $set: { status: "retrying", lastError: null } },
-    { new: false }
+    { returnDocument: "before" }
   );
   if (!pre) {
     const current = await Refund.findById(refundId).lean();
@@ -2227,7 +2227,7 @@ export const retryRefund = async (refundId, adminId) => {
         $expr: { $lte: [{ $add: ["$amountRefundedPaise", pre.netRefundPaise] }, captured] },
       },
       { $inc: { amountRefundedPaise: pre.netRefundPaise } },
-      { new: true }
+      { returnDocument: "after" }
     );
     if (!reservedAgain) {
       // Not enough eligible amount left — roll the claim back, keep auditable.

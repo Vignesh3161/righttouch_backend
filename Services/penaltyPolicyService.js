@@ -41,7 +41,7 @@ export const setPenaltyPolicy = async ({ amountPaise, adminUser }) => {
         lastUpdatedAt: new Date(),
       },
     },
-    { upsert: true, new: true }
+    { upsert: true, returnDocument: "after" }
   ).lean();
 
   await writeAuditLog({
@@ -119,7 +119,7 @@ export const upsertPenaltyPolicy = async ({
         updatedBy: adminUser?.userId || null,
       },
     },
-    { upsert: true, new: true }
+    { upsert: true, returnDocument: "after" }
   ).lean();
 
   await writeAuditLog({

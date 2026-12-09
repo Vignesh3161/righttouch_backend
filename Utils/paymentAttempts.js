@@ -46,7 +46,7 @@ export const closeAttempt = async (attemptId, { state, providerPaymentId, failur
   if (failureCode) update.failureCode = failureCode;
   if (failureReason) update.failureReason = failureReason;
   if (failureSource) update.failureSource = failureSource;
-  return PaymentAttempt.findByIdAndUpdate(attemptId, update, { new: true });
+  return PaymentAttempt.findByIdAndUpdate(attemptId, update, { returnDocument: "after" });
 };
 
 /** True if a non-expired live attempt exists (blocks unsafe retry). */
@@ -54,6 +54,9 @@ export const hasLiveAttempt = async (paymentId) => {
   if (!paymentId) return false;
   const count = await PaymentAttempt.countDocuments({
     paymentId,
+    // BF1: cash is not a payment path (nothing ever confirms it), so a
+    // leftover cash declaration must never block an online retry.
+    method: { $ne: "cash" },
     state: { $in: ["created", "authorized"] },
     expiresAt: { $gt: new Date() },
   });
@@ -66,5 +69,10 @@ export const expireStaleAttempts = async () => {
     { state: "created", expiresAt: { $lt: new Date() } },
     { $set: { state: "expired", closedAt: new Date() } }
   );
-  return res.modifiedCount || 0;
+  // BF1: close legacy cash declarations so the read model stops showing cash_due.
+  const cash = await PaymentAttempt.updateMany(
+    { method: "cash", state: { $in: ["created", "authorized"] } },
+    { $set: { state: "expired", closedAt: new Date(), failureReason: "Cash payment not supported" } }
+  );
+  return (res.modifiedCount || 0) + (cash.modifiedCount || 0);
 };

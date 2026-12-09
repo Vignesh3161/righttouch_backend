@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 import Notification from "../Schemas/Notification.js";
 import { ok, fail, okLegacy } from "../Utils/apiResponse.js";
 import { sendPushNotification } from "../Utils/sendNotification.js";
@@ -161,7 +162,7 @@ export const markRead = async (req, res) => {
     const n = await Notification.findOneAndUpdate(
       { _id: req.params.id, recipientId, recipientType, readAt: null },
       { $set: { readAt: new Date() } },
-      { new: true }
+      { returnDocument: "after" }
     ).lean();
     if (!n) return fail(res, 404, "Notification not found or already read");
     if (recipientType === "admin") {
@@ -179,10 +180,16 @@ export const markRead = async (req, res) => {
 export const markReceived = async (req, res) => {
   try {
     const { recipientId, recipientType } = getRecipient(req);
-    await Notification.updateOne(
+    // AR3: idempotent for the owner, 404 for an id that is not theirs/does not exist.
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) return fail(res, 404, "Notification not found");
+    const r = await Notification.updateOne(
       { _id: req.params.id, recipientId, recipientType, receivedAt: null },
       { $set: { receivedAt: new Date() } }
     );
+    if (r.matchedCount === 0) {
+      const exists = await Notification.exists({ _id: req.params.id, recipientId, recipientType });
+      if (!exists) return fail(res, 404, "Notification not found");
+    }
     ok(res, 200, "Marked received");
   } catch (e) {
     fail(res, 500, e.message);
@@ -192,10 +199,16 @@ export const markReceived = async (req, res) => {
 export const markOpened = async (req, res) => {
   try {
     const { recipientId, recipientType } = getRecipient(req);
-    await Notification.updateOne(
+    // AR3: idempotent for the owner, 404 for an id that is not theirs/does not exist.
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) return fail(res, 404, "Notification not found");
+    const r = await Notification.updateOne(
       { _id: req.params.id, recipientId, recipientType, openedAt: null },
       { $set: { openedAt: new Date() } }
     );
+    if (r.matchedCount === 0) {
+      const exists = await Notification.exists({ _id: req.params.id, recipientId, recipientType });
+      if (!exists) return fail(res, 404, "Notification not found");
+    }
     ok(res, 200, "Marked opened");
   } catch (e) {
     fail(res, 500, e.message);

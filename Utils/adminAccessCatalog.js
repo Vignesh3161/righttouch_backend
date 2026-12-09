@@ -20,7 +20,7 @@ export const ADMIN_MODULES = Object.freeze({
     key: "technicians",
     label: "Technician Management",
     description: "Manage technicians, KYC/bank verification, training, base location, district coverage, and work status inside assigned districts.",
-    paths: ["/admin-management"],
+    paths: ["/admin-management", "/skill-requests"],
     actions: [
       { key: "view", label: "View Technicians", description: "View technician profiles, KYC, bank details, and wallet summaries in assigned districts." },
       { key: "verify_kyc", label: "Verify KYC, Bank & GSTIN", description: "Approve, reject, or update technician KYC, bank, and GSTIN details." },
@@ -28,6 +28,7 @@ export const ADMIN_MODULES = Object.freeze({
       { key: "manage_work_status", label: "Manage Work Status", description: "Approve, set pending, or suspend technicians in assigned districts." },
       { key: "manage_base_location", label: "Manage Base Location", description: "Set or verify technician service base origin in assigned districts." },
       { key: "manage_district_coverage", label: "Manage District Coverage", description: "Grant or revoke assigned district coverage for technicians." },
+      { key: "manage_skills", label: "Review Skill Requests", description: "Approve or reject technician requests to add a service skill." },
     ],
   },
   users: {

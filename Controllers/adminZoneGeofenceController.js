@@ -1491,6 +1491,18 @@ export const listAdminTechnicians = async (req, res) => {
         });
       }
 
+      // QA AD2: without a target booking, report baseline dispatch readiness
+      // (approved, online, fresh GPS, in zone) instead of a blanket ELIGIBLE.
+      if (!targetBooking) {
+        const reasons = [];
+        if ((tech.workStatus || "pending") !== "approved") reasons.push(`WORK_STATUS_${String(tech.workStatus || "pending").toUpperCase()}`);
+        if (!tech.availability?.isOnline) reasons.push("OFFLINE");
+        if (!tech.location?.coordinates) reasons.push("NO_GPS");
+        else if (ageSeconds > STALENESS_SECONDS) reasons.push("GPS_STALE");
+        if (tech.zoneMismatch) reasons.push("CURRENT_LOCATION_OUTSIDE_ZONE");
+        eligibility = { eligible: reasons.length === 0, reasons, details: { baseline: true } };
+      }
+
       let eligibilityStatus = "ELIGIBLE";
       let failureReason = null;
       if (!eligibility.eligible) {
@@ -1534,6 +1546,7 @@ export const listAdminTechnicians = async (req, res) => {
         rawDistanceKm: distanceKm,
         eligibility: eligibilityStatus,
         failureReason,
+        eligibilityReasons: eligibility.reasons || [],
         workStatus: tech.workStatus || "pending",
       });
     }

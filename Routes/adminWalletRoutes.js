@@ -1,5 +1,6 @@
 import express from "express";
-import { Auth, authorizeRoles } from "../Middleware/Auth.js";
+import { Auth, authorizeRoles, requireScreenPermission } from "../Middleware/Auth.js";
+import { assertBookingOrTechnicianInDistrictScope } from "../Utils/complaintDistrictScope.js";
 
 import {
   getAdminWalletSummary,
@@ -49,6 +50,24 @@ import {
 
 const router = express.Router();
 
+// AR1: an Admin may only touch the wallet of a technician in an assigned district.
+const technicianInAdminScope = async (req, res, next) => {
+  try {
+    await assertBookingOrTechnicianInDistrictScope(req, {
+      technicianId: req.params.technicianId,
+      label: "technician",
+    });
+    return next();
+  } catch (err) {
+    return res.status(err.statusCode || 403).json({
+      success: false,
+      code: err.code,
+      message: err.message,
+      result: {},
+    });
+  }
+};
+
 /* ================= ADMIN WALLET ================= */
 
 // Summary
@@ -90,11 +109,13 @@ router.post("/wallet/withdrawal/:id/release-to-available", Auth, authorizeRoles(
 
 // 🔍 Admin technician wallet overview — inspect balances, blocks, KYC
 // summary and payout history before selecting a technician for payout.
-router.get("/wallet/technician/:technicianId", Auth, authorizeRoles("Admin", "Owner"), getTechnicianWalletOverview);
-router.post("/wallet/technician/:technicianId/penalties", Auth, authorizeRoles("Admin", "Owner"), createTechnicianPenaltyHandler);
-router.get("/wallet/technician/:technicianId/penalties", Auth, authorizeRoles("Admin", "Owner", "Finance_Approver"), getTechnicianPenaltiesHandler);
-router.get("/wallet/transactions", Auth, authorizeRoles("Admin", "Owner", "Finance_Approver"), getWalletTransactions);
-router.get("/wallet/transactions/export", Auth, authorizeRoles("Admin", "Owner", "Finance_Approver"), exportWalletTransactions);
+// AR1: Admins need the matching screen permission AND the technician in an
+// assigned district. The platform-wide ledger is Finance (Owner-only module).
+router.get("/wallet/technician/:technicianId", Auth, authorizeRoles("Admin", "Owner"), requireScreenPermission("technicians", "view"), technicianInAdminScope, getTechnicianWalletOverview);
+router.post("/wallet/technician/:technicianId/penalties", Auth, authorizeRoles("Admin", "Owner"), requireScreenPermission("complaints", "adjudicate_penalties"), technicianInAdminScope, createTechnicianPenaltyHandler);
+router.get("/wallet/technician/:technicianId/penalties", Auth, authorizeRoles("Admin", "Owner", "Finance_Approver"), requireScreenPermission("technicians", "view"), technicianInAdminScope, getTechnicianPenaltiesHandler);
+router.get("/wallet/transactions", Auth, authorizeRoles("Owner", "Finance_Approver"), getWalletTransactions);
+router.get("/wallet/transactions/export", Auth, authorizeRoles("Owner", "Finance_Approver"), exportWalletTransactions);
 
 // 🔒 Admin Freeze/Unfreeze technician payouts
 router.put("/wallet/technician/:technicianId/freeze", Auth, authorizeRoles("Owner"), toggleTechnicianPayoutFreeze);

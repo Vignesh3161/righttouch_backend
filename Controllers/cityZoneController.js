@@ -347,7 +347,7 @@ export const updateCityZone = async (req, res) => {
     const {
       result: { updated: zone },
     } = await withZoneWriteTransaction(async (session) => {
-      const opts = { new: true, runValidators: true, ...(session ? { session } : {}) };
+      const opts = { returnDocument: "after", runValidators: true, ...(session ? { session } : {}) };
       const updated = await CityZone.findByIdAndUpdate(id, update, opts);
       if (sanitizedPolygon) {
         await recordPolygonVersion(

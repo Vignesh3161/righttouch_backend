@@ -88,6 +88,7 @@ export const reconcilePendingPayments = async () => {
       if (captured) {
         const result = await markPaymentSucceeded(payment._id, {
           providerPaymentId: captured.id,
+          providerAmountPaise: Number.isFinite(Number(captured.amount)) ? Number(captured.amount) : null,
           source: "reconciliation",
         });
         await writeAuditLog({
@@ -140,6 +141,7 @@ export const reconcilePendingPayments = async () => {
       if (captured) {
         const result = await markPaymentSucceeded(payment._id, {
           providerPaymentId: captured.id,
+          providerAmountPaise: Number.isFinite(Number(captured.amount)) ? Number(captured.amount) : null,
           source: "reconciliation",
         });
         await writeAuditLog({

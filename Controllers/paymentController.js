@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import mongoose from "mongoose";
 
 import Payment from "../Schemas/Payment.js";
@@ -10,6 +11,7 @@ import Quotation from "../Schemas/Quotation.js";
 
 import {
   createRazorpayOrder,
+  fetchRazorpayPayment,
   verifyRazorpaySignature,
   verifyWebhookSignature,
 } from "../Utils/razorpay.js";
@@ -769,34 +771,14 @@ export const verifyPayment = async (req, res) => {
       return fail(res, 400, "Missing payment details");
     }
 
-    let payment = await Payment.findOne({
-      $or: [
-        { providerOrderId: razorpay_order_id },
-        { bookingId },
-      ],
-    }).lean();
-
-    if (!payment) {
-      // Fallback: Resolve bookingId if it's a Quotation ID linking to a ProductBooking or vice versa
-      let altBookingId = null;
-      const pb = await ProductBooking.findOne({ quotationId: bookingId }).lean();
-      if (pb) {
-        altBookingId = pb._id;
-      } else {
-        const q = await Quotation.findById(bookingId).lean();
-        if (q) {
-          const existingPb = await ProductBooking.findOne({ quotationId: q._id }).lean();
-          if (existingPb) altBookingId = existingPb._id;
-        }
-      }
-      if (altBookingId) {
-        payment = await Payment.findOne({ bookingId: altBookingId }).lean();
-      }
-    }
+    // I2: the Razorpay order id is the only key. It is server-created and is
+    // covered by the HMAC signature, so a payment whose stored order id is
+    // missing or different can never be settled through this endpoint.
+    const payment = await Payment.findOne({ providerOrderId: razorpay_order_id }).lean();
 
     if (!payment) return fail(res, 404, "Payment not found");
 
-    if (payment.providerOrderId && payment.providerOrderId !== razorpay_order_id) {
+    if (!payment.providerOrderId || payment.providerOrderId !== razorpay_order_id) {
       return fail(res, 400, "Order mismatch");
     }
 
@@ -858,9 +840,27 @@ export const verifyPayment = async (req, res) => {
       return fail(res, 400, "Verification failed", { status: "failed" });
     }
 
+    // I3: the signature proves the ids, not the amount. Read the captured
+    // amount from Razorpay; if that read fails or the payment is not yet
+    // captured, leave settlement to the webhook / reconciliation cron.
+    let providerPayment = null;
+    try {
+      providerPayment = await fetchRazorpayPayment(razorpay_payment_id);
+    } catch (fetchErr) {
+      console.error("[Verify] Razorpay payment fetch failed:", fetchErr.message);
+      return ok(res, 202, "Payment received — confirmation pending", { status: "pending", bookingId });
+    }
+    if (providerPayment?.order_id !== razorpay_order_id) {
+      return fail(res, 400, "Order mismatch");
+    }
+    if (providerPayment?.status !== "captured") {
+      return ok(res, 202, "Payment not captured yet — confirmation pending", { status: "pending", bookingId });
+    }
+
     const result = await markPaymentSucceeded(payment._id, {
       providerPaymentId: razorpay_payment_id,
       razorpaySignature: razorpay_signature,
+      providerAmountPaise: toMoney(providerPayment.amount),
       source: "verify",
     });
 
@@ -927,116 +927,149 @@ export const razorpayWebhook = async (req, res) => {
 
     const event = req.body;
 
-    // Dedupe: unique eventId — the insert is the lock
+    // I4: Razorpay identifies an event by the x-razorpay-event-id header (the
+    // body has no top-level id). Without it every event shared eventId=null and
+    // the unique index dropped all webhooks after the first as duplicates.
+    const eventId =
+      req.headers["x-razorpay-event-id"] ||
+      event?.id ||
+      crypto.createHash("sha256").update(req.rawBody || JSON.stringify(event)).digest("hex");
+
+    // I1: dedupe only events whose state change already committed. A row
+    // without appliedAt is a failed attempt: re-process it (every transition
+    // below is idempotent) and answer 5xx on failure so Razorpay retries.
     let eventRecord;
     try {
       eventRecord = await PaymentEvent.create({
         provider: "razorpay",
-        eventId: event.id,
+        eventId,
         eventType: event.event,
         payload: event,
       });
     } catch (e) {
-      if (e?.code === 11000) {
+      if (e?.code !== 11000) throw e;
+      eventRecord = await PaymentEvent.findOne({ eventId });
+      if (!eventRecord || eventRecord.appliedAt || String(eventRecord.eventType || "").endsWith(":applied")) {
         return ok(res, 200, "Already processed");
       }
-      throw e;
     }
 
-    // P4 — correct Razorpay nested-entity extraction. For payment.* events the
-    // entity lives at event.payload.payment.entity; for order.* at
-    // event.payload.order.entity; refund.* at event.payload.refund.entity.
-    const entity =
-      event.payload?.payment?.entity ||
-      event.payload?.refund?.entity ||
-      event.payload?.order?.entity ||
-      event.payload?.entity ||
-      {};
+    const done = async (message) => {
+      eventRecord.appliedAt = new Date();
+      eventRecord.lastError = null;
+      await eventRecord.save();
+      return ok(res, 200, message);
+    };
 
-    // Refund lifecycle events are routed to the refund engine (idempotent).
-    if (event.event === "refund.processed" || event.event === "refund.failed") {
-      await handleRefundWebhook(event.event, event.payload).catch((e) =>
-        console.error("[Webhook] refund handle error:", e.message)
-      );
-      return ok(res, 200, "Refund webhook received");
+    try {
+      return await handleWebhookEvent(req, res, event, done);
+    } catch (procErr) {
+      await PaymentEvent.updateOne(
+        { _id: eventRecord._id },
+        { $set: { lastError: String(procErr?.message || procErr).slice(0, 500) } }
+      ).catch(() => {});
+      throw procErr;
     }
-
-    // Event-specific shape: payment events carry payment.order_id,
-    // order events carry the order id directly on entity.id.
-    let orderId = null;
-    let providerPaymentId = null;
-
-    if (event.event === "payment.captured" || event.event === "payment.failed") {
-      orderId = entity?.order_id || null;
-      providerPaymentId = entity?.id || null;
-    } else if (event.event === "order.paid" || event.event === "order.pending") {
-      orderId = entity?.id || null;
-    }
-
-    if (!orderId) {
-      // Nothing actionable without an order reference
-      return ok(res, 200, "Webhook received");
-    }
-
-    const payment = await Payment.findOne({ providerOrderId: orderId }).lean();
-
-    if (event.event === "payment.captured" || event.event === "order.paid") {
-      if (!payment) return ok(res, 200, "Payment not found for order");
-
-      // 🔒 Amount guard — never book a partial/mismatched capture as success.
-      // entity.amount is in PAISE; markPaymentSucceeded compares it against
-      // Payment.totalAmountPaise and flags manual_review on mismatch.
-      const providerAmount = entity?.amount_paid || entity?.amount;
-      const transition = await markPaymentSucceeded(payment._id, {
-        providerPaymentId,
-        providerAmountPaise: toMoney(providerAmount),
-        source: "webhook",
-      });
-      eventRecord.eventType = `${eventRecord.eventType}:applied`;
-      await eventRecord.save().catch(() => {});
-      if (transition.amountMismatch) {
-        return ok(res, 200, "Amount mismatch — manual review required");
-      }
-      if (transition.manualReview) {
-        return ok(res, 200, "Payment captured — reward reservation requires manual review");
-      }
-      if (!transition.alreadyProcessed) {
-        await notifyPaymentSucceeded(req, payment);
-      }
-      return ok(res, 200, "Payment captured and settled");
-    }
-
-    if (event.event === "payment.failed") {
-      if (!payment) return ok(res, 200, "Payment not found for order");
-
-      // H8: a provider failure notice must not clear manual_review ambiguity.
-      // Preserve review state and let an admin resolve with evidence.
-      if (payment.status === "manual_review") {
-        return ok(res, 200, "Manual review preserved — resolve via resolve-review");
-      }
-      try {
-        await markPaymentFailed(payment._id, {
-          failureReason: entity?.error_description || entity?.error?.description || "Razorpay reported failure",
-          source: "webhook",
-        });
-      } catch (whErr) {
-        if (whErr?.code === "MANUAL_REVIEW_RESOLUTION_REQUIRED") {
-          return ok(res, 200, "Manual review preserved — resolve via resolve-review");
-        }
-        throw whErr;
-      }
-      eventRecord.eventType = `${eventRecord.eventType}:applied`;
-      await eventRecord.save().catch(() => {});
-      return ok(res, 200, "Payment failed recorded");
-    }
-
-    // order.paid / order.pending / checkout events — informational only;
-    // the authoritative state change comes from payment.captured.
-    return ok(res, 200, "Webhook received");
   } catch (err) {
     if (res.headersSent) return;
     return fail(res, err.statusCode || 500, err.message);
   }
+};
+
+/** Applies one deduped webhook event. Every success path ends with done(). */
+const handleWebhookEvent = async (req, res, event, done) => {
+  // P4 — correct Razorpay nested-entity extraction. For payment.* events the
+  // entity lives at event.payload.payment.entity; for order.* at
+  // event.payload.order.entity; refund.* at event.payload.refund.entity.
+  const entity =
+    event.payload?.payment?.entity ||
+    event.payload?.refund?.entity ||
+    event.payload?.order?.entity ||
+    event.payload?.entity ||
+    {};
+
+  // Refund lifecycle events are routed to the refund engine (idempotent).
+  // I1: errors propagate (5xx) so Razorpay retries instead of losing the event.
+  if (event.event === "refund.processed" || event.event === "refund.failed") {
+    await handleRefundWebhook(event.event, event.payload);
+    return done("Refund webhook received");
+  }
+
+  // payment.* events carry payment.order_id; order.* events carry the order
+  // id on the ORDER entity (order.paid also includes a payment entity, which
+  // `entity` above prefers, so read the order entity explicitly).
+  let orderId = null;
+  let providerPaymentId = null;
+
+  if (event.event === "payment.captured" || event.event === "payment.failed") {
+    orderId = entity?.order_id || null;
+    providerPaymentId = entity?.id || null;
+  } else if (event.event === "order.paid" || event.event === "order.pending") {
+    orderId = event.payload?.order?.entity?.id || entity?.order_id || null;
+    providerPaymentId = event.payload?.payment?.entity?.id || null;
+  }
+
+  if (!orderId) {
+    // Nothing actionable without an order reference
+    return done("Webhook received");
+  }
+
+  const payment = await Payment.findOne({ providerOrderId: orderId }).lean();
+
+  if (event.event === "payment.captured" || event.event === "order.paid") {
+    if (!payment) return done("Payment not found for order");
+
+    // 🔒 Amount guard — never book a partial/mismatched capture as success.
+    // Amounts are in PAISE; markPaymentSucceeded compares against
+    // Payment.totalAmountPaise and flags manual_review on mismatch.
+    const providerAmount =
+      event.event === "order.paid"
+        ? event.payload?.order?.entity?.amount_paid ?? event.payload?.payment?.entity?.amount
+        : entity?.amount;
+    const transition = await markPaymentSucceeded(payment._id, {
+      providerPaymentId,
+      providerAmountPaise: toMoney(providerAmount),
+      source: "webhook",
+    });
+    if (transition.amountMismatch) {
+      return done("Amount mismatch — manual review required");
+    }
+    if (transition.manualReview) {
+      return done("Payment captured — reward reservation requires manual review");
+    }
+    if (!transition.alreadyProcessed) {
+      // State is committed; a notification failure must not trigger a retry.
+      await notifyPaymentSucceeded(req, payment).catch((e) =>
+        console.error("[Webhook] notify failed:", e.message)
+      );
+    }
+    return done("Payment captured and settled");
+  }
+
+  if (event.event === "payment.failed") {
+    if (!payment) return done("Payment not found for order");
+
+    // H8: a provider failure notice must not clear manual_review ambiguity.
+    // Preserve review state and let an admin resolve with evidence.
+    if (payment.status === "manual_review") {
+      return done("Manual review preserved — resolve via resolve-review");
+    }
+    try {
+      await markPaymentFailed(payment._id, {
+        failureReason: entity?.error_description || entity?.error?.description || "Razorpay reported failure",
+        source: "webhook",
+      });
+    } catch (whErr) {
+      if (whErr?.code === "MANUAL_REVIEW_RESOLUTION_REQUIRED") {
+        return done("Manual review preserved — resolve via resolve-review");
+      }
+      throw whErr;
+    }
+    return done("Payment failed recorded");
+  }
+
+  // order.pending / checkout events — informational only.
+  return done("Webhook received");
 };
 
 /* =====================================================

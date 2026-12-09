@@ -96,7 +96,7 @@ export const setReacceptPenaltySetting = async (req, res) => {
           lastUpdatedAt: new Date(),
         },
       },
-      { new: true, upsert: true }
+      { returnDocument: "after", upsert: true }
     );
 
     // 🔍 Audited — who changed the global penalty policy

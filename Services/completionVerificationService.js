@@ -406,7 +406,7 @@ const pinBookingForCompletion = async (booking, technicianProfileId, now) => {
       completionPinnedAt: null,
     },
     { $set: { autoCancelAt: graceUntil, completionPinnedAt: now } },
-    { new: true }
+    { returnDocument: "after" }
   );
 
   if (pinned) {
@@ -460,7 +460,7 @@ export const requestCompletionOtp = async ({
   const marked = await ServiceBooking.findOneAndUpdate(
     { _id: booking._id, completionOtpRequestedAt: null },
     { $set: { completionOtpRequestedAt: now } },
-    { new: true }
+    { returnDocument: "after" }
   );
   const fresh = marked || (await ServiceBooking.findById(booking._id).lean());
   if (!fresh) throw fail(404, OTP_ERRORS.NOT_FOUND, "Booking not found");

@@ -1049,14 +1049,13 @@ serviceBookingSchema.index({ status: 1, paymentStatus: 1, completedAt: 1 });
 // Legacy statuses (ACCEPTED / SEARCHING / requested) are normalized to the
 // canonical vocabulary before every save. Business logic may then rely on the
 // canonical values exclusively.
-serviceBookingSchema.pre("save", function (next) {
+serviceBookingSchema.pre("save", function () {
   if (this.status) {
     this.status = normalizeBookingStatus(this.status);
   }
   if (!this.assignmentStatus) this.assignmentStatus = "unassigned";
   if (!this.cancellationStatus) this.cancellationStatus = "active";
   if (!this.cancellationFeeStatus) this.cancellationFeeStatus = "not_collected";
-  next();
 });
 
 export default mongoose.models.ServiceBooking || mongoose.model("ServiceBooking", serviceBookingSchema);

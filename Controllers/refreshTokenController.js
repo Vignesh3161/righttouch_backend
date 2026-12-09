@@ -36,7 +36,7 @@ const markTechnicianOfflineOnLogout = async (userId) => {
           "availability.offlineAt": new Date(),
         },
       },
-      { new: false, projection: { _id: 1 } }
+      { returnDocument: "before", projection: { _id: 1 } }
     ).lean();
     if (tech?._id) {
       geoRemove(tech._id).catch(() => {});

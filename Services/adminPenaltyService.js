@@ -6,6 +6,7 @@ import TechnicianPenaltyDeduction, {
   PENALTY_CATEGORIES,
 } from "../Schemas/TechnicianPenaltyDeduction.js";
 import { atomicWalletDebit } from "../Utils/walletDebit.js";
+import WalletTransaction from "../Schemas/WalletTransaction.js";
 import { writeAuditLog } from "../Utils/audit.js";
 import { notify } from "./notificationService.js";
 import { paiseToRupees, toPaise } from "../Utils/money.js";
@@ -207,16 +208,45 @@ export const listTechnicianPenalties = async ({ technicianId, page = 1, limit = 
   const safeLimit = Math.max(1, Math.min(100, Number(limit) || 20));
   const skip = (safePage - 1) * safeLimit;
 
-  const [rows, total] = await Promise.all([
+  // AD1: automatic penalties (technician cancel, no-show, …) are written only
+  // to the wallet ledger, not as structured deductions, so this list showed
+  // nothing for them. Merge both sources, newest first.
+  const legacyFilter = { technicianId, source: "penalty", type: "debit", penaltyDeductionId: null };
+  const window = skip + safeLimit;
+  const [structured, structuredTotal, legacy, legacyTotal] = await Promise.all([
     TechnicianPenaltyDeduction.find({ technicianId })
       .populate("bookingId", "status scheduledAt bookingType serviceId")
       .populate("createdBy", "fname lname role")
       .sort({ createdAt: -1 })
-      .skip(skip)
-      .limit(safeLimit)
+      .limit(window)
       .lean(),
     TechnicianPenaltyDeduction.countDocuments({ technicianId }),
+    WalletTransaction.find(legacyFilter)
+      .populate("bookingId", "status scheduledAt bookingType serviceId")
+      .sort({ createdAt: -1 })
+      .limit(window)
+      .lean(),
+    WalletTransaction.countDocuments(legacyFilter),
   ]);
+
+  const legacyRows = legacy.map((t) => ({
+    _id: t._id,
+    referenceCode: t.idempotencyKey || String(t._id),
+    technicianId: t.technicianId,
+    bookingId: t.bookingId || null,
+    category: "automatic",
+    baseAmountPaise: t.amountPaise,
+    gstAmountPaise: 0,
+    totalAmountPaise: t.amountPaise,
+    description: t.note || t.reason || "Automatic penalty",
+    status: "applied",
+    origin: "ledger",
+    createdAt: t.createdAt,
+  }));
+  const rows = [...structured.map((r) => ({ ...r, origin: "structured" })), ...legacyRows]
+    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
+    .slice(skip, skip + safeLimit);
+  const total = structuredTotal + legacyTotal;
 
   return {
     rows,

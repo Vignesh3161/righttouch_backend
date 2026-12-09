@@ -197,7 +197,7 @@ export const declineScheduledPoolJob = async ({
         channel: "broadcast",
       },
     },
-    { upsert: true, new: true }
+    { upsert: true, returnDocument: "after" }
   );
 
   return { success: true, message: "Job declined" };
@@ -423,7 +423,7 @@ export const claimScheduledPoolBooking = async ({
       ],
     },
     { $set: { dispatchLockUntil: dispatchLockAt } },
-    { new: true, projection: { _id: 1 } }
+    { returnDocument: "after", projection: { _id: 1 } }
   ).lean();
   if (!locked) {
     throw httpError(409, "Another request is being processed, please try again.", "DISPATCH_LOCKED");
@@ -519,7 +519,7 @@ export const claimScheduledPoolBooking = async ({
           },
         },
       },
-      { new: true, session }
+      { returnDocument: "after", session }
     )
       .populate("customerId")
       .populate({ path: "serviceId", populate: { path: "categoryId" } });
@@ -910,7 +910,7 @@ export const reviewScheduledPoolBooking = async ({
       },
       $inc: { version: 1 },
     },
-    { new: true }
+    { returnDocument: "after" }
   ).lean();
   if (!booking) throw httpError(404, "Pooled booking not found", "BOOKING_NOT_FOUND");
 
@@ -1128,7 +1128,7 @@ export const adminAssignScheduledPoolBooking = async ({
       ],
     },
     { $set: { dispatchLockUntil: dispatchLockAt } },
-    { new: true, projection: { _id: 1 } }
+    { returnDocument: "after", projection: { _id: 1 } }
   ).lean();
   if (!locked) {
     throw httpError(409, "Technician is currently processing another request, please retry.", "DISPATCH_LOCKED");
@@ -1211,7 +1211,7 @@ export const adminAssignScheduledPoolBooking = async ({
           },
         },
       },
-      { new: true, session }
+      { returnDocument: "after", session }
     )
       .populate("customerId")
       .populate({ path: "serviceId", populate: { path: "categoryId" } });
@@ -1423,7 +1423,7 @@ export const adminReassignBooking = async ({
       ],
     },
     { $set: { dispatchLockUntil: dispatchLockAt } },
-    { new: true, projection: { _id: 1 } }
+    { returnDocument: "after", projection: { _id: 1 } }
   ).lean();
   if (!locked) {
     throw httpError(409, "Replacement technician is currently busy, please retry.", "DISPATCH_LOCKED");
@@ -1543,7 +1543,7 @@ export const adminReassignBooking = async ({
         $inc: { version: 1 },
         $push: { assignmentAttempts: { $each: pushEntries } },
       },
-      { new: true, session }
+      { returnDocument: "after", session }
     )
       .populate("customerId")
       .populate({ path: "serviceId", populate: { path: "categoryId" } });
@@ -1720,7 +1720,7 @@ export const adminReleaseTechnicianBooking = async ({
           },
         },
       },
-      { new: true, session }
+      { returnDocument: "after", session }
     ).lean();
 
     await JobBroadcast.updateMany(
@@ -1823,7 +1823,7 @@ export const adminReopenScheduledPoolBooking = async ({
       },
       $inc: { version: 1 },
     },
-    { new: true }
+    { returnDocument: "after" }
   ).lean();
 
   if (!updated) throw httpError(409, "Failed to reopen booking", "REOPEN_FAILED");
@@ -2148,7 +2148,7 @@ export const adminAssignInstantBooking = async ({
       ],
     },
     { $set: { dispatchLockUntil: dispatchLockAt } },
-    { new: true, projection: { _id: 1 } }
+    { returnDocument: "after", projection: { _id: 1 } }
   ).lean();
   if (!locked) {
     throw httpError(409, "Technician is currently processing another request, please retry.", "DISPATCH_LOCKED");
@@ -2206,7 +2206,7 @@ export const adminAssignInstantBooking = async ({
           },
         },
       },
-      { new: true, session }
+      { returnDocument: "after", session }
     )
       .populate("customerId")
       .populate({ path: "serviceId", populate: { path: "categoryId" } });

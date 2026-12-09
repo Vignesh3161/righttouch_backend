@@ -661,7 +661,7 @@ export const broadcastPendingJobsToTechnician = async (technicianProfileId, io, 
           $or: [{ matchingLeaseUntil: null }, { matchingLeaseUntil: { $lte: new Date() } }],
         },
         { $set: { matchingLeaseUntil: new Date(Date.now() + LOC_MATCH_LEASE_TTL_MS), matchingLeaseOwner: bookingTraceId } },
-        { new: true, select: "_id matchingLeaseOwner" }
+        { returnDocument: "after", select: "_id matchingLeaseOwner" }
       );
       
       if (!leaseClaimed) {
@@ -776,7 +776,7 @@ export const broadcastPendingJobsToTechnician = async (technicianProfileId, io, 
           broadcast = await JobBroadcast.findOneAndUpdate(
             { bookingId: booking._id, technicianId: tech._id },
             { status: "sent", expiresAt, purgeAt: offerPurgeAt(expiresAt), $inc: { version: 1 } },
-            { new: true }
+            { returnDocument: "after" }
           );
         } else {
           broadcast = await JobBroadcast.create({
@@ -1136,7 +1136,7 @@ const notifyScheduledPoolEntry = async ({ booking, io }) => {
       "scheduledPool.poolNotifiedAt": null,
     },
     { $set: { "scheduledPool.poolNotifiedAt": new Date() } },
-    { new: true, projection: { _id: 1 } }
+    { returnDocument: "after", projection: { _id: 1 } }
   ).lean();
   if (!claimed) return;
 
@@ -1224,7 +1224,7 @@ export const matchAndBroadcastBooking = async (bookingId, io, traceId) => {
       $or: [{ matchingLeaseUntil: null }, { matchingLeaseUntil: { $lte: new Date() } }],
     },
     { $set: { matchingLeaseUntil: new Date(Date.now() + MATCH_LEASE_TTL_MS), matchingLeaseOwner: trc } },
-    { new: true, select: "_id matchingLeaseOwner" }
+    { returnDocument: "after", select: "_id matchingLeaseOwner" }
   );
   
   if (!leaseClaimed) {

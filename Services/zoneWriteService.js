@@ -346,7 +346,7 @@ export const setZoneServiceAvailability = async ({
           updatedBy: actorId,
         },
       },
-      { upsert: true, new: true, ...(txnSession ? { session: txnSession } : {}) }
+      { upsert: true, returnDocument: "after", ...(txnSession ? { session: txnSession } : {}) }
     );
 
     return { zone, config, enabled: Boolean(enabled) };

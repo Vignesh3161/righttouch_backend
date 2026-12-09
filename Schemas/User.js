@@ -71,6 +71,9 @@ const userSchema = new mongoose.Schema(
     },
 
     lastLoginAt: Date,
+    // PW2: Owner/Admin password lockout state.
+    failedPasswordAttempts: { type: Number, default: 0, select: false },
+    passwordLockedUntil: { type: Date, default: null, select: false },
 
     // H4: token-generation counter. Every issued JWT embeds this value; Auth
     // and socketAuth reject tokens whose version no longer matches. Bumped on

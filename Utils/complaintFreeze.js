@@ -58,7 +58,7 @@ export const freezeForComplaint = async ({
     let hold = await ReserveHold.findOneAndUpdate(
       { bookingId, technicianId, status: { $in: ["held", "released", "frozen"] } },
       { $set: { status: "frozen", frozenReason: "complaint", reportId, releasedAt: null } },
-      { new: true, sort: { createdAt: -1 }, ...opts }
+      { returnDocument: "after", sort: { createdAt: -1 }, ...opts }
     );
     if (!hold) {
       const tech = await TechnicianProfile.findById(technicianId).select("reserveBalancePaise").lean();
@@ -97,7 +97,7 @@ export const freezeForComplaint = async ({
         const claimed = await Report.findOneAndUpdate(
           { _id: reportId, lienPaise: currentLien },
           { $set: { lienPaise } },
-          { new: true, ...opts }
+          { returnDocument: "after", ...opts }
         ).lean();
         if (!claimed) continue;
         await TechnicianProfile.updateOne(
@@ -227,7 +227,7 @@ export const releaseOnResolution = async ({ bookingId, reportId, session = null 
     const claimedReport = await Report.findOneAndUpdate(
       { _id: reportId, lienPaise: { $gt: 0 } },
       { $set: { lienPaise: 0 } },
-      { new: false, ...opts }
+      { returnDocument: "before", ...opts }
     ).lean();
     if (claimedReport && claimedReport.lienPaise > 0 && claimedReport.technicianId) {
       releasedLienPaise = claimedReport.lienPaise;
@@ -243,7 +243,7 @@ export const releaseOnResolution = async ({ bookingId, reportId, session = null 
             },
           },
         ],
-        opts
+        { ...opts, updatePipeline: true }
       );
     }
   }
@@ -311,7 +311,7 @@ export const restoreFinancialProtectionForReopen = async ({
       $or: [{ holdRestoredAt: null }, { holdRestoredAt: { $exists: false } }],
     },
     { $set: { holdRestoredAt: now, holdReleasedAt: null } },
-    { new: false, ...opts }
+    { returnDocument: "before", ...opts }
   );
   if (!claimed) return { restored: false, reason: "ALREADY_RESTORED" };
 
@@ -423,7 +423,7 @@ export const releaseExpiredHolds = async (maxHours) => {
               holdReleasedAt: new Date(),
             },
           },
-          { new: false, ...opts }
+          { returnDocument: "before", ...opts }
         ).lean();
         if (claimed?.lienPaise > 0) {
           await TechnicianProfile.updateOne(
@@ -437,7 +437,7 @@ export const releaseExpiredHolds = async (maxHours) => {
                 },
               },
             ],
-            opts
+            { ...opts, updatePipeline: true }
           );
         }
       }

@@ -6,6 +6,7 @@ import {
   requireScreenPermission,
 } from "../Middleware/Auth.js";
 import isTechnician from "../Middleware/isTechnician.js";
+import { createMySkillRequest, listMySkillRequests } from "../Controllers/skillRequestController.js";
 import { upload, kycUpload } from "../Utils/bunnyUpload.js";
 import {
   updateTechnicianLocation,
@@ -77,6 +78,7 @@ const router = express.Router();
 // Technician signup route - requires termsAccepted
 import { signupAndSendOtp, verifyOtp } from "../Controllers/User.js";
 import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
+import { enumerationLimiter } from "../Middleware/enumerationLimiter.js";
 
 const authLimiter = rateLimit({
   windowMs: 60 * 1000,
@@ -106,7 +108,7 @@ const locationLimiter = rateLimit({
   validate: { ip: false, trustProxy: false },
 });
 
-router.post("/signup/technician", authLimiter, async (req, res, next) => {
+router.post("/signup/technician", enumerationLimiter, authLimiter, async (req, res, next) => {
   req.body = req.body || {};
   req.body.role = "Technician";
   // termsAccepted must be sent in body
@@ -148,7 +150,7 @@ router.get("/zone-services", Auth, isTechnician, getZoneServicesForTechnician);
 /* ================= TECHNICIAN AUTH ================= */
 // H2: login OTP issuance + verification must be rate-limited like every other
 // OTP endpoint (these previously had no limiter at all).
-router.post("/login/technician", authLimiter, technicianLogin);
+router.post("/login/technician", enumerationLimiter, authLimiter, technicianLogin);
 router.post("/login/technician/verify-otp", otpLimiter, verifyTechnicianOtp);
 router.put("/location", Auth, isTechnician, locationLimiter, updateTechnicianLocation);
 router.put("/fcm-token", Auth, isTechnician, registerTechnicianFcmToken);
@@ -191,6 +193,8 @@ router.put("/updateTechnician", Auth, updateTechnician);
 router.get("/technician/skills", Auth, isTechnician, getTechnicianSkills);
 router.put("/technician/skills/add", Auth, isTechnician, addTechnicianSkills);
 router.put("/technician/skills/remove", Auth, isTechnician, removeTechnicianSkills);
+router.post("/skill-requests", Auth, isTechnician, createMySkillRequest);
+router.get("/skill-requests", Auth, isTechnician, listMySkillRequests);
 router.put(
   "/technician/status",
   Auth,

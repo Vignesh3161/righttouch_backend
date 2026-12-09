@@ -49,6 +49,6 @@ export const expireUnassignedBooking = async (
       },
       $inc: { version: 1 },
     },
-    { new: false }
+    { returnDocument: "before" }
   );
 };

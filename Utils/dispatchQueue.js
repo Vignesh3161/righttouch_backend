@@ -63,7 +63,7 @@ export const claimOne = async () => {
       nextAttemptAt: { $lte: now },
     },
     { $set: { status: "inflight", claimedAt: now } },
-    { new: true, sort: { createdAt: 1 } }
+    { returnDocument: "after", sort: { createdAt: 1 } }
   );
   if (row) return row;
   // Reclaim rows orphaned by a crashed worker mid-delivery. Keep status
@@ -75,7 +75,7 @@ export const claimOne = async () => {
       claimedAt: { $lte: new Date(Date.now() - CLAIM_TTL_MS) },
     },
     { $set: { claimedAt: now, lastError: "reclaimed_after_claim_ttl" } },
-    { new: true, sort: { claimedAt: 1 } }
+    { returnDocument: "after", sort: { claimedAt: 1 } }
   );
 };
 

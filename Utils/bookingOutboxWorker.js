@@ -47,7 +47,7 @@ const claimOne = async () => {
   const row = await BookingOutbox.findOneAndUpdate(
     { status: "pending", nextAttemptAt: { $lte: now } },
     { $set: { status: "inflight", claimedAt: now } },
-    { new: true, sort: { createdAt: 1 } }
+    { returnDocument: "after", sort: { createdAt: 1 } }
   );
   if (row) return row;
   // Stale claim recovery: keep the row inflight and atomically take ownership.
@@ -60,7 +60,7 @@ const claimOne = async () => {
       $set: { claimedAt: now, lastError: "reclaimed_after_claim_ttl" },
       $inc: { attempts: 1 },
     },
-    { new: true, sort: { claimedAt: 1 } }
+    { returnDocument: "after", sort: { claimedAt: 1 } }
   );
 };
 

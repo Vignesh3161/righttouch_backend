@@ -12,7 +12,9 @@ import {
  */
 const router = express.Router();
 
-router.use(Auth, authorizeRoles("Admin", "Owner"));
+// AR2: per-device permission/location state of any user is governance data
+// (the "permissions" module is Owner-only in adminAccessCatalog.js).
+router.use(Auth, authorizeRoles("Owner"));
 
 // GET /api/admin/permissions/analytics — rollup counts per role/permission/status
 // (defined BEFORE /:userId so "analytics" isn't captured as a userId)

@@ -6,6 +6,7 @@ import BookingOutbox from "../Schemas/BookingOutbox.js";
 import ServiceBooking from "../Schemas/ServiceBooking.js";
 import {
   adminAssignInstantBooking,
+  adminAssignScheduledPoolBooking,
   adminReassignBooking,
   adminReleaseTechnicianBooking,
 } from "../Services/scheduledPoolService.js";
@@ -403,7 +404,8 @@ router.post("/booking/:bookingId/rebroadcast", Auth, adminOnly, canDispatchSched
   }
 });
 
-// POST /api/admin/dispatch/booking/:bookingId/assign — Admin manual assignment for an unassigned instant booking
+// POST /api/admin/dispatch/booking/:bookingId/assign — Admin manual assignment for an unassigned booking
+// (QA BF5: scheduled bookings go through the scheduled-pool assign path).
 router.post("/booking/:bookingId/assign", Auth, adminOnly, canDispatchScheduling, async (req, res) => {
   try {
     const { bookingId } = req.params;
@@ -417,7 +419,10 @@ router.post("/booking/:bookingId/assign", Auth, adminOnly, canDispatchScheduling
     await assertDispatchBookingInScope(req, bookingId);
 
     const io = req.io || req.app?.get?.("io") || null;
-    const booking = await adminAssignInstantBooking({
+    const typeDoc = await ServiceBooking.findById(bookingId).select("bookingType").lean();
+    const isScheduled = typeDoc?.bookingType === "schedule";
+    const assign = isScheduled ? adminAssignScheduledPoolBooking : adminAssignInstantBooking;
+    const booking = await assign({
       bookingId,
       technicianProfileId,
       reason,
@@ -425,13 +430,13 @@ router.post("/booking/:bookingId/assign", Auth, adminOnly, canDispatchScheduling
       io,
     });
 
-    const bookingData = booking.toObject ? booking.toObject() : booking;
+    const bookingData = booking?.toObject ? booking.toObject() : booking;
     return res.status(200).json({
       success: true,
-      message: "Instant booking assigned to technician",
+      message: isScheduled ? "Scheduled booking assigned to technician" : "Instant booking assigned to technician",
       result: {
         ...bookingData,
-        actionTaken: "instant_booking_assigned",
+        actionTaken: isScheduled ? "scheduled_booking_assigned" : "instant_booking_assigned",
       },
     });
   } catch (err) {

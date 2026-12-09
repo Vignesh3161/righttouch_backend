@@ -108,7 +108,7 @@ export const acceptQuotation = async ({ quotationId, customerId, acceptedItemIds
           $or: [{ validUntil: { $gte: now } }, { validUntil: null }],
         },
         { $set: { status: "accepted", acceptedAt: now }, $inc: { version: 1 } },
-        { new: true, session }
+        { returnDocument: "after", session }
       );
       if (!quote) {
         const current = await Quotation.findOne({ _id: quotationId }).session(session);
@@ -301,7 +301,7 @@ export const rejectQuotation = async ({ quotationId, customerId, reason }) => {
       const quote = await Quotation.findOneAndUpdate(
         { _id: quotationId, customerId, status: { $in: ["sent", "viewed"] } },
         { $set: { status: "rejected", rejectedAt: new Date(), rejectedReason: reason?.toString().slice(0, 500) || null }, $inc: { version: 1 } },
-        { new: true, session }
+        { returnDocument: "after", session }
       );
       if (!quote) {
         const err = new Error("Quotation cannot be rejected");

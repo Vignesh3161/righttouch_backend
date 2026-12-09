@@ -1,6 +1,7 @@
 import express from "express";
 import { upload } from "../Utils/bunnyUpload.js";
 import rateLimit from 'express-rate-limit';
+import { enumerationLimiter } from "../Middleware/enumerationLimiter.js";
 import {
   Auth,
   authorizeRoles,
@@ -200,7 +201,7 @@ const otpLimiter = rateLimit({
 // Use a single endpoint for all roles, DRY and secure
 // H2: OTP issuance + verification must always sit behind the OTP limiter —
 // these endpoints previously had no rate limiting at all.
-router.post("/auth/login/request-otp", otpLimiter, requestLoginOtp);
+router.post("/auth/login/request-otp", enumerationLimiter, otpLimiter, requestLoginOtp);
 router.post("/auth/login/verify-otp", otpLimiter, verifyLoginOtp);
 
 // Rotating refresh tokens (all roles) + current-device / all-device logout.
@@ -209,17 +210,17 @@ router.post("/auth/logout", authLimiter, logoutSession);
 router.post("/auth/logout-all", Auth, logoutAllSessions);
 
 /* ================= USER ================= */
-router.post("/signup", authLimiter, signupAndSendOtp);
+router.post("/signup", enumerationLimiter, authLimiter, signupAndSendOtp);
 router.post("/resend-otp", otpLimiter, resendOtp);
 // H1/H2: OTP verification guesses are bounded per-IP (10/min) on top of the
 // per-OTP atomic 5-attempt budget enforced in authService.
 router.post("/verify-otp", otpLimiter, verifyOtp);
 router.post("/set-password", authLimiter, Auth, setPassword);
-router.post("/login", authLimiter, login);
+router.post("/login", enumerationLimiter, authLimiter, login);
 
 /* ================= CUSTOMER SIGNUP (TERMS REQUIRED) ================= */
 // Customer signup route - requires termsAccepted
-router.post("/signup/customer", authLimiter, async (req, res, next) => {
+router.post("/signup/customer", enumerationLimiter, authLimiter, async (req, res, next) => {
   req.body = req.body || {};
   req.body.role = "Customer";
   // termsAccepted must be sent in body
@@ -231,7 +232,7 @@ router.post("/signup/customer/verify-otp", otpLimiter, verifyOtp);
 
 /* ================= USER LOGIN ROUTES (Role-specific) ================= */
 // Customer login (default, only allows Customer role)
-router.post("/login/customer", authLimiter, async (req, res, next) => {
+router.post("/login/customer", enumerationLimiter, authLimiter, async (req, res, next) => {
   req.body = req.body || {};
   req.body.role = "Customer";
   return login(req, res, next);

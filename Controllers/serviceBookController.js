@@ -77,6 +77,10 @@ import {
   computeDispatchEligibleAt,
   RESCHEDULE_CUTOFF_MINUTES,
   SCHEDULED_REDISPATCH_WINDOW_MINUTES,
+  INSTANT_REDISPATCH_WINDOW_MINUTES,
+  ARRIVAL_GEOFENCE_ENFORCED,
+  ARRIVAL_GEOFENCE_METERS,
+  ARRIVAL_GPS_MAX_AGE_SECONDS,
   MAX_RESCHEDULES_PER_BOOKING,
 } from "../Utils/schedulingConfig.js";
 import { checkTechnicianEligibility, getTechnicianOrigin } from "../Services/technicianEligibilityService.js";
@@ -931,7 +935,7 @@ export const rescheduleBooking = async (req, res) => {
           },
           $inc: { version: 1 },
         },
-        { new: true, session }
+        { returnDocument: "after", session }
       );
 
       if (!updated) {
@@ -2293,6 +2297,46 @@ export const updateBookingStatus = async (req, res) => {
       }
     }
 
+    // GF1: "reached" needs proof of presence. Use the fix the app sends with
+    // the tap, else a recent server-side fix; refuse when neither exists or the
+    // technician is outside the arrival radius. Feeds no-show and late-fee rules.
+    if (status === "reached" && ARRIVAL_GEOFENCE_ENFORCED && booking.location?.coordinates?.length === 2) {
+      const bodyLat = Number(req.body?.latitude);
+      const bodyLng = Number(req.body?.longitude);
+      let techPoint = null;
+      if (Number.isFinite(bodyLat) && Number.isFinite(bodyLng) && Math.abs(bodyLat) <= 90 && Math.abs(bodyLng) <= 180) {
+        techPoint = { latitude: bodyLat, longitude: bodyLng };
+      } else if (
+        technician.location?.coordinates?.length === 2 &&
+        technician.locationUpdatedAt &&
+        Date.now() - new Date(technician.locationUpdatedAt).getTime() <= ARRIVAL_GPS_MAX_AGE_SECONDS * 1000
+      ) {
+        techPoint = { latitude: technician.location.coordinates[1], longitude: technician.location.coordinates[0] };
+      }
+      if (!techPoint) {
+        return res.status(409).json({
+          success: false,
+          code: "ARRIVAL_LOCATION_REQUIRED",
+          message: "Turn on location so we can confirm you have reached the customer, then try again.",
+          result: { code: "ARRIVAL_LOCATION_REQUIRED" },
+        });
+      }
+      const distanceMeters = Math.round(
+        haversineMeters(techPoint, {
+          latitude: booking.location.coordinates[1],
+          longitude: booking.location.coordinates[0],
+        })
+      );
+      if (distanceMeters > ARRIVAL_GEOFENCE_METERS) {
+        return res.status(409).json({
+          success: false,
+          code: "ARRIVAL_TOO_FAR",
+          message: `You are about ${distanceMeters} m from the customer. Mark Reached when you are within ${ARRIVAL_GEOFENCE_METERS} m.`,
+          result: { code: "ARRIVAL_TOO_FAR", distanceMeters, radiusMeters: ARRIVAL_GEOFENCE_METERS },
+        });
+      }
+    }
+
     // 🔒 Optimistic concurrency: bump version atomically and key the update on
     // the version we loaded. A concurrent status write changes the version and
     // makes this a no-op (modifiedCount 0) instead of silently overwriting a
@@ -2588,7 +2632,7 @@ const confirmCustomerNoShow = async ({ booking, now = new Date() }) => {
       },
       $inc: { version: 1 },
     },
-    { new: true }
+    { returnDocument: "after" }
   );
 
   if (updated?.technicianId) {
@@ -2709,7 +2753,7 @@ export const reportCustomerNoShow = async (req, res) => {
         },
         $inc: { version: 1 },
       },
-      { new: true }
+      { returnDocument: "after" }
     );
     if (!updated) {
       return res.status(409).json({ success: false, message: "No-show claim could not be opened. Refresh and retry.", result: {} });
@@ -2791,7 +2835,7 @@ export const respondToCustomerNoShow = async (req, res) => {
           },
           $inc: { version: 1 },
         },
-        { new: true }
+        { returnDocument: "after" }
       );
       if (req.io && booking.technicianId) {
         req.io.to(`technician_${booking.technicianId}`).emit("customer_no_show_response", {
@@ -2918,7 +2962,7 @@ export const cancelBooking = async (req, res) => {
         },
         $inc: { version: 1 },
       },
-      { new: true }
+      { returnDocument: "after" }
     );
 
     if (!cancelled) {
@@ -2965,13 +3009,25 @@ export const cancelBooking = async (req, res) => {
 
     // Notify the assigned technician (if any) that the job was cancelled
     if (cancelled.technicianId && req.io) {
+      const code = String(id).slice(-6).toUpperCase();
       req.io.to(`technician_${cancelled.technicianId}`).emit("job_cancelled_by_customer", {
         bookingId: id,
-        message: "This job was cancelled by the customer.",
+        bookingCode: code,
+        cancelledBy: "customer",
+        message: `Booking ${code} was cancelled by the customer. Do not travel to this job.`,
         type: "BOOKING_CANCELLED",
       });
+      // RT4: drop the job card at once instead of waiting for the next poll.
+      emitJobsChanged(req.io, cancelled.technicianId, { action: "booking_cancelled_by_customer", bookingId: id });
     }
     if (req.io) {
+      // RT4: live admin feed for customer cancellations.
+      req.io.to("admin_dashboard").emit("booking_cancelled", {
+        bookingId: String(id),
+        cancelledBy: "customer",
+        reason: reason || "customer_cancel",
+        technicianId: cancelled.technicianId ? String(cancelled.technicianId) : null,
+      });
       emitBookingStatusToCustomer({
         io: req.io,
         booking: cancelled,
@@ -3091,7 +3147,7 @@ export const technicianCancelBooking = async (req, res) => {
         const debitResult = await TechnicianProfile.findOneAndUpdate(
           { _id: techId, availableBalancePaise: { $gte: debitedPaise } },
           { $inc: { availableBalancePaise: -debitedPaise } },
-          { new: true, session }
+          { returnDocument: "after", session }
         );
         if (!debitResult) {
           await session.abortTransaction();
@@ -3149,7 +3205,7 @@ export const technicianCancelBooking = async (req, res) => {
           },
           $inc: { version: 1 },
         },
-        { new: false, session }
+        { returnDocument: "before", session }
       );
       if (!claimed) {
         await session.abortTransaction();
@@ -3215,6 +3271,11 @@ export const technicianCancelBooking = async (req, res) => {
     // 7. Reset booking to pending for re-dispatch (instead of leaving it cancelled)
     const isSlotStillFuture = booking.bookingType === "schedule" && booking.scheduledAt && booking.scheduledAt > now;
     const isPooled = booking.bookingType === "schedule" && booking.scheduledPool?.enabled === true;
+    // BF3: an instant job the technician drops before work starts goes back to
+    // dispatch instead of cancelling the customer's booking. Work already in
+    // progress (or a past scheduled slot) still cancels as before.
+    const redispatchInstant = booking.bookingType !== "schedule" && originalStatus !== "in_progress";
+    const redispatched = isSlotStillFuture || redispatchInstant;
 
     if (isPooled && isSlotStillFuture) {
       // Pooled scheduled booking: no autoCancelAt, no legacy rebroadcast
@@ -3296,8 +3357,30 @@ export const technicianCancelBooking = async (req, res) => {
         }
       }
       await booking.save({ session });
+    } else if (redispatchInstant) {
+      booking.status = "pending";
+      booking.assignmentStatus = "unassigned";
+      booking.technicianId = null;
+      booking.technicianSnapshot = null;
+      booking.assignedAt = null;
+      booking.completionPinnedAt = null;
+      booking.autoCancelAt = new Date(now.getTime() + INSTANT_REDISPATCH_WINDOW_MINUTES * 60 * 1000);
+      booking.dispatchEligibleAt = now;
+      booking.lastRebroadcastAt = null;
+      booking.broadcastedAt = null;
+      booking.matchingLeaseUntil = null;
+      booking.matchingLeaseOwner = null;
+      booking.cancelReason = null;
+      booking.cancelledBy = null;
+      booking.cancelledAt = null;
+      booking.cancellationStatus = "active";
+      booking.reacceptEligible = false;
+      booking.customerStatusLabel = "Finding another technician";
+      booking.technicianPenalty = penaltyPaise / 100;
+      booking.technicianRejectCount = (booking.technicianRejectCount || 0) + 1;
+      await booking.save({ session });
     } else {
-      // Instant booking or past slot: cancel permanently
+      // Work in progress or past slot: cancel permanently
       booking.status = "cancelled";
       booking.cancelledBy = "technician";
       booking.cancelledAt = now;
@@ -3364,9 +3447,15 @@ export const technicianCancelBooking = async (req, res) => {
             bookingId: booking._id,
           });
         }
-      } else if (isSlotStillFuture) {
+      } else if (redispatched) {
         // Re-broadcast to find a replacement
         notifyCustomerOfRebroadcast(booking, req.io).catch(() => {});
+        emitBookingStatusToCustomer({
+          io: req.io,
+          booking,
+          status: "pending",
+          extra: { technicianReleased: true, customerStatusLabel: "Finding another technician" },
+        });
         matchAndBroadcastBooking(booking._id, req.io).catch((err) =>
           console.error("Re-broadcast after tech-cancel failed:", err.message)
         );
@@ -3374,6 +3463,11 @@ export const technicianCancelBooking = async (req, res) => {
         req.io.to(`customer_${booking.customerId}`).emit("booking_cancelled", {
           ...toBookingCancelledDTO(booking, "technician_cancel"),
           message: "Your technician had to cancel. The booking has been cancelled."
+        });
+        req.io.to("admin_dashboard").emit("booking_cancelled", {
+          bookingId: String(booking._id),
+          cancelledBy: "technician",
+          reason: "technician_cancel",
         });
         emitBookingStatusToCustomer({
           io: req.io,
@@ -3389,7 +3483,7 @@ export const technicianCancelBooking = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      message: isSlotStillFuture
+      message: redispatched
         ? `Booking cancelled. A penalty of ₹${(penaltyPaise / 100)} has been debited. We are searching for a replacement technician.`
         : `Booking cancelled. A penalty of ₹${(penaltyPaise / 100)} has been debited from your wallet.`,
       result: {
@@ -3397,7 +3491,7 @@ export const technicianCancelBooking = async (req, res) => {
         penaltyDebitedPaise: debitedPaise,
         penaltyOutstandingPaise: penaltyPaise - debitedPaise,
         walletBalance: (technician?.availableBalancePaise || 0) / 100,
-        redisplay: isSlotStillFuture,
+        redisplay: redispatched,
         refundAmountPaise: settlement?.refundAmountPaise || 0,
         cancellationRefundStatus: settlement?.refundStatus || null,
       }
@@ -3462,7 +3556,7 @@ export const acceptCancelledJob = async (req, res) => {
         ],
       },
       { $set: { dispatchLockUntil: dispatchLockAt } },
-      { new: true, select: "_id" }
+      { returnDocument: "after", select: "_id" }
     );
     if (!dispatchLock) {
       // TODO(api-contract): remove legacy top-level reason mirror after clients migrate.
@@ -3661,7 +3755,7 @@ export const acceptCancelledJob = async (req, res) => {
           const debitResult = await TechnicianProfile.findOneAndUpdate(
             { _id: techId, availableBalancePaise: { $gte: debitedPaise } },
             { $inc: { availableBalancePaise: -debitedPaise } },
-            { new: true, session }
+            { returnDocument: "after", session }
           );
           if (!debitResult) {
             await session.abortTransaction();
@@ -3754,7 +3848,7 @@ export const acceptCancelledJob = async (req, res) => {
         },
         $inc: { version: 1 },
       },
-      { new: true, session }
+      { returnDocument: "after", session }
     );
 
     if (!reaccepted) {
@@ -4724,7 +4818,7 @@ export const adminCancelBooking = async (req, res) => {
       cancelledBooking = await ServiceBooking.findOneAndUpdate(
         { _id: id, status: live.status },
         updateDoc,
-        { new: true, session }
+        { returnDocument: "after", session }
       );
       if (!cancelledBooking) {
         const err = new Error("Booking state changed concurrently. Please refresh and retry.");
@@ -4817,6 +4911,15 @@ export const adminCancelBooking = async (req, res) => {
     }
     if (releasedTechId) {
       emitJobsChanged(io, releasedTechId, { action: "booking_cancelled_by_admin", bookingId: id });
+      // RT5: explicit, immediate cancel notice for the technician app (the
+      // notify() socket copy below goes through the outbox worker and lags).
+      io?.to(`technician_${releasedTechId}`).emit("booking:cancelled", {
+        bookingId: String(id),
+        bookingCode: String(id).slice(-6).toUpperCase(),
+        cancelledBy: "admin",
+        reason: cleanReason,
+        message: `Booking ${String(id).slice(-6).toUpperCase()} was cancelled by RightTouch support. Do not travel to this job.`,
+      });
       await notify({
         eventType: "BOOKING_CANCELLED",
         recipientId: releasedTechId,
@@ -5174,7 +5277,7 @@ export const adminRescheduleBooking = async (req, res) => {
       updatedBooking = await ServiceBooking.findOneAndUpdate(
         { _id: live._id },
         updateOp,
-        { new: true, session }
+        { returnDocument: "after", session }
       );
 
       await SlotHold.updateOne(
@@ -5314,7 +5417,7 @@ export const adminArchiveBooking = async (req, res) => {
         },
         $inc: { version: 1 },
       },
-      { new: true }
+      { returnDocument: "after" }
     );
 
     await writeAuditLog({
@@ -5404,7 +5507,7 @@ export const adminForceCompleteBooking = async ({
       },
       $inc: { version: 1 },
     },
-    { new: true }
+    { returnDocument: "after" }
   );
 
   if (!updated) {

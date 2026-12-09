@@ -9,7 +9,7 @@
  *   pending → broadcasted → accepted → on_the_way → reached → in_progress → completed
  *   pending → cancelled | expired
  *   broadcasted → cancelled | expired
- *   accepted → on_the_way | cancelled
+ *   accepted → on_the_way | reached | cancelled
  *   on_the_way → reached | cancelled
  *   reached → in_progress | cancelled
  *   in_progress → completed
@@ -32,7 +32,9 @@ const LEGACY_TO_CANONICAL = {
   ACCEPTED: "accepted",
   SEARCHING: "broadcasted",
   requested: "pending",
-  scheduled: "schedule",
+  // QA R5: "scheduled" is a legacy *status* (a booked, not-yet-dispatched
+  // job), not the booking type. It maps to the canonical "pending".
+  scheduled: "pending",
 };
 
 /**
@@ -85,9 +87,11 @@ export const isBookingPastAutoCancel = (booking, now = new Date()) => {
 export const BOOKING_TRANSITIONS = {
   pending: ["broadcasted", "cancelled", "expired"],
   broadcasted: ["accepted", "cancelled", "expired"],
-  accepted: ["on_the_way", "reached", "in_progress", "completed", "cancelled"],
-  on_the_way: ["reached", "in_progress", "completed", "cancelled"],
-  reached: ["in_progress", "completed", "cancelled"],
+  // QA R1: work can only start after arrival (reached is geofence-checked)
+  // and completion only from in_progress.
+  accepted: ["on_the_way", "reached", "cancelled"],
+  on_the_way: ["reached", "cancelled"],
+  reached: ["in_progress", "cancelled"],
   in_progress: ["completed", "cancelled"],
   completed: [],
   expired: [],
@@ -118,6 +122,6 @@ export const PAYMENT_STATUSES = [
 
 export const SETTLEMENT_STATUSES = ["pending", "eligible", "settled", "blocked", "reversed"];
 
-export const CANCELLATION_STATUSES = ["active", "customer_cancelled", "technician_cancelled", "system_cancelled"];
+export const CANCELLATION_STATUSES = ["active", "customer_cancelled", "technician_cancelled", "system_cancelled", "admin_cancelled"];
 
 export const CANCELLATION_FEE_STATUSES = ["not_collected", "collected", "waived", "disputed"];

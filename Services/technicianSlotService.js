@@ -7,6 +7,7 @@ import {
   releaseTechnicianSlot,
 } from "./slotCapacityService.js";
 import { emitJobsChanged } from "../Utils/sendNotification.js";
+import { emitBookingStatusToCustomer } from "../Utils/customerRealtime.js";
 
 /**
  * Returns the technician's active scheduled slot that overlaps `at`, if any.
@@ -82,6 +83,9 @@ export const releaseFutureScheduledSlotsForTechnician = async ({
     booking.broadcastStartedAt = null;
     booking.assignedAt = null;
     booking.customerStatusLabel = "Awaiting technician";
+    // CS1: the customer app shows technicianSnapshot; leaving it filled told the
+    // customer a released technician was still coming.
+    booking.technicianSnapshot = { name: null, mobile: null, deleted: false };
     booking.assignmentAttempts.push({
       technicianId,
       attemptNumber: (booking.assignmentAttempts?.length || 0) + 1,
@@ -103,6 +107,13 @@ export const releaseFutureScheduledSlotsForTechnician = async ({
         action: "released",
         bookingId: booking._id,
         reasons: [reason],
+      });
+      // CS1: tell the customer the booking is back to "finding a technician".
+      emitBookingStatusToCustomer({
+        io,
+        booking,
+        status: "pending",
+        extra: { technicianReleased: true, customerStatusLabel: "Awaiting technician" },
       });
     } catch {
       // notification failures must not block release

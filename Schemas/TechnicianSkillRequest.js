@@ -100,6 +100,11 @@ const technicianSkillRequestSchema = new mongoose.Schema(
 
 technicianSkillRequestSchema.index({ technicianId: 1, serviceId: 1, status: 1 });
 technicianSkillRequestSchema.index({ status: 1, createdAt: -1 });
+// One open request per technician + service (double-tap / retry safe).
+technicianSkillRequestSchema.index(
+  { technicianId: 1, serviceId: 1 },
+  { unique: true, partialFilterExpression: { status: "pending" }, name: "uniq_pending_tech_service" }
+);
 
 export default mongoose.models.TechnicianSkillRequest ||
   mongoose.model("TechnicianSkillRequest", technicianSkillRequestSchema);

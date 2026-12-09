@@ -98,6 +98,12 @@ export const createRazorpayOrder = async ({
     },
   });
 
+export const fetchRazorpayPayment = async (paymentId) =>
+  razorpayRequest({
+    method: "GET",
+    path: `/v1/payments/${paymentId}`,
+  });
+
 export const fetchOrderPayments = async (orderId) =>
   razorpayRequest({
     method: "GET",

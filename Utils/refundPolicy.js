@@ -55,7 +55,7 @@ export const setRefundPolicy = async (updates = {}) => {
   const doc = await GlobalSetting.findOneAndUpdate(
     { key: KEY },
     { $set: { value: { ...DEFAULTS, ...updates }, updatedAt: new Date() } },
-    { upsert: true, new: true }
+    { upsert: true, returnDocument: "after" }
   ).lean();
   return doc?.value || { ...DEFAULTS, ...updates };
 };

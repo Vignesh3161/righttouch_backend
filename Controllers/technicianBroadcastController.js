@@ -244,7 +244,7 @@ export const respondToJob = async (req, res) => {
               respondedAt: new Date(),
             },
           },
-          { new: true, session }
+          { returnDocument: "after", session }
         );
 
         if (rejectedOffer) {
@@ -297,7 +297,7 @@ export const respondToJob = async (req, res) => {
         ],
       },
       { $set: { dispatchLockUntil: dispatchLockAt } },
-      { new: true, projection: { _id: 1 } }
+      { returnDocument: "after", projection: { _id: 1 } }
     ).lean();
 
     if (!locked) {
@@ -737,7 +737,7 @@ export const respondToJob = async (req, res) => {
     booking = await ServiceBooking.findOneAndUpdate(
       claimFilter,
       acceptUpdate,
-      { new: true, session }
+      { returnDocument: "after", session }
     ).populate("customerId").populate({
       path: "serviceId",
       populate: { path: "categoryId" }
@@ -817,7 +817,7 @@ export const respondToJob = async (req, res) => {
     const acceptedOffer = await TechnicianBookingOffer.findOneAndUpdate(
       { bookingId: id, technicianId: technicianProfileId },
       { $set: { decision: "accepted", respondedAt: new Date() } },
-      { new: true, session }
+      { returnDocument: "after", session }
     );
     if (acceptedOffer) {
       await TechnicianBookingOffer.updateOne(

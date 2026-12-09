@@ -186,7 +186,7 @@ export const saveDraftPolicy = async ({ bookingType, rules, actorId = null }) =>
           createdBy: actorId || null,
         },
       },
-      { new: true, upsert: true, setDefaultsOnInsert: true }
+      { returnDocument: "after", upsert: true, setDefaultsOnInsert: true }
     );
   } catch (err) {
     // A concurrent draft insert may win the unique draft slot; retry once.
@@ -200,7 +200,7 @@ export const saveDraftPolicy = async ({ bookingType, rules, actorId = null }) =>
             lockKey: `${type}:draft`,
           },
         },
-        { new: true }
+        { returnDocument: "after" }
       );
     }
     throw err;
@@ -254,7 +254,7 @@ export const publishPolicy = async ({ bookingType, rules, actorId = null }) => {
           updatedBy: actorId || null,
         },
       },
-      { new: true }
+      { returnDocument: "after" }
     );
 
     if (!published) {
@@ -318,7 +318,8 @@ const isTechnicianLate = (booking, rules, now) => {
   const status = String(booking?.status || "");
 
   if (normalizeBookingType(booking?.bookingType) === "instant") {
-    if (status !== "accepted" || !booking?.assignedAt) return false;
+    // QA C1: a technician still travelling past the free window is late too.
+    if (!["accepted", "on_the_way"].includes(status) || !booking?.assignedAt) return false;
     return nowMs - new Date(booking.assignedAt).getTime() > minutes * 60000;
   }
 

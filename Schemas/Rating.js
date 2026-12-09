@@ -63,12 +63,11 @@ ratingSchema.index({ serviceId: 1, bookingType: 1 });
 ratingSchema.index({ productId: 1, bookingType: 1 });
 
 // auto label
-ratingSchema.pre("save", function (next) {
+ratingSchema.pre("save", function () {
   if (this.rates >= 4) this.content = "Excellent";
   else if (this.rates >= 3) this.content = "Good";
   else if (this.rates >= 2) this.content = "Average";
   else this.content = "Below Average";
-  next();
 });
 
 export default mongoose.models.Rating || mongoose.model("Rating", ratingSchema);

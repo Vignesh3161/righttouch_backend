@@ -665,7 +665,7 @@ export const updateCancellationNote = async (req, res) => {
         },
         $inc: { version: 1 },
       },
-      { new: true }
+      { returnDocument: "after" }
     )
       .populate("customerId", "fname lname mobileNumber")
       .populate("serviceId", "serviceName");
@@ -750,7 +750,7 @@ export const waiveCancellationFee = async (req, res) => {
         },
         $inc: { version: 1 },
       },
-      { new: true }
+      { returnDocument: "after" }
     );
 
     if (!updated) {
@@ -837,7 +837,7 @@ export const collectCancellationFee = async (req, res) => {
         },
         $inc: { version: 1 },
       },
-      { new: true }
+      { returnDocument: "after" }
     );
 
     if (!updated) {

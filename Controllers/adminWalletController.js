@@ -1064,7 +1064,7 @@ export const approveWithdrawal = async (req, res) => {
           netPayoutAmountPaise,
         },
       },
-      { new: true }
+      { returnDocument: "after" }
     );
 
     if (!withdrawal) {
@@ -1175,7 +1175,7 @@ export const rejectWithdrawal = async (req, res) => {
             adminNote: reason,
           },
         },
-        { session, new: true }
+        { session, returnDocument: "after" }
       );
       if (!updated) {
         const err = new Error("Withdrawal is no longer rejectable (concurrent decision). Refresh and retry.");
@@ -1206,7 +1206,7 @@ export const rejectWithdrawal = async (req, res) => {
               },
             },
           ],
-          { session, new: true }
+          { updatePipeline: true, session, returnDocument: "after" }
         );
 
         if (moved) {
@@ -1370,7 +1370,7 @@ export const cancelWithdrawal = async (req, res) => {
             adminNote: reason,
           },
         },
-        { session, new: true }
+        { session, returnDocument: "after" }
       );
       if (!updated) {
         const err = new Error("Withdrawal is no longer cancellable (concurrent decision). Refresh and retry.");
@@ -1397,7 +1397,7 @@ export const cancelWithdrawal = async (req, res) => {
               },
             },
           ],
-          { session, new: true }
+          { updatePipeline: true, session, returnDocument: "after" }
         );
 
         if (moved) {
@@ -1764,7 +1764,7 @@ export const markWithdrawalPaid = async (req, res) => {
             failureReason: null,
           },
         },
-        { session, new: true }
+        { session, returnDocument: "after" }
       );
       if (!paid) {
         const err = new Error("Withdrawal is no longer approved (concurrent decision). Refresh and retry.");
@@ -1785,7 +1785,7 @@ export const markWithdrawalPaid = async (req, res) => {
             },
           },
         ],
-        { session, new: true }
+        { updatePipeline: true, session, returnDocument: "after" }
       );
       if (!wallet) {
         const err = new Error(
@@ -1824,7 +1824,7 @@ export const markWithdrawalPaid = async (req, res) => {
               payoutRecoveredAt: new Date(),
             },
           },
-          { session, new: true }
+          { session, returnDocument: "after" }
         );
         if (!recoveredCase) {
           const err = new Error(
@@ -1842,7 +1842,7 @@ export const markWithdrawalPaid = async (req, res) => {
           {
             $inc: { outstandingDuesPaise: -penaltyPaise, walletVersion: 1 },
           },
-          { session, new: true }
+          { session, returnDocument: "after" }
         );
         if (!duesCleared) {
           const err = new Error(
@@ -2038,7 +2038,7 @@ export const rePayFailedWithdrawal = async (req, res) => {
             },
           },
         ],
-        { session, new: true }
+        { updatePipeline: true, session, returnDocument: "after" }
       );
       if (!moved) {
         const err = new Error("Insufficient available balance to re-reserve payout");
@@ -2155,7 +2155,7 @@ export const releaseFailedWithdrawalToAvailable = async (req, res) => {
           decisionNote: note || "Confirmed released to technician available balance",
         },
       },
-      { new: true }
+      { returnDocument: "after" }
     );
 
     await writeAuditLog({
@@ -2256,7 +2256,7 @@ export const revertPaidWithdrawal = async (req, res) => {
             decisionNote: `Payment record reverted by Owner: ${reason}`,
           },
         },
-        { session, new: true }
+        { session, returnDocument: "after" }
       );
       if (!reverted) {
         const err = new Error("Withdrawal is no longer paid (concurrent change). Refresh and retry.");
@@ -2277,7 +2277,7 @@ export const revertPaidWithdrawal = async (req, res) => {
             },
           },
         ],
-        { session, new: true }
+        { updatePipeline: true, session, returnDocument: "after" }
       );
       if (!wallet) {
         const err = new Error(
@@ -2335,7 +2335,7 @@ export const revertPaidWithdrawal = async (req, res) => {
               payoutRecoveredAt: null,
             },
           },
-          { session, new: true }
+          { session, returnDocument: "after" }
         );
         if (!restoredCase) {
           const err = new Error(
@@ -2350,7 +2350,7 @@ export const revertPaidWithdrawal = async (req, res) => {
           {
             $inc: { outstandingDuesPaise: penaltyPaise, walletVersion: 1 },
           },
-          { session, new: true }
+          { session, returnDocument: "after" }
         );
         if (!duesRestored) {
           const err = new Error(
@@ -2854,7 +2854,7 @@ export const adminManualPayoutToTechnician = async (req, res) => {
               },
             },
           ],
-          { new: true, session }
+          { updatePipeline: true, returnDocument: "after", session }
         );
         if (!reserved) {
           const err = new Error("Insufficient technician balance");
@@ -3064,7 +3064,7 @@ export const approveAdminManualPayout = async (req, res) => {
           decidedBy: req.user.userId,
         },
       },
-      { new: true }
+      { returnDocument: "after" }
     );
     if (!approved) {
       return res.status(409).json({
