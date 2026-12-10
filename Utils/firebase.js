@@ -260,6 +260,8 @@ export const sendFcmMulticast = async (tokens, { title, body, data = {}, badge =
           priority: "high",
           defaultSound: true,
           defaultVibrateTimings: true,
+          // A re-sent job replaces its earlier notification instead of stacking.
+          ...(data?.type === "new_job" && data.bookingId ? { tag: `job-${data.bookingId}` } : {}),
         },
       },
       apns: {

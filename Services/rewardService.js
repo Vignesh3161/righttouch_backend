@@ -540,9 +540,19 @@ export const expireRewards = async ({ now = new Date(), limit = 200 } = {}) => {
 
 /** Balance + rupee equivalent (read-only). */
 export const getRewardBalance = async (customerId) => {
-  const wallet = await CustomerRewardsWallet.findOne({ customerId }).lean();
+  const [wallet, policy] = await Promise.all([
+    CustomerRewardsWallet.findOne({ customerId }).lean(),
+    getActiveRewardPolicy(),
+  ]);
   const available = wallet?.availableCoins ?? 0;
   return {
+    // Lets the app estimate the discount at checkout, before a booking exists.
+    redemption: {
+      enabled: policy?.redemptionEnabled === true,
+      maxRedemptionPct: policy?.maxRedemptionPct ?? 0,
+      minRedeemCoins: policy?.minRedeemCoins ?? 100,
+      minEligiblePaise: policy?.minEligiblePaise ?? 0,
+    },
     availableCoins: available,
     reservedCoins: wallet?.reservedCoins ?? 0,
     rupees: available / 100,

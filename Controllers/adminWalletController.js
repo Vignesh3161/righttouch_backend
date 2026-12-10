@@ -314,6 +314,10 @@ const ensureAdmin = (req) => {
   }
 };
 
+// An Owner may run every payout step alone; other finance roles still need a
+// second person. The audit log records who did each step.
+const ownerMayActAlone = (req) => req.user?.role === "Owner";
+
 /* WALLET SUMMARY */
 export const getAdminWalletSummary = async (req, res) => {
   try {
@@ -1027,8 +1031,9 @@ export const approveWithdrawal = async (req, res) => {
     }
 
     // Maker-checker separation: The admin who initiated an admin_direct payout
-    // cannot approve it.
+    // cannot approve it, unless they are an Owner.
     if (
+      !ownerMayActAlone(req) &&
       existing.origin === "admin_direct" &&
       existing.initiatedBy?.actorId &&
       String(existing.initiatedBy.actorId) === String(req.user.userId)
@@ -1718,14 +1723,19 @@ export const markWithdrawalPaid = async (req, res) => {
       return res.status(gateErr.statusCode || 422).json({ success: false, message: gateErr.message });
     }
 
-    // Separation of duties: maker/initiator and approver cannot execute mark-paid.
-    assertDistinctActors(
-      [
-        ["Executor", req.user.userId, "Approver", existing.approvedBy],
-        ["Executor", req.user.userId, "Maker", existing.origin === "admin_direct" ? existing.initiatedBy?.actorId : null],
-      ],
-      "Maker-checker violation: executor must be distinct from maker and approver"
-    );
+    // Separation of duties: maker/initiator and approver cannot execute
+    // mark-paid, unless they are an Owner.
+    const duties = [
+      ["Executor", req.user.userId, "Approver", existing.approvedBy],
+      ["Executor", req.user.userId, "Maker", existing.origin === "admin_direct" ? existing.initiatedBy?.actorId : null],
+    ];
+    if (!ownerMayActAlone(req)) {
+      assertDistinctActors(
+        duties,
+        "Maker-checker violation: executor must be distinct from maker and approver"
+      );
+    }
+    const singleOwner = duties.some(([, a, , b]) => a && b && String(a) === String(b));
 
     const grossPaise = toPaise(
       existing.requestedAmountPaise ?? existing.amountPaise ?? rupeesToPaise(existing.amount)
@@ -1952,7 +1962,7 @@ export const markWithdrawalPaid = async (req, res) => {
         paidAt: paidAt.toISOString(),
       },
       reason: adminNote,
-      metadata: { ip },
+      metadata: { ip, singleOwner },
     });
 
     // Best-effort technician notification (never breaks the committed flow).
@@ -2049,10 +2059,12 @@ export const rePayFailedWithdrawal = async (req, res) => {
       });
     }
 
-    assertDistinctActors(
-      [["Re-pay Approver", req.user.userId, "Reverter", existing.revertedBy]],
-      "Second approval required: the actor who reverted the payment cannot approve re-pay"
-    );
+    if (!ownerMayActAlone(req)) {
+      assertDistinctActors(
+        [["Re-pay Approver", req.user.userId, "Reverter", existing.revertedBy]],
+        "Second approval required: the actor who reverted the payment cannot approve re-pay"
+      );
+    }
 
     const grossPaise = toPaise(
       existing.requestedAmountPaise ?? existing.amountPaise ?? rupeesToPaise(existing.amount)
@@ -2174,10 +2186,12 @@ export const releaseFailedWithdrawalToAvailable = async (req, res) => {
       });
     }
 
-    assertDistinctActors(
-      [["Release Approver", req.user.userId, "Reverter", existing.revertedBy]],
-      "Second approval required: the actor who reverted the payment cannot approve release-to-available"
-    );
+    if (!ownerMayActAlone(req)) {
+      assertDistinctActors(
+        [["Release Approver", req.user.userId, "Reverter", existing.revertedBy]],
+        "Second approval required: the actor who reverted the payment cannot approve release-to-available"
+      );
+    }
 
     const updated = await WithdrawalRequest.findOneAndUpdate(
       { _id: existing._id, status: "failed", releasedAt: null },
@@ -3079,8 +3093,9 @@ export const approveAdminManualPayout = async (req, res) => {
       });
     }
 
-    // Dual control: the approving admin must not be the one who initiated it.
-    if (String(w.initiatedBy?.actorId) === String(req.user.userId)) {
+    // Dual control: the approving admin must not be the one who initiated it,
+    // unless they are an Owner.
+    if (!ownerMayActAlone(req) && String(w.initiatedBy?.actorId) === String(req.user.userId)) {
       return res.status(403).json({
         success: false,
         message: "The admin who initiated this payout cannot also approve it.",
