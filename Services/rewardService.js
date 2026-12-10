@@ -11,6 +11,7 @@ import Refund from "../Schemas/Refund.js";
 import User from "../Schemas/User.js";
 import { writeAuditLog } from "../Utils/audit.js";
 import { calcRedemptionPreview } from "../Utils/rewardRedemptionRules.js";
+import { isServicePaymentEligible } from "../Utils/servicePaymentEligibility.js";
 
 /**
  * 🪙 CUSTOMER REWARDS SERVICE (earning + payment-time redemption).
@@ -92,6 +93,34 @@ export const getActiveRewardPolicy = () =>
   RewardPolicy.findOne({ isActive: true }).lean();
 
 /**
+ * When earning was last switched on: the oldest policy in the current unbroken
+ * run of earning-enabled versions. Bookings settled before it never earn, so
+ * enabling the program does not pay out the whole booking history.
+ */
+export const getEarningStartedAt = async () => {
+  const lastOff = await RewardPolicy.findOne({ earningEnabled: false })
+    .select("version")
+    .sort({ version: -1 })
+    .lean();
+  const first = await RewardPolicy.findOne({
+    earningEnabled: true,
+    version: { $gt: lastOff?.version ?? 0 },
+  })
+    .select("createdAt")
+    .sort({ version: 1 })
+    .lean();
+  return first?.createdAt ?? null;
+};
+
+/**
+ * Ineligible for good: mark terminal so the recovery sweep stops re-reading it.
+ */
+const skipAward = async (bookingId, reason) => {
+  await markAwardStatus(bookingId, "skipped", reason);
+  return { awarded: false, coins: 0, reason };
+};
+
+/**
  * Pure calculation: floor(eligiblePaise * rateBps / 10000), capped.
  * Returns { coins, eligiblePaise, rateBps } — coins == paise of value.
  */
@@ -135,11 +164,22 @@ export const awardServiceReward = async (bookingId) => {
     return { awarded: false, coins: 0, reason: "program_disabled" };
   }
   const booking = await ServiceBooking.findById(bookingId)
-    .select("_id customerId serviceId status paymentStatus settlementStatus paymentId financialSnapshot baseAmount paidAmountPaise rewardAwardStatus")
+    .select("_id customerId serviceId status paymentStatus settlementStatus settledAt paymentId financialSnapshot baseAmount paidAmountPaise rewardAwardStatus")
     .lean();
   if (!booking) return { awarded: false, coins: 0, reason: "booking_not_found" };
   if (booking.status !== "completed" || booking.paymentStatus !== "paid") {
     return { awarded: false, coins: 0, reason: "not_completed_paid" };
+  }
+  if (booking.rewardAwardStatus === "skipped") {
+    return { awarded: false, coins: 0, reason: "already_skipped" };
+  }
+  const startedAt = await getEarningStartedAt();
+  // Every settlement path stamps settledAt; settled without it is legacy data.
+  const oldSettlement =
+    booking.settlementStatus === "settled" &&
+    (!booking.settledAt || booking.settledAt < startedAt);
+  if (startedAt && oldSettlement) {
+    return skipAward(booking._id, "settled_before_program");
   }
 
   // Check service-level reward applicability rules
@@ -147,10 +187,10 @@ export const awardServiceReward = async (bookingId) => {
     const sId = String(booking.serviceId);
     if (policy.serviceEligibilityMode === "SELECTED") {
       const allowed = (policy.applicableServiceIds || []).some((id) => String(id?._id || id) === sId);
-      if (!allowed) return { awarded: false, coins: 0, reason: "service_not_eligible" };
+      if (!allowed) return skipAward(booking._id, "service_not_eligible");
     } else if (policy.serviceEligibilityMode === "EXCLUDED") {
       const excluded = (policy.excludedServiceIds || []).some((id) => String(id?._id || id) === sId);
-      if (excluded) return { awarded: false, coins: 0, reason: "service_excluded" };
+      if (excluded) return skipAward(booking._id, "service_excluded");
     }
   }
   // Authoritative payment record — same rule as settlement.
@@ -165,10 +205,10 @@ export const awardServiceReward = async (bookingId) => {
     booking.financialSnapshot?.baseAmountPaise ?? booking.baseAmount * 100
   );
   if (eligible < toPaiseInt(policy.minEligiblePaise)) {
-    return { awarded: false, coins: 0, reason: "below_minimum" };
+    return skipAward(booking._id, "below_minimum");
   }
   const { coins } = calcRewardCoins(eligible, policy);
-  if (coins <= 0) return { awarded: false, coins: 0, reason: "zero_reward" };
+  if (coins <= 0) return skipAward(booking._id, "zero_reward");
 
   // P1: refund-before-award — a fully refunded booking must not earn late
   // rewards (e.g. refund processed before settlement completed).
@@ -384,15 +424,27 @@ export const reverseEarnedReward = async ({ bookingId, refundId, ratioBps = 1000
         return { reversed: true, coins: 0, reason: "cap_reached" };
       }
       const capped = Math.min(coins, remaining);
-      const lot = await RewardLot.findOne({ bookingId, earnTransactionId: earn._id }).session(session);
-      const lotTaken = lot ? await decrementLotCoins({ lotId: lot._id, wantCoins: Math.min(lot.coinsRemaining, capped), session }) : 0;
-      const shortfall = capped - lotTaken;
       const { taken, balanceAfter } = await decrementWalletCoins({
         customerId: earn.customerId,
         wantCoins: capped,
         counterField: "lifetimeReversedCoins",
         session,
       });
+      // Lots must drop by exactly what the wallet lost: this booking's own lot
+      // first, then the customer's other lots FIFO when it was already spent.
+      const ownLots = await RewardLot.find({ bookingId, earnTransactionId: earn._id, coinsRemaining: { $gt: 0 } })
+        .select("_id").sort({ earnedAt: 1 }).session(session).lean();
+      const otherLots = await RewardLot.find({
+        customerId: earn.customerId,
+        _id: { $nin: ownLots.map((l) => l._id) },
+        coinsRemaining: { $gt: 0 },
+      }).select("_id").sort({ expiresAt: 1, _id: 1 }).session(session).lean();
+      let lotDebt = taken;
+      for (const l of [...ownLots, ...otherLots]) {
+        if (lotDebt <= 0) break;
+        lotDebt -= await decrementLotCoins({ lotId: l._id, wantCoins: lotDebt, session });
+      }
+      const shortfall = capped - taken;
       const [txn] = await RewardTransaction.create(
         [
           {
@@ -404,9 +456,7 @@ export const reverseEarnedReward = async ({ bookingId, refundId, ratioBps = 1000
             policyVersion: earn.policyVersion,
             idempotencyKey,
             balanceAfterCoins: balanceAfter,
-            note: `Reversal for refund ${refundId}${shortfall > 0 ? ` (shortfall ${shortfall} — coins already consumed)` : ""}${
-              taken < capped - shortfall ? ` (wallet contention — committed ${taken} of ${capped})` : ""
-            }${capped < coins ? ` (capped at ${capped} of ${coins} — cumulative reversals limited to earned ${earn.coins})` : ""}`,
+            note: `Reversal for refund ${refundId}${shortfall > 0 ? ` (shortfall ${shortfall} — coins already consumed)` : ""}${capped < coins ? ` (capped at ${capped} of ${coins} — cumulative reversals limited to earned ${earn.coins})` : ""}`,
           },
         ],
         { session }
@@ -420,7 +470,7 @@ export const reverseEarnedReward = async ({ bookingId, refundId, ratioBps = 1000
 
 /**
  * Expire eligible lots (FIFO accounting lives in the lots themselves).
- * Idempotent per lot via "reward-expire:<lotId>".
+ * Keyed "reward-expire:<lotId>[:n]"; the lot decrement is the guard.
  */
 export const expireRewards = async ({ now = new Date(), limit = 200 } = {}) => {
   const lots = await RewardLot.find({ expiresAt: { $lte: now }, coinsRemaining: { $gt: 0 } })
@@ -433,8 +483,14 @@ export const expireRewards = async ({ now = new Date(), limit = 200 } = {}) => {
     const session = await mongoose.startSession();
     try {
       const done = await session.withTransaction(async () => {
-        const idempotencyKey = `reward-expire:${lot._id}`;
-        if (await RewardTransaction.findOne({ idempotencyKey }).session(session)) return false;
+        // A released reservation can return coins to a lot that already
+        // expired, so one lot may expire more than once. The guarded lot
+        // decrement below is what prevents a double expiry.
+        const baseKey = `reward-expire:${lot._id}`;
+        const prior = await RewardTransaction.countDocuments({
+          idempotencyKey: { $regex: `^${baseKey}(:|$)` },
+        }).session(session);
+        const idempotencyKey = prior ? `${baseKey}:${prior}` : baseKey;
         // P0: commit the ACTUAL decrement and record exactly that amount.
         const taken = await decrementLotCoins({ lotId: lot._id, wantCoins: lot.coinsRemaining, session });
         if (taken <= 0) return false;
@@ -762,8 +818,20 @@ export const getRewardRedemptionQuote = async ({
   const grossTotalAmountPaise = payment
     ? grossTotalOfPayment(payment)
     : toPaiseInt(booking?.financialSnapshot?.totalAmountPaise ?? booking?.totalAmountPaise);
+  // Coins whose lot has expired but not been swept yet cannot be reserved.
+  const [liveLots] = await RewardLot.aggregate([
+    {
+      $match: {
+        customerId: new mongoose.Types.ObjectId(String(customerId)),
+        coinsRemaining: { $gt: 0 },
+        expiresAt: { $gt: new Date() },
+      },
+    },
+    { $group: { _id: null, coins: { $sum: "$coinsRemaining" } } },
+  ]);
   const availableCoins =
-    (wallet?.availableCoins ?? 0) + (existingReservation?.coinsReserved ?? 0);
+    Math.min(wallet?.availableCoins ?? 0, liveLots?.coins ?? 0) +
+    (existingReservation?.coinsReserved ?? 0);
 
   const base = {
     bookingId: String(booking._id),
@@ -784,8 +852,10 @@ export const getRewardRedemptionQuote = async ({
   };
 
   if (!policy || !policy.redemptionEnabled) return base;
-  if (booking.status !== "completed") return { ...base, reason: "booking_not_completed" };
   if (booking.paymentStatus === "paid") return { ...base, reason: "booking_already_paid" };
+  // Same gate as the payment order: payment opens when the technician asks for
+  // the completion OTP, before the booking becomes "completed".
+  if (!isServicePaymentEligible(booking)) return { ...base, reason: "payment_not_due" };
 
   const preview = calcRedemptionPreview({
     eligiblePaise: base.eligiblePaise,
@@ -1237,7 +1307,7 @@ export const listRewardRedemptionsForAdmin = async ({
 
 /** Liability snapshot for Admin/Owner dashboards. */
 export const getRewardLiabilitySummary = async () => {
-  const [walletAgg, redemptionAgg, lotAgg, txAgg] = await Promise.all([
+  const [walletAgg, redemptionAgg, lotAgg, txAgg, lotMismatchAgg] = await Promise.all([
     CustomerRewardsWallet.aggregate([
       {
         $group: {
@@ -1259,7 +1329,22 @@ export const getRewardLiabilitySummary = async () => {
     RewardTransaction.aggregate([
       { $group: { _id: "$type", total: { $sum: "$coins" }, count: { $sum: 1 } } },
     ]),
+    // Customers whose lots do not add up to their spendable coins.
+    CustomerRewardsWallet.aggregate([
+      {
+        $lookup: {
+          from: RewardLot.collection.name,
+          localField: "customerId",
+          foreignField: "customerId",
+          as: "lots",
+        },
+      },
+      { $project: { diff: { $subtract: ["$availableCoins", { $sum: "$lots.coinsRemaining" }] } } },
+      { $match: { diff: { $ne: 0 } } },
+      { $count: "customers" },
+    ]),
   ]);
+  const lotMismatchedCustomers = lotMismatchAgg[0]?.customers || 0;
   const wallets = walletAgg[0] || {
     wallets: 0, available: 0, reserved: 0, redeemed: 0, restored: 0, expired: 0, reversed: 0,
   };
@@ -1296,7 +1381,9 @@ export const getRewardLiabilitySummary = async () => {
       walletTotal,
       ledgerNet,
       discrepancy,
-      isBalanced: discrepancy === 0,
+      lotRemaining: lotAgg[0]?.remaining || 0,
+      lotMismatchedCustomers,
+      isBalanced: discrepancy === 0 && lotMismatchedCustomers === 0,
       auditedAt: new Date().toISOString(),
     },
   };
@@ -1319,6 +1406,9 @@ export const getRewardLiabilitySummary = async () => {
  */
 export const recoverMissedRewards = async ({ limit = 100 } = {}) => {
   const summary = { scanned: 0, awarded: 0, alreadyAwarded: 0, skippedRefunded: 0, failed: [] };
+  // Nothing can be awarded while earning is off; leave bookings untouched.
+  const policy = await getActiveRewardPolicy();
+  if (!policy?.earningEnabled) return summary;
   const candidates = await ServiceBooking.find({
     settlementStatus: "settled",
     status: "completed",

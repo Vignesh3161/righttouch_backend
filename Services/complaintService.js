@@ -10,7 +10,7 @@ import AuditLog from "../Schemas/AuditLog.js";
 import ApprovalRequest from "../Schemas/ApprovalRequest.js";
 import CustomerRefundPayout from "../Schemas/CustomerRefundPayout.js";
 import RefundOutbox from "../Schemas/RefundOutbox.js";
-import { createRefund } from "../Utils/refundEngine.js";
+import { createRefund, rejectRefund } from "../Utils/refundEngine.js";
 import {
   freezeForComplaint,
   releaseOnResolution,
@@ -43,6 +43,108 @@ const normalizeRefundFaultParty = (value) => {
   return ["technician", "platform", "customer", "none", "shared"].includes(value)
     ? value
     : "platform";
+};
+
+/**
+ * Closing a complaint without a refund must not leave its refund payable:
+ * an unapproved refund is rejected, and an approved one (the technician has
+ * already been charged) blocks the close until the Owner cancels it.
+ */
+const closeLinkedRefund = async (report, { actorId, actorRole, reason }) => {
+  const refund = report.refundId
+    ? await Refund.findById(report.refundId).lean()
+    : await Refund.findOne({ reportId: report._id }).sort({ createdAt: -1 }).lean();
+  if (refund && !["rejected", "abandoned"].includes(refund.status)) {
+    if (!["draft", "verified"].includes(refund.status)) {
+      const err = new Error(
+        actorRole === "Customer"
+          ? "Your refund is already being processed, so this complaint can't be withdrawn"
+          : `This complaint has a refund in '${refund.status}' state. Cancel that refund before closing the complaint`
+      );
+      err.statusCode = 409;
+      err.code = "REFUND_IN_PROGRESS";
+      throw err;
+    }
+    await rejectRefund(refund._id, actorId, { reason, actorRole });
+  }
+  report.refundId = null;
+  report.refundAmountPaise = 0;
+  report.refundAmount = 0;
+};
+
+const cycleOf = (report) => (report.reopenCount ? `:r${report.reopenCount}` : "");
+
+const pickName = (u) => (u ? [u.fname, u.lname].filter(Boolean).join(" ").trim() || null : null);
+
+/** The only complaint fields a customer may see (never staff notes, technician wallet/bank/KYC). */
+export const toCustomerReport = (r) => {
+  if (!r) return r;
+  const o = typeof r.toObject === "function" ? r.toObject() : r;
+  const refund = o.refundId && o.refundId.status ? o.refundId : null;
+  const refundState = !refund || ["rejected", "abandoned"].includes(refund.status)
+    ? null
+    : refund.status === "processed" ? "paid" : "processing";
+  return {
+    _id: o._id,
+    bookingId: o.bookingId,
+    bookingType: o.bookingType,
+    category: o.category,
+    complaint: o.complaint,
+    image: o.image || null,
+    customerEvidence: o.customerEvidence || [],
+    status: o.status,
+    subStatus: o.subStatus,
+    infoRequest: o.subStatus === "awaiting_info" ? o.infoRequest || null : null,
+    resolutionType: o.resolutionType || null,
+    resolutionNote: TERMINAL_STATUSES.includes(o.status) ? o.resolutionNote || null : null,
+    refundAmountPaise: refundState ? refund.netRefundPaise : 0,
+    refundStatus: refundState,
+    appeal: o.appeal?.status && o.appeal.status !== "none"
+      ? { status: o.appeal.status, reason: o.appeal.reason, decisionNote: o.appeal.decisionNote }
+      : null,
+    serviceId: o.serviceId || null,
+    productId: o.productId || null,
+    technicianName: pickName(o.technicianId?.userId),
+    createdAt: o.createdAt,
+    resolvedAt: o.resolvedAt || null,
+    withdrawnAt: o.withdrawnAt || null,
+  };
+};
+
+/** The only complaint fields a technician may see. */
+export const toTechnicianReport = (r) => {
+  if (!r) return r;
+  const o = typeof r.toObject === "function" ? r.toObject() : r;
+  return {
+    _id: o._id,
+    bookingId: o.bookingId,
+    bookingType: o.bookingType,
+    reporterType: o.reporterType,
+    category: o.category,
+    complaint: o.complaint,
+    image: o.image || null,
+    customerEvidence: o.customerEvidence || [],
+    status: o.status,
+    subStatus: o.subStatus,
+    resolutionType: o.resolutionType || null,
+    resolutionNote: TERMINAL_STATUSES.includes(o.status) ? o.resolutionNote || null : null,
+    faultParty: TERMINAL_STATUSES.includes(o.status) ? o.faultParty || null : null,
+    penaltyStatus: o.penaltyStatus,
+    penaltyAppliedPaise: o.penaltyAppliedPaise || 0,
+    lienPaise: o.lienPaise || 0,
+    technicianResponse: o.technicianResponse || null,
+    technicianImages: o.technicianImages || [],
+    technicianRespondedAt: o.technicianRespondedAt || null,
+    technicianResponseDueAt: o.technicianResponseDueAt || null,
+    appeal: o.appeal?.status && o.appeal.status !== "none"
+      ? { status: o.appeal.status, reason: o.appeal.reason, decisionNote: o.appeal.decisionNote }
+      : null,
+    serviceId: o.serviceId || null,
+    productId: o.productId || null,
+    customerName: pickName(o.customerId),
+    createdAt: o.createdAt,
+    resolvedAt: o.resolvedAt || null,
+  };
 };
 
 const DEFAULT_SLA_HOURS_BY_SEVERITY = Object.freeze({
@@ -403,7 +505,7 @@ export const createComplaintInternal = async ({
   }
 
   try {
-    if (effectiveCustomerId) {
+    if (effectiveCustomerId && reporterType === "customer") {
       await notify({
         eventType: "COMPLAINT_RECEIVED",
         recipientId: effectiveCustomerId,
@@ -465,16 +567,20 @@ export const listReportCategoriesInternal = async ({ filedBy = null } = {}) => {
 };
 
 export const getMyReportsInternal = async (customerId) => {
-  return Report.find({ customerId })
+  // Only what this customer filed: complaints raised against them by a
+  // technician or by staff are internal.
+  const reports = await Report.find({ customerId, reporterType: { $in: ["customer", null] } })
     .populate("serviceId", "serviceName")
     .populate("productId", "productName")
     .populate({
       path: "technicianId",
-      populate: { path: "userId", select: "fname lname mobileNumber" },
+      select: "userId",
+      populate: { path: "userId", select: "fname lname" },
     })
-    .populate("refundId")
+    .populate("refundId", "status netRefundPaise")
     .sort({ createdAt: -1 })
     .lean();
+  return reports.map(toCustomerReport);
 };
 
 const REPORT_STATUS_VALUES = Object.freeze([
@@ -881,6 +987,23 @@ export const adminUpdateComplaintStatusInternal = async ({
     return { report, noChange: false };
   }
 
+  if (["resolved_no_refund", "withdrawn", "expired"].includes(status) && !TERMINAL_STATUSES.includes(prev)) {
+    await closeLinkedRefund(report, {
+      actorId: adminUser?.userId,
+      actorRole: adminUser?.role || "Admin",
+      reason: resolutionNote || "Complaint closed without a refund",
+    });
+  }
+
+  // A rejected or cancelled refund is final; a new one can be drafted.
+  if (status === "resolved_refunded" && report.refundId) {
+    const dead = await Refund.exists({ _id: report.refundId, status: { $in: ["rejected", "abandoned"] } });
+    if (dead) {
+      await Report.updateOne({ _id: report._id }, { $set: { refundId: null } });
+      report.refundId = null;
+    }
+  }
+
   // Refund resolution path: must NEVER resolve before Refund approval!
   if (status === "resolved_refunded") {
     if (report.refundId) {
@@ -988,10 +1111,21 @@ export const adminUpdateComplaintStatusInternal = async ({
   }
 
   const inFavour = status === "resolved_refunded";
+  const filedByCustomer = report.reporterType === "customer";
   const resolvedEvent = inFavour ? "COMPLAINT_RESOLVED_IN_FAVOUR" : "COMPLAINT_REJECTED";
+  // What is good news for the customer is bad news for the technician.
+  const technicianEvent =
+    filedByCustomer && status === "resolved_no_refund" ? "COMPLAINT_RESOLVED_IN_FAVOUR" : "COMPLAINT_REJECTED";
+  const technicianNote = !filedByCustomer
+    ? report.resolutionNote || undefined
+    : inFavour
+      ? "The complaint on your job was decided in the customer's favour."
+      : status === "resolved_no_refund"
+        ? "The complaint on your job was closed with no refund."
+        : "The complaint on your job was closed.";
 
   try {
-    if (report.customerId) {
+    if (report.customerId && filedByCustomer) {
       await notify({
         eventType: resolvedEvent,
         recipientId: report.customerId,
@@ -1005,24 +1139,25 @@ export const adminUpdateComplaintStatusInternal = async ({
         },
         source: { type: "report", id: String(report._id) },
         correlationId: String(report._id),
-        idempotencyKey: `complaint:${report._id}:resolved:customer:${report.customerId}`,
+        idempotencyKey: `complaint:${report._id}:resolved${cycleOf(report)}:customer:${report.customerId}`,
       });
     }
 
     if (report.technicianId) {
       await notify({
-        eventType: resolvedEvent,
+        eventType: technicianEvent,
         recipientId: report.technicianId,
         recipientType: "technician",
         data: {
           reportId: String(report._id),
           status,
+          resolutionNote: technicianNote,
           penaltyAmount: report.penaltyAmount,
           penaltyAmountPaise: report.penaltyAmountPaise,
         },
         source: { type: "report", id: String(report._id) },
         correlationId: String(report._id),
-        idempotencyKey: `complaint:${report._id}:resolved:technician:${report.technicianId}`,
+        idempotencyKey: `complaint:${report._id}:resolved${cycleOf(report)}:technician:${report.technicianId}`,
       });
     }
 
@@ -1090,6 +1225,13 @@ export const resolveLegacyReportInternal = async ({ reportId, inputStatus, resol
   }
 
   const prev = report.status;
+  if (targetStatus !== "resolved_refunded") {
+    await closeLinkedRefund(report, {
+      actorId: adminUser?.userId,
+      actorRole: adminUser?.role || "Admin",
+      reason: resolutionNote || "Complaint closed without a refund",
+    });
+  }
   transition(report, "status", REPORT_TRANSITIONS, targetStatus);
   report.resolutionType = targetStatus === "resolved_refunded" ? "refunded" : "no_refund";
   if (resolutionNote) report.resolutionNote = resolutionNote;
@@ -1145,6 +1287,9 @@ export const adminRejectComplaintInternal = async ({ reportId, reason, adminUser
     throw err;
   }
 
+  if (!TERMINAL_STATUSES.includes(report.status)) {
+    await closeLinkedRefund(report, { actorId: adminUser.userId, actorRole: adminUser.role, reason });
+  }
   transition(report, "status", REPORT_TRANSITIONS, "resolved_no_refund");
   report.subStatus = "none";
   report.resolutionType = "rejected";
@@ -1162,8 +1307,9 @@ export const adminRejectComplaintInternal = async ({ reportId, reason, adminUser
     console.error("Release reserve error:", relErr.message);
   }
 
+  const filedByCustomer = report.reporterType === "customer";
   try {
-    if (report.customerId) {
+    if (report.customerId && filedByCustomer) {
       await notify({
         eventType: "COMPLAINT_REJECTED",
         recipientId: report.customerId,
@@ -1171,19 +1317,19 @@ export const adminRejectComplaintInternal = async ({ reportId, reason, adminUser
         data: { reportId: String(report._id), resolutionNote: reason },
         source: { type: "report", id: String(report._id) },
         correlationId: String(report._id),
-        idempotencyKey: `complaint:${report._id}:reject:customer:${report.customerId}`,
+        idempotencyKey: `complaint:${report._id}:reject${cycleOf(report)}:customer:${report.customerId}`,
       });
     }
 
     if (report.technicianId) {
       await notify({
-        eventType: "COMPLAINT_RESOLVED_IN_FAVOUR",
+        eventType: filedByCustomer ? "COMPLAINT_RESOLVED_IN_FAVOUR" : "COMPLAINT_REJECTED",
         recipientId: report.technicianId,
         recipientType: "technician",
-        data: { reportId: String(report._id) },
+        data: { reportId: String(report._id), resolutionNote: filedByCustomer ? undefined : reason },
         source: { type: "report", id: String(report._id) },
         correlationId: String(report._id),
-        idempotencyKey: `complaint:${report._id}:reject:technician:${report.technicianId}`,
+        idempotencyKey: `complaint:${report._id}:reject${cycleOf(report)}:technician:${report.technicianId}`,
       });
     }
 
@@ -1221,7 +1367,20 @@ export const customerWithdrawComplaintInternal = async ({ customerId, reportId, 
     throw err;
   }
 
+  if (report.reporterType !== "customer") {
+    const err = new Error("Complaint not found");
+    err.statusCode = 404;
+    throw err;
+  }
+
   const prevStatus = report.status;
+  if (!TERMINAL_STATUSES.includes(prevStatus)) {
+    await closeLinkedRefund(report, {
+      actorId: customerId,
+      actorRole: "Customer",
+      reason: "Customer withdrew the complaint",
+    });
+  }
   transition(report, "status", REPORT_TRANSITIONS, "withdrawn");
   report.subStatus = "none";
   report.withdrawnAt = new Date();
@@ -1275,9 +1434,10 @@ export const customerWithdrawComplaintInternal = async ({ customerId, reportId, 
   return report;
 };
 
-export const addCustomerEvidenceInternal = async ({ customerId, reportId, images = [] }) => {
-  if (!Array.isArray(images) || images.length === 0) {
-    const err = new Error("At least one evidence image URL is required");
+export const addCustomerEvidenceInternal = async ({ customerId, reportId, images = [], message = null }) => {
+  const reply = String(message || "").trim().slice(0, 1000);
+  if ((!Array.isArray(images) || images.length === 0) && !reply) {
+    const err = new Error("Add a photo or a message");
     err.statusCode = 400;
     throw err;
   }
@@ -1287,7 +1447,7 @@ export const addCustomerEvidenceInternal = async ({ customerId, reportId, images
     err.statusCode = 404;
     throw err;
   }
-  if (String(report.customerId) !== String(customerId)) {
+  if (String(report.customerId) !== String(customerId) || report.reporterType !== "customer") {
     const err = new Error("This complaint does not belong to you");
     err.statusCode = 403;
     throw err;
@@ -1297,7 +1457,15 @@ export const addCustomerEvidenceInternal = async ({ customerId, reportId, images
     err.statusCode = 409;
     throw err;
   }
-  report.customerEvidence = Array.from(new Set([...(report.customerEvidence || []), ...images.filter(Boolean)]));
+  report.customerEvidence = Array.from(new Set([...(report.customerEvidence || []), ...(images || []).filter(Boolean)]));
+  if (reply) {
+    report.internalNotes.push({
+      note: `Customer replied: ${reply}`,
+      addedBy: customerId,
+      addedByRole: "Customer",
+      createdAt: new Date(),
+    });
+  }
   if (report.subStatus === "awaiting_info") report.subStatus = "none";
   await report.save();
 
@@ -1507,7 +1675,8 @@ export const submitAppealInternal = async ({ actorId, actorRole, technicianProfi
     throw err;
   }
 
-  const isCustomer = String(report.customerId) === String(actorId);
+  const isCustomer =
+    report.reporterType === "customer" && String(report.customerId) === String(actorId);
   const isTech = technicianProfileId && String(report.technicianId) === String(technicianProfileId);
   if (!isCustomer && !isTech) {
     const err = new Error("Only booking participants may file an appeal");
@@ -1721,9 +1890,10 @@ export const ownerReopenComplaintInternal = async ({ reportId, reason, adminUser
 export const adminAssignComplaintInternal = async ({ reportId, assignedAdminId, adminUser }) => {
   const report = await Report.findByIdAndUpdate(
     reportId,
-    { $set: { assignedAdminId, firstResponseAt: new Date() } },
+    { $set: { assignedAdminId } },
     { returnDocument: "after" }
   ).lean();
+  await Report.updateOne({ _id: reportId, firstResponseAt: null }, { $set: { firstResponseAt: new Date() } });
   if (!report) {
     const err = new Error("Complaint not found");
     err.statusCode = 404;
@@ -1757,10 +1927,10 @@ export const adminAddInternalNoteInternal = async ({ reportId, note, adminUser }
           createdAt: new Date(),
         },
       },
-      $set: { firstResponseAt: new Date() },
     },
     { returnDocument: "after" }
   ).lean();
+  await Report.updateOne({ _id: reportId, firstResponseAt: null }, { $set: { firstResponseAt: new Date() } });
   if (!report) {
     const err = new Error("Complaint not found");
     err.statusCode = 404;
@@ -1791,6 +1961,7 @@ export const adminRequestInfoInternal = async ({ reportId, note, adminUser }) =>
   }
   if (!report.firstResponseAt) report.firstResponseAt = new Date();
   report.subStatus = "awaiting_info";
+  report.infoRequest = String(note).trim();
   report.internalNotes.push({
     note: `Info requested: ${String(note).trim()}`,
     addedBy: adminUser.userId,
@@ -2047,7 +2218,7 @@ export const getFilteredAuditLogsInternal = async ({ targetType = null, action =
 
 export const technicianListMyComplaintsInternal = async (technicianProfileId) => {
   if (!technicianProfileId) return [];
-  return Report.find({
+  const reports = await Report.find({
     $or: [
       { technicianId: technicianProfileId },
       { reporterType: "technician", reporterId: technicianProfileId },
@@ -2055,19 +2226,23 @@ export const technicianListMyComplaintsInternal = async (technicianProfileId) =>
   })
     .populate("serviceId", "serviceName")
     .populate("productId", "productName")
-    .populate("customerId", "fname lname mobileNumber")
+    .populate("customerId", "fname lname")
     .sort({ createdAt: -1 })
     .lean();
+  return reports.filter(visibleToTechnician).map(toTechnicianReport);
 };
+
+// Staff-raised flags (for example "false complaint") stay internal.
+const visibleToTechnician = (r) => r.reporterType !== "admin" || r.againstType === "technician";
 
 export const technicianGetComplaintDetailInternal = async ({ technicianProfileId, reportId }) => {
   const report = await Report.findById(reportId)
     .populate("serviceId", "serviceName")
     .populate("productId", "productName")
-    .populate("customerId", "fname lname mobileNumber")
+    .populate("customerId", "fname lname")
     .lean();
 
-  if (!report) {
+  if (!report || !visibleToTechnician(report)) {
     const err = new Error("Complaint not found");
     err.statusCode = 404;
     throw err;
@@ -2083,8 +2258,10 @@ export const technicianGetComplaintDetailInternal = async ({ technicianProfileId
   }
 
   const BookingModel = report.bookingType === "product" ? ProductBooking : ServiceBooking;
-  const booking = await BookingModel.findById(report.bookingId).lean();
-  return { report, booking };
+  const booking = await BookingModel.findById(report.bookingId)
+    .select("status bookingCode scheduledAt completedAt cancelledAt createdAt")
+    .lean();
+  return { report: toTechnicianReport(report), booking };
 };
 
 export const technicianRespondToComplaintInternal = async ({ technicianProfileId, reportId, response, images = [] }) => {

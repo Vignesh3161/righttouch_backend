@@ -55,7 +55,9 @@ const HTTP_URL_RE = /^https?:\/\/\S+$/i;
 const utcDayStart = (date) =>
   new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
 
-const parseManualTransferDate = (value, now) => {
+const IST_OFFSET_MS = 330 * 60 * 1000;
+
+export const parseManualTransferDate = (value, now) => {
   if (!value) return { transferAt: now, dateOnly: false };
   const text = String(value).trim();
   const dateOnlyMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
@@ -67,7 +69,9 @@ const parseManualTransferDate = (value, now) => {
     if (Number.isNaN(dayStart.getTime())) {
       throw RefundError("INVALID_TRANSFER_DATE", 400, "transferDate must be a valid date");
     }
-    if (dayStart.getTime() > now.getTime()) {
+    // The date is an Indian calendar day: after midnight IST it is still the
+    // previous day in UTC, so allow the +05:30 offset.
+    if (dayStart.getTime() > now.getTime() + IST_OFFSET_MS) {
       throw RefundError("INVALID_TRANSFER_DATE", 400, "transferDate cannot be in the future");
     }
     return {
@@ -172,6 +176,12 @@ export const releaseRefundReservation = async (paymentId, netPaise, session = nu
 // because the document predates the hold fields (legacy approved refund with
 // side effects applied but neither settled nor released). This keeps the new
 // exactly-once semantics safe while old in-flight refunds are drained.
+// Refunds the system raised itself (cancellations) have no human maker, so the
+// Owner may take one through every step. Staff-raised refunds still need
+// different people.
+const ownerMayActAlone = (doc, actorRole) =>
+  !doc?.initiatedBy && String(actorRole || "").toLowerCase() === "owner";
+
 export const refundReservationIsHeld = (refund) =>
   Boolean(refund?.reservationHeld) ||
   (Boolean(refund?.sideEffectsApplied) &&
@@ -680,7 +690,8 @@ export const approveRefund = async (refundId, approvedBy, { note = null, actorRo
     const doc = await Refund.findById(refundId).session(session);
     if (!doc) throw RefundError("REFUND_NOT_FOUND", 404);
 
-    if (!allowSingleActor) {
+    const solo = allowSingleActor || ownerMayActAlone(doc, actorRole);
+    if (!solo) {
       assertDistinctActors(
         [
           ["Approver", approvedBy, "Maker", doc.initiatedBy],
@@ -809,7 +820,7 @@ export const approveRefund = async (refundId, approvedBy, { note = null, actorRo
         actorRole,
         note,
         session,
-        allowSingleActor,
+        allowSingleActor: solo,
       });
     }
 
@@ -1370,13 +1381,16 @@ export const queueRefundExecution = async (refundId, executedBy, { note = null, 
       throw RefundError("MANUAL_BANK_RAIL_REQUIRED", 409, "Manual-bank refunds must be executed via CustomerRefundPayout UTR entry");
     }
 
-    assertDistinctActors(
-      [
-        ["Executor", executedBy, "Maker", doc.initiatedBy],
-        ["Executor", executedBy, "Approver", doc.approvedBy],
-      ],
-      "Refund executor must be distinct from the maker and approver"
-    );
+    const solo = ownerMayActAlone(doc, actorRole);
+    if (!solo) {
+      assertDistinctActors(
+        [
+          ["Executor", executedBy, "Maker", doc.initiatedBy],
+          ["Executor", executedBy, "Approver", doc.approvedBy],
+        ],
+        "Refund executor must be distinct from the maker and approver"
+      );
+    }
 
     const prev = doc.status;
     transition(doc, "status", REFUND_TRANSITIONS, "executing");
@@ -1396,6 +1410,7 @@ export const queueRefundExecution = async (refundId, executedBy, { note = null, 
         actorRole,
         note,
         session,
+        allowSingleActor: solo,
       });
     }
 
@@ -1580,7 +1595,9 @@ export const recordManualCustomerPayout = async ({
 
       const approvedDecision = approval?.decisions?.find((d) => d.step === "approve");
       const approvedAt = payout.approvedAt || approvedDecision?.at || approval?.updatedAt || payout.updatedAt;
-      if (approvedAt) {
+      // One-step recording approves the payout and records the transfer in the
+      // same click, so the transfer is always older than that approval.
+      if (approvedAt && !allowSingleActor) {
         const approvedDate = new Date(approvedAt);
         const earlierThanApproval = transferDateOnly
           ? utcDayStart(transferAt).getTime() < utcDayStart(approvedDate).getTime()

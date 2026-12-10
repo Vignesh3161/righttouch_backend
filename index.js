@@ -81,6 +81,7 @@ import AddressRoutes from "./Routes/address.js";
 import customerPaymentsRoutes from "./Routes/customerPayments.js";
 import userZoneRoutes from "./Routes/userZones.js";
 import userReportsRoutes from "./Routes/userReports.js";
+import { dropLegacyRefundIndex } from "./Utils/refundIndexMigration.js";
 import productQuoteRoutes from "./Routes/productQuoteRoutes.js";
 
 // Shared / System Route Imports
@@ -566,6 +567,7 @@ import { processQuotationDeliveries } from "./Services/quotationDeliveryService.
 import { expireQuotations } from "./Services/quotationService.js";
 import { startNotificationWorker, stopNotificationWorker } from "./Utils/notificationWorker.js";
 import { validateSecrets } from "./Utils/secretValidation.js";
+import { dummyPaymentsActive } from "./Utils/dummyPayments.js";
 import { enforceTransactionSupport } from "./Utils/mongoTransactions.js";
 import { assertScheduleSlotBootConfig } from "./Utils/schedulingConfig.js";
 import { initSlotConfig } from "./Utils/slotConfig.js";
@@ -844,6 +846,9 @@ App.use(apiErrorHandler);
 const startServer = async () => {
   try {
     validateSecrets();
+    if (dummyPaymentsActive()) {
+      console.warn(`[PAYMENT] DUMMY PAYMENTS ON until ${process.env.DUMMY_PAYMENTS_UNTIL}: customers are not charged`);
+    }
   } catch (err) {
     // validateSecrets() throws in production — fail closed, do not bind.
     console.error("❌ Secret validation failed:", err.message);
@@ -882,6 +887,7 @@ const startServer = async () => {
     assertScheduleSlotBootConfig({ transactionSupported });
     await initSlotConfig();
     await initGstConfig();
+    await dropLegacyRefundIndex();
 
     // 3b. Initialize Redis Socket.IO Adapter for multi-server pub/sub
     await initRedisAdapter(io);

@@ -1,6 +1,8 @@
 import {
   createComplaintInternal,
   listReportCategoriesInternal,
+  toCustomerReport,
+  toTechnicianReport,
   getMyReportsInternal,
   customerWithdrawComplaintInternal,
   addCustomerEvidenceInternal,
@@ -67,7 +69,7 @@ export const customerCreateReport = async (req, res) => {
       stageAtEvent,
     });
 
-    return ok(res, 201, "Complaint filed", { report });
+    return ok(res, 201, "Complaint filed", { report: toCustomerReport(report) });
   } catch (e) {
     return fail(res, e.statusCode || 500, e.message);
   }
@@ -91,7 +93,7 @@ export const technicianCreateComplaint = async (req, res) => {
       stageAtEvent,
     });
 
-    return ok(res, 201, "Complaint filed against customer", { report });
+    return ok(res, 201, "Complaint filed against customer", { report: toTechnicianReport(report) });
   } catch (e) {
     return fail(res, e.statusCode || 500, e.message);
   }
@@ -134,7 +136,7 @@ export const customerWithdrawComplaint = async (req, res) => {
       reason,
     });
 
-    return ok(res, 200, "Complaint withdrawn", { report });
+    return ok(res, 200, "Complaint withdrawn", { report: toCustomerReport(report) });
   } catch (e) {
     return fail(res, e.statusCode || 500, e.message);
   }
@@ -143,13 +145,16 @@ export const customerWithdrawComplaint = async (req, res) => {
 export const customerAddEvidence = async (req, res) => {
   try {
     const customerId = req.user.userId;
-    const { images = [] } = req.body || {};
+    const { message } = req.body || {};
+    const uploaded = (req.files || []).map((f) => f.path || f.secure_url || f.location).filter(Boolean);
+    const images = [].concat(req.body?.images || [], uploaded);
     const report = await addCustomerEvidenceInternal({
       customerId,
       reportId: req.params.id,
       images,
+      message,
     });
-    return ok(res, 200, "Evidence added", { report });
+    return ok(res, 200, "Evidence added", { report: toCustomerReport(report) });
   } catch (e) {
     return fail(res, e.statusCode || 500, e.message);
   }
@@ -166,7 +171,10 @@ export const participantSubmitAppeal = async (req, res) => {
       reason,
       evidence,
     });
-    return ok(res, 200, "Appeal submitted for Owner review", { report });
+    const isTechnician = Boolean(req.user.technicianProfileId);
+    return ok(res, 200, "Appeal submitted for Owner review", {
+      report: isTechnician ? toTechnicianReport(report) : toCustomerReport(report),
+    });
   } catch (e) {
     return fail(res, e.statusCode || 500, e.message);
   }
@@ -477,7 +485,7 @@ export const technicianRespondToComplaint = async (req, res) => {
       images: uploadedImages,
     });
 
-    return ok(res, 200, "Response submitted successfully", { report });
+    return ok(res, 200, "Response submitted successfully", { report: toTechnicianReport(report) });
   } catch (e) {
     return fail(res, e.statusCode || 500, e.message);
   }

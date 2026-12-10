@@ -215,9 +215,9 @@ const TEMPLATES = {
     }),
   },
   COMPLAINT_UNDER_REVIEW: {
-    en: () => ({
-      title: "Complaint Under Review",
-      body: "Your complaint is currently under review by our operations team.",
+    en: ({ message } = {}) => ({
+      title: message ? "More Details Needed" : "Complaint Under Review",
+      body: message || "Your complaint is currently under review by our operations team.",
     }),
   },
   COMPLAINT_REJECTED: {

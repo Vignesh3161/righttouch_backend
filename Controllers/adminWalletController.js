@@ -3437,6 +3437,31 @@ export const getTechnicianWalletOverview = async (req, res) => {
   }
 };
 
+/** Payout state for withdrawal-linked ledger rows, keyed by withdrawal id. */
+const loadPayoutInfo = async (rows) => {
+  const ids = [...new Set(rows.map((row) => row.withdrawalId).filter(Boolean).map(String))];
+  if (ids.length === 0) return new Map();
+  const withdrawals = await WithdrawalRequest.find({ _id: { $in: ids } })
+    .select("status origin utr payoutMode paidAt paidBy approvedBy")
+    .populate("paidBy approvedBy", "fname lname role")
+    .lean();
+  const nameOf = (u) => (u ? `${u.fname || ""} ${u.lname || ""}`.trim() || u.role || null : null);
+  return new Map(
+    withdrawals.map((w) => [
+      String(w._id),
+      {
+        status: w.status,
+        origin: w.origin || null,
+        utr: w.utr || null,
+        payoutMode: w.payoutMode || null,
+        paidAt: w.paidAt || null,
+        paidBy: nameOf(w.paidBy),
+        approvedBy: nameOf(w.approvedBy),
+      },
+    ])
+  );
+};
+
 /**
  * @desc    Read-only admin wallet transaction records (ledger).
  *          Server-side filters + pagination; no bank details are exposed.
@@ -3532,6 +3557,7 @@ export const getWalletTransactions = async (req, res) => {
       }
     }
 
+    const payoutInfo = await loadPayoutInfo(rows);
     const result = rows.map((row) => {
       const techUser = row.technicianId?.userId || {};
       const isCredit = row.type === "credit";
@@ -3567,6 +3593,7 @@ export const getWalletTransactions = async (req, res) => {
         reason: row.reason || null,
         reasonNote: row.reasonNote || row.reason || row.note || null,
         createdBy: row.createdBy || null,
+        payout: payoutInfo.get(String(row.withdrawalId)) || null,
         createdAt: row.createdAt,
       };
     });
@@ -3648,9 +3675,16 @@ export const exportWalletTransactions = async (req, res) => {
       "Booking ID",
       "Created By",
       "Note",
+      "Payout Status",
+      "Approved By",
+      "Paid By",
+      "UTR",
+      "Paid At",
     ];
 
+    const payoutInfo = await loadPayoutInfo(rows);
     const lines = rows.map((row) => {
+      const payout = payoutInfo.get(String(row.withdrawalId)) || {};
       const user = row.technicianId?.userId || {};
       const netPaise =
         row.netAmountPaise != null
@@ -3676,6 +3710,11 @@ export const exportWalletTransactions = async (req, res) => {
         sanitizeCsvCell(row.bookingId),
         sanitizeCsvCell(row.createdBy?.label || "SYSTEM"),
         sanitizeCsvCell(row.reasonNote || row.note || row.reason),
+        sanitizeCsvCell(payout.status),
+        sanitizeCsvCell(payout.approvedBy),
+        sanitizeCsvCell(payout.paidBy),
+        sanitizeCsvCell(payout.utr),
+        payout.paidAt ? new Date(payout.paidAt).toISOString() : "N/A",
       ].join(",");
     });
 

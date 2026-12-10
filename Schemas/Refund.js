@@ -129,7 +129,16 @@ const refundSchema = new mongoose.Schema(
 
 refundSchema.index({ paymentId: 1, createdAt: -1 });
 refundSchema.index({ status: 1, createdAt: 1 });
-refundSchema.index({ providerRefundId: 1 }, { sparse: true, unique: true });
+// Unique only once Razorpay assigns an id. `sparse` still indexes the explicit
+// null default, so it allowed a single manual (bank/UPI) refund in total.
+refundSchema.index(
+  { providerRefundId: 1 },
+  {
+    name: "uniq_provider_refund_id",
+    unique: true,
+    partialFilterExpression: { providerRefundId: { $type: "string" } },
+  }
+);
 refundSchema.index({ manualReference: 1 }, { sparse: true });
 refundSchema.index({ bookingId: 1 });
 

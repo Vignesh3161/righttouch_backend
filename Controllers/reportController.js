@@ -3,6 +3,7 @@ import { assertReportInAdminDistrict } from "../Utils/complaintDistrictScope.js"
 import {
   createComplaintInternal,
   getMyReportsInternal,
+  toCustomerReport,
   resolveLegacyReportInternal,
   adminListComplaintsInternal,
   adminGetComplaintInternal,
@@ -42,7 +43,7 @@ export const userReport = async (req, res) => {
     return res.status(201).json({
       success: true,
       message: "Report sent successfully. Our team will look into it.",
-      result: reportData,
+      result: toCustomerReport(reportData),
     });
   } catch (error) {
     const status = error.statusCode || 500;

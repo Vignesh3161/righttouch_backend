@@ -273,6 +273,8 @@ const reportSchema = new mongoose.Schema(
     technicianRespondedAt: { type: Date, default: null },
 
     // Customer Withdrawal
+    // Latest question staff asked the customer (shown in the customer app).
+    infoRequest: { type: String, default: null },
     withdrawnAt: { type: Date, default: null },
     withdrawalReason: { type: String, default: null },
 

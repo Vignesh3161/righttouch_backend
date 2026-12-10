@@ -6,11 +6,14 @@ import RefundOutbox from "../Schemas/RefundOutbox.js";
 import CustomerRefundPayout from "../Schemas/CustomerRefundPayout.js";
 import ApprovalRequest from "../Schemas/ApprovalRequest.js";
 import User from "../Schemas/User.js";
+import WithdrawalRequest from "../Schemas/WithdrawalRequest.js";
 import {
   createRefund,
   verifyRefund,
   approveRefund,
   recordManualCustomerPayout,
+  parseManualTransferDate,
+  refundReservationIsHeld,
 } from "../Utils/refundEngine.js";
 import { getRefundPolicy } from "../Utils/refundPolicy.js";
 import { writeAuditLog } from "../Utils/audit.js";
@@ -35,6 +38,8 @@ const normalizeFaultParty = (value) => {
     ? value
     : "platform";
 };
+
+const DEAD_REFUND_STATUSES = ["rejected", "abandoned"];
 
 const isCancelledBooking = (booking) =>
   ["cancelled", "canceled"].includes(String(booking?.status || "").toLowerCase());
@@ -173,6 +178,13 @@ export const recordManualRefund = async ({
 
     bookingId = report.bookingId;
     idempotencyKey = `complaint-manual-refund:${report._id}`;
+    if (refund && DEAD_REFUND_STATUSES.includes(refund.status)) {
+      // A rejected/abandoned refund is final; start a new one for this complaint.
+      idempotencyKey += `:after:${refund._id}`;
+      await Report.updateOne({ _id: report._id, refundId: refund._id }, { $set: { refundId: null } });
+      report.refundId = null;
+      refund = await Refund.findOne({ idempotencyKey });
+    }
     reason = note || report.category || "Complaint resolved in customer favor";
     resolvedFaultParty = normalizeFaultParty(faultParty || report.faultParty || report.againstType);
   } else {
@@ -214,7 +226,9 @@ export const recordManualRefund = async ({
         `Cancellation refund must be ₹${paiseToRupees(expectedPaise)}`
       );
     }
-    if (!refund && !["manual_refund_required", "manual_review", "failed", "unretryable"].includes(
+    const deadRefund = refund && DEAD_REFUND_STATUSES.includes(refund.status) ? refund : null;
+    if (deadRefund) refund = null;
+    if (!refund && !deadRefund && !["manual_refund_required", "manual_review", "failed", "unretryable"].includes(
       String(booking.cancellationRefundStatus || "")
     )) {
       throw RefundError(
@@ -225,6 +239,7 @@ export const recordManualRefund = async ({
     }
 
     idempotencyKey = `cancellation-manual-refund:${booking._id}`;
+    if (deadRefund) idempotencyKey += `:after:${deadRefund._id}`;
     reason = note || booking.cancelReason || "Cancellation refund";
     resolvedFaultParty = "platform";
   }
@@ -241,6 +256,20 @@ export const recordManualRefund = async ({
     );
   }
 
+  // Check the transfer details before anything is approved or deducted, so a
+  // typo cannot leave a half-finished refund behind.
+  parseManualTransferDate(transferDate, new Date());
+  const [customerUtrClash, withdrawalUtrClash] = await Promise.all([
+    CustomerRefundPayout.findOne({
+      utr: cleanUtr,
+      ...(refund ? { refundId: { $ne: refund._id } } : {}),
+    }).select("_id").lean(),
+    WithdrawalRequest.findOne({ utr: cleanUtr }).select("_id").lean(),
+  ]);
+  if (customerUtrClash || withdrawalUtrClash) {
+    throw RefundError("UTR_ALREADY_RECORDED", 409, "This UTR is already recorded on another payout");
+  }
+
   const payment = await latestSuccessfulPayment(bookingId);
   if (!payment) {
     throw RefundError("PAYMENT_NOT_CAPTURED", 409, "No captured payment found for this booking");
@@ -248,7 +277,9 @@ export const recordManualRefund = async ({
 
   const capturedPaise = toPaise(payment.capturedAmountPaise ?? payment.totalAmountPaise);
   const alreadyRefundedPaise = toPaise(payment.amountRefundedPaise || 0);
-  const refundablePaise = Math.max(0, capturedPaise - alreadyRefundedPaise);
+  // An approved refund has already reserved its own amount; don't count it twice.
+  const ownReservedPaise = refund && refundReservationIsHeld(refund) ? toPaise(refund.netRefundPaise) : 0;
+  const refundablePaise = Math.max(0, capturedPaise - alreadyRefundedPaise + ownReservedPaise);
   const requestedPaise =
     refundMode === "cancellation"
       ? toPaise(booking.cancellationRefundAmountPaise || 0)

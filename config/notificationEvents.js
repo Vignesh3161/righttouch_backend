@@ -338,7 +338,7 @@ export const NOTIFICATION_EVENTS = {
     category: "complaint",
     dndAllowed: false,
     socketEvent: SOCKET_EVENTS.COMPLAINT_REJECTED,
-    recipientTypes: ["customer"],
+    recipientTypes: ["customer", "technician"],
   },
   COMPLAINT_RESOLVED_IN_FAVOUR: {
     defaultChannels: ["socket", "push"],
