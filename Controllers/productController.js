@@ -402,7 +402,7 @@ export const getProduct = async (req, res) => {
 
     const products = await Product.find(query)
       .select(
-        "productName productType description categoryId productImages isActive pricingModel estimatedPriceFrom estimatedPriceTo productGst usageType siteInspectionRequired createdAt faqs"
+        "productName productType description categoryId productImages isActive pricingModel estimatedPriceFrom estimatedPriceTo productGst usageType siteInspectionRequired ratingSummary createdAt faqs"
       )
       .populate("categoryId", "category categoryType description")
       .sort(query.$text ? { score: { $meta: "textScore" } } : { createdAt: -1 })

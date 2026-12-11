@@ -15,7 +15,6 @@ import {
   verifyRazorpaySignature,
   verifyWebhookSignature,
 } from "../Utils/razorpay.js";
-import { dummyPaymentsActive, DUMMY_PAYMENT_PREFIX } from "../Utils/dummyPayments.js";
 import { toPaise, rupeesToPaise } from "../Utils/money.js";
 import { coerceTipAmountPaise } from "../Utils/tip.js";
 import { buildPriceBreakdownFromSnapshot } from "../Utils/priceBreakdown.js";
@@ -718,43 +717,6 @@ export const createPaymentOrder = async (req, res) => {
       return fail(res, 400, "Payable amount must be zero or at least ₹1 after rewards", {
         payablePaise,
         grossTotalPaise: toPaise(payment.grossTotalAmountPaise || snapshotTotalPaise),
-      });
-    }
-
-    // Staging test mode: settle now, as if Razorpay had captured it. `free`
-    // tells the apps to skip the Razorpay screen.
-    if (dummyPaymentsActive(req)) {
-      const result = await markPaymentSucceeded(payment._id, {
-        providerPaymentId: `${DUMMY_PAYMENT_PREFIX}${payment._id}`,
-        providerAmountPaise: payablePaise,
-        source: "dummy",
-        reason: "Dummy payment (DUMMY_PAYMENTS_UNTIL) - no money moved",
-      });
-      if (result.manualReview || result.amountMismatch) {
-        return fail(res, 409, "Dummy payment needs manual review", { paymentId: payment._id });
-      }
-      if (!result.alreadyProcessed) await notifyPaymentSucceeded(req, payment);
-      const { priceBreakdown, split } = buildAlignedPaymentBreakdowns({
-        snapshot,
-        payment,
-        snapshotTotalPaise,
-        payablePaise,
-      });
-      return ok(res, 200, "Test payment successful - no money was charged", {
-        free: true,
-        dummy: true,
-        status: "success",
-        tipAmountPaise: toPaise(snapshot.tipAmountPaise),
-        amount: payablePaise,
-        amountInRupees: payablePaise / 100,
-        paymentId: payment._id,
-        reward: {
-          coinsRedeemed: payment.rewardCoinsRedeemed || 0,
-          discountPaise: payment.rewardDiscountPaise || 0,
-          redemptionId: payment.rewardRedemptionId || null,
-        },
-        priceBreakdown,
-        split,
       });
     }
 

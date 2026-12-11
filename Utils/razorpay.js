@@ -1,6 +1,5 @@
 import crypto from "node:crypto";
 import https from "node:https";
-import { DUMMY_PAYMENT_PREFIX, DUMMY_REFUND_PREFIX } from "./dummyPayments.js";
 
 /**
  * 💳 RAZORPAY CLIENT — single source of truth for Razorpay (non-X) calls.
@@ -120,10 +119,6 @@ export const createRazorpayRefund = async ({
   receipt,
   idempotencyKey,
 }) => {
-  // A dummy payment never took money, so its refund must not reach Razorpay.
-  if (String(paymentId).startsWith(DUMMY_PAYMENT_PREFIX)) {
-    return { id: `${DUMMY_REFUND_PREFIX}${receipt || crypto.randomUUID()}`, status: "processed", amount: amountInPaisa };
-  }
   const headers = {};
   if (idempotencyKey) headers["X-Razorpay-Idempotency"] = idempotencyKey;
   return razorpayRequest({
@@ -139,12 +134,10 @@ export const createRazorpayRefund = async ({
 };
 
 export const fetchRazorpayRefund = async (refundId) =>
-  String(refundId).startsWith(DUMMY_REFUND_PREFIX)
-    ? { id: refundId, status: "processed" }
-    : razorpayRequest({
-        method: "GET",
-        path: `/v1/refunds/${refundId}`,
-      });
+  razorpayRequest({
+    method: "GET",
+    path: `/v1/refunds/${refundId}`,
+  });
 
 /* ================= SIGNATURE VERIFICATION ================= */
 
