@@ -205,7 +205,7 @@ export const fireBookingCompletedSideEffects = async (booking, technicianProfile
     try {
       const technicianForEvent = targetTechId
         ? await TechnicianProfile.findById(targetTechId)
-            .select("userId profileImage ratingSummary")
+            .select("userId profileImage rating")
             .populate({ path: "userId", select: "fname lname mobileNumber" })
             .lean()
         : null;
@@ -1553,7 +1553,7 @@ export const getCustomerBookings = async (req, res) => {
       .populate("serviceId", "serviceName serviceType serviceCost serviceDiscountPercentage discountedPrice sellingPricePaise serviceImages description")
       .populate({
         path: "technicianId",
-        select: "userId profileImage workStatus ratingSummary",
+        select: "userId profileImage workStatus rating",
         populate: {
           path: "userId",
           select: "fname lname mobileNumber"
@@ -2410,7 +2410,7 @@ export const updateBookingStatus = async (req, res) => {
     // booking detail screen updates without a manual refresh.
     try {
       const technicianForEvent = await TechnicianProfile.findById(technicianProfileId)
-        .select("userId profileImage ratingSummary")
+        .select("userId profileImage rating")
         .populate({ path: "userId", select: "fname lname mobileNumber" })
         .lean();
       emitBookingStatusToCustomer({
@@ -4490,7 +4490,7 @@ export const getCustomerBookingById = async (req, res) => {
       .populate("serviceId", "serviceName serviceType description serviceCost serviceDiscountPercentage discountedPrice sellingPricePaise serviceImages")
       .populate({
         path: "technicianId",
-        select: "userId profileImage workStatus ratingSummary",
+        select: "userId profileImage workStatus rating",
         populate: { path: "userId", select: "fname lname mobileNumber" },
       })
       .populate("addressId");
@@ -4532,7 +4532,7 @@ export const getCustomerBookingTracking = async (req, res) => {
       )
       .populate({
         path: "technicianId",
-        select: "userId profileImage workStatus ratingSummary location locationUpdatedAt",
+        select: "userId profileImage workStatus rating location locationUpdatedAt",
         populate: { path: "userId", select: "fname lname mobileNumber" },
       })
       .lean();
@@ -4587,10 +4587,8 @@ export const getCustomerBookingTracking = async (req, res) => {
               name: [user.fname, user.lname].filter(Boolean).join(" ").trim() || "Your technician",
               phone: user.mobileNumber || null,
               image: technician.profileImage || null,
-              rating:
-                technician.ratingSummary?.average ??
-                technician.ratingSummary?.avg ??
-                null,
+              rating: technician.rating?.avg ?? null,
+              ratingCount: technician.rating?.count ?? 0,
             }
           : null,
         location,

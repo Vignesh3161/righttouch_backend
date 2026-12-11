@@ -393,7 +393,8 @@ export const claimScheduledPoolBooking = async ({
     .lean();
   if (!candidate) throw httpError(404, "Booking not found", "BOOKING_NOT_FOUND");
   assertPoolClaimWindow(candidate, now);
-  await assertNoActiveImmediateJob(technicianProfileId);
+  // Allowed during a current job: ensureQueueFeasible below rejects the claim
+  // when that job would make the technician late.
 
   const technician = await TechnicianProfile.findById(technicianProfileId)
     .select("userId location locationUpdatedAt serviceBaseLocation availability notificationPreferences skills serviceRadiusKm enabledDistrictIds allowedCityIds enabledCityZoneIds workStatus profileComplete trainingCompleted")

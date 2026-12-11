@@ -497,10 +497,6 @@ export const broadcastPendingJobsToTechnician = async (technicianProfileId, io, 
       ],
     }).select("_id status bookingType");
 
-    if (activeJob) {
-      return { success: false, message: "Technician has an active job" };
-    }
-
     const technicianKyc = await TechnicianKyc.findOne({ technicianId: technicianProfileId })
       .select("verificationStatus bankVerified bankVerificationStatus kycVerified")
       .lean();
@@ -583,6 +579,11 @@ export const broadcastPendingJobsToTechnician = async (technicianProfileId, io, 
 
     if (allowedZoneIds.length > 0) {
       bookingQuery.cityZoneId = { $in: allowedZoneIds };
+    }
+
+    // During a job only scheduled work may be offered.
+    if (activeJob) {
+      bookingQuery.bookingType = "schedule";
     }
 
     if (createdAfter) {

@@ -23,7 +23,7 @@ import {
 export const fetchTechnicianJobsInternal = async (technicianProfileId) => {
     const techId = new mongoose.Types.ObjectId(technicianProfileId);
 
-    // 1. Busy check: only current work and accepted instant jobs hide the feed.
+    // 1. Busy check: current work and accepted instant jobs hide instant offers.
     const activeJob = await ServiceBooking.findOne({
         technicianId: techId,
         $or: [
@@ -31,8 +31,6 @@ export const fetchTechnicianJobsInternal = async (technicianProfileId) => {
             { status: { $in: ["accepted", "ACCEPTED"] }, bookingType: "instant" },
         ],
     }).select("_id status bookingType");
-
-    if (activeJob) return [];
 
     // 2. Fetch current technician profile and state
     const technician = await TechnicianProfile.findById(technicianProfileId)
@@ -137,6 +135,11 @@ export const fetchTechnicianJobsInternal = async (technicianProfileId) => {
     for (const booking of bookings) {
         const bookingIdStr = String(booking._id);
         const isBackupOffer = backupBookingIds.has(bookingIdStr);
+
+        // Backup offers start now, like instant ones.
+        if (activeJob && (isBackupOffer || booking.bookingType !== "schedule")) {
+            continue;
+        }
 
         if (booking.bookingType === "schedule" &&
             technician.notificationPreferences?.scheduledOffersEnabled === false) {

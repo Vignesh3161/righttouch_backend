@@ -90,11 +90,8 @@ const buildTechnicianSummary = (technician) => {
     name: name || "Your technician",
     phone: technician.phone || user.mobileNumber || null,
     image: technician.profileImage || technician.image || null,
-    rating:
-      technician.rating ??
-      technician.ratingSummary?.average ??
-      technician.ratingSummary?.avg ??
-      null,
+    rating: technician.rating?.avg ?? null,
+    ratingCount: technician.rating?.count ?? 0,
   };
 };
 

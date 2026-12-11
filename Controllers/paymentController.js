@@ -17,6 +17,7 @@ import {
 } from "../Utils/razorpay.js";
 import { dummyPaymentsActive, DUMMY_PAYMENT_PREFIX } from "../Utils/dummyPayments.js";
 import { toPaise, rupeesToPaise } from "../Utils/money.js";
+import { coerceTipAmountPaise } from "../Utils/tip.js";
 import { buildPriceBreakdownFromSnapshot } from "../Utils/priceBreakdown.js";
 import { normalizeBookingStatus } from "../Utils/bookingStatus.js";
 import { isServicePaymentEligible } from "../Utils/servicePaymentEligibility.js";
@@ -497,6 +498,43 @@ export const createPaymentOrder = async (req, res) => {
       }
     }
 
+    // 💝 The customer may set the tip right up to payment. It goes 100% to the
+    // technician, so only the tip, total and technician amounts move.
+    const tip = coerceTipAmountPaise(req.body || {});
+    if (!tip.ok) return fail(res, 400, tip.error, { code: "INVALID_TIP" });
+    const currentTipPaise = toPaise(snapshot.tipAmountPaise);
+    if (itemType === "service" && tip.provided && tip.tipAmountPaise !== currentTipPaise) {
+      if (existingPayment?.providerPaymentId || existingPayment?.capturedAmountPaise != null) {
+        return fail(res, 409, "Payment is already in progress, the tip cannot change", { code: "TIP_LOCKED" });
+      }
+      const delta = tip.tipAmountPaise - currentTipPaise;
+      const money = {
+        "financialSnapshot.tipAmountPaise": tip.tipAmountPaise,
+        "financialSnapshot.totalAmountPaise": toPaise(snapshot.totalAmountPaise) + delta,
+        "financialSnapshot.technicianAmountPaise": toPaise(snapshot.technicianAmountPaise) + delta,
+        tipAmount: tip.tipAmountPaise / 100,
+        technicianAmount: (toPaise(snapshot.technicianAmountPaise) + delta) / 100,
+      };
+      // Only the exclusive-GST model fills this in.
+      if (toPaise(snapshot.technicianNetPocketPaise) > 0) {
+        money["financialSnapshot.technicianNetPocketPaise"] = toPaise(snapshot.technicianNetPocketPaise) + delta;
+      }
+      booking = await ServiceBooking.findOneAndUpdate(
+        {
+          _id: booking._id,
+          paymentStatus: { $ne: "paid" },
+          "financialSnapshot.totalAmountPaise": snapshot.totalAmountPaise,
+          "financialSnapshot.tipAmountPaise": currentTipPaise || { $in: [0, null] },
+        },
+        { $set: money },
+        { returnDocument: "after" }
+      );
+      if (!booking) {
+        return fail(res, 409, "The bill changed, please try again", { code: "TIP_CONFLICT" });
+      }
+      snapshot = booking.financialSnapshot;
+    }
+
     const snapshotTotalPaise = toPaise(snapshot.totalAmountPaise);
 
     // ── FREE BOOKING — snapshot total is ₹0: no provider money movement. ──
@@ -706,6 +744,7 @@ export const createPaymentOrder = async (req, res) => {
         free: true,
         dummy: true,
         status: "success",
+        tipAmountPaise: toPaise(snapshot.tipAmountPaise),
         amount: payablePaise,
         amountInRupees: payablePaise / 100,
         paymentId: payment._id,
@@ -760,6 +799,7 @@ export const createPaymentOrder = async (req, res) => {
       id: payment.providerOrderId,
       amount: payablePaise,
       amountInRupees: payablePaise / 100,
+      tipAmountPaise: toPaise(snapshot.tipAmountPaise),
       currency: payment.currency || "INR",
       paymentId: payment._id,
       reward: {

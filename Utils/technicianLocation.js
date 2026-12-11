@@ -241,7 +241,7 @@ export const handleLocationUpdate = async (
                     lastCustomerEmitByBooking.set(bookingKey, nowMs);
 
                     const techForEvent = await TechnicianProfile.findById(technicianProfileId)
-                        .select("userId profileImage ratingSummary")
+                        .select("userId profileImage rating")
                         .populate({ path: "userId", select: "fname lname mobileNumber" })
                         .lean();
 

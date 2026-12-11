@@ -39,29 +39,8 @@ export const getMyJobs = async (req, res) => {
       });
     }
 
-    // 2. Check for Active Jobs
-    // We only block the feed if:
-    // a) The technician is currently on a job (on_the_way, reached, in_progress)
-    // b) The technician has an instant job in ACCEPTED status (must start travel soon)
-    const activeJob = await ServiceBooking.findOne({
-      technicianId: technicianProfileId,
-      $or: [
-        { status: { $in: ["on_the_way", "reached", "in_progress"] } },
-        { status: { $in: ["accepted", "ACCEPTED"] }, bookingType: "instant" }
-      ]
-    }).select("_id status bookingType");
-
-    if (activeJob) {
-      const statusMsg = activeJob.status === "ACCEPTED" || activeJob.status === "accepted" 
-        ? "Please start travel for your current job" 
-        : `You are currently on a job (${activeJob.status})`;
-
-      return res.status(200).json({
-        success: true,
-        message: `${statusMsg}. Your live feed is temporarily hidden to help you focus on the current task.`,
-        result: [],
-      });
-    }
+    // 2. While the technician is on a job, fetchTechnicianJobsInternal hides
+    // instant offers and keeps scheduled ones.
 
     // 3. Check Activation Status (KYC, Training, etc.)
     const activation = await checkTechnicianActivation(technicianProfileId);
@@ -315,7 +294,13 @@ export const respondToJob = async (req, res) => {
       ],
     }).select("_id status bookingType");
 
-    if (activeJob) {
+    // A scheduled job is for later, so it may be accepted during a job; the
+    // checks below reject it when the times clash. A backup offer (booking
+    // already has a technician) starts now and stays blocked.
+    const offered = activeJob
+      ? await ServiceBooking.findById(id).select("bookingType technicianId").lean()
+      : null;
+    if (activeJob && (offered?.bookingType !== "schedule" || offered.technicianId)) {
       const statusMsg =
         activeJob.status === "ACCEPTED" || activeJob.status === "accepted"
           ? "start travel for your current job"

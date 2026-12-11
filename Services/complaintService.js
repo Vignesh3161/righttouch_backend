@@ -76,6 +76,8 @@ const cycleOf = (report) => (report.reopenCount ? `:r${report.reopenCount}` : ""
 
 const pickName = (u) => (u ? [u.fname, u.lname].filter(Boolean).join(" ").trim() || null : null);
 
+const CUSTOMER_REPLY_PREFIX = "Customer replied: ";
+
 /** The only complaint fields a customer may see (never staff notes, technician wallet/bank/KYC). */
 export const toCustomerReport = (r) => {
   if (!r) return r;
@@ -92,6 +94,10 @@ export const toCustomerReport = (r) => {
     complaint: o.complaint,
     image: o.image || null,
     customerEvidence: o.customerEvidence || [],
+    // The customer's own words only, never staff notes.
+    customerReplies: (o.internalNotes || [])
+      .filter((n) => n.addedByRole === "Customer" && n.note?.startsWith(CUSTOMER_REPLY_PREFIX))
+      .map((n) => n.note.slice(CUSTOMER_REPLY_PREFIX.length)),
     status: o.status,
     subStatus: o.subStatus,
     infoRequest: o.subStatus === "awaiting_info" ? o.infoRequest || null : null,
@@ -1460,7 +1466,7 @@ export const addCustomerEvidenceInternal = async ({ customerId, reportId, images
   report.customerEvidence = Array.from(new Set([...(report.customerEvidence || []), ...(images || []).filter(Boolean)]));
   if (reply) {
     report.internalNotes.push({
-      note: `Customer replied: ${reply}`,
+      note: `${CUSTOMER_REPLY_PREFIX}${reply}`,
       addedBy: customerId,
       addedByRole: "Customer",
       createdAt: new Date(),
