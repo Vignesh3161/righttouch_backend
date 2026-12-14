@@ -340,6 +340,14 @@ export const NOTIFICATION_EVENTS = {
     socketEvent: SOCKET_EVENTS.COMPLAINT_REJECTED,
     recipientTypes: ["customer", "technician"],
   },
+  KYC_STATUS_UPDATED: {
+    defaultChannels: ["socket", "push"],
+    priority: "high",
+    category: "account",
+    dndAllowed: false,
+    socketEvent: SOCKET_EVENTS.KYC_STATUS_UPDATED,
+    recipientTypes: ["technician"],
+  },
   COMPLAINT_RESOLVED_IN_FAVOUR: {
     defaultChannels: ["socket", "push"],
     priority: "high",

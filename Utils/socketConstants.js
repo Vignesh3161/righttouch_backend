@@ -110,6 +110,7 @@ export const SOCKET_EVENTS = {
     CLAWBACK_TO_DUES: "clawback:to_dues",
     HOLD_RELEASED: "hold:released",
     COMPLAINT_RESOLVED_IN_FAVOUR: "complaint:resolved_in_favour",
+    KYC_STATUS_UPDATED: "technician:kyc_status_updated",
     COMPLAINT_STATUS_UPDATED: "complaint:status_updated",
     PENALTY_STATE: "penalty:state",
     PENALTY_APPLIED: "penalty:applied",

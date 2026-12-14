@@ -2083,6 +2083,7 @@ export const updateTechnicianStatus = async (req, res) => {
     await assertTechnicianInAdminDistrict(req, technician);
 
     let coverage = null;
+    const previousWorkStatus = technician.workStatus;
 
     if (workStatus !== undefined) {
       if (!TECHNICIAN_STATUSES.includes(workStatus)) {
@@ -2124,6 +2125,19 @@ export const updateTechnicianStatus = async (req, res) => {
     }
 
     await technician.save();
+
+    if (workStatus !== undefined && workStatus !== previousWorkStatus) {
+      await writeAuditLog({
+        actor: req.user?.userId || null,
+        actorRole: req.user?.role || null,
+        action: "TECHNICIAN_WORK_STATUS_CHANGED",
+        targetType: "Technician",
+        targetId: technician._id,
+        before: { workStatus: previousWorkStatus },
+        after: { workStatus: technician.workStatus },
+        reason: typeof req.body?.reason === "string" ? req.body.reason.slice(0, 500) : null,
+      }).catch((auditErr) => console.error("Work status audit failed:", auditErr.message));
+    }
 
     if (
       workStatus === "suspended" ||

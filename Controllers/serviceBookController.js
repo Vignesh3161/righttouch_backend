@@ -4277,6 +4277,12 @@ export const getOwnerAllBookings = async (req, res) => {
       if (mongoose.Types.ObjectId.isValid(s)) {
         orClauses.push({ _id: new mongoose.Types.ObjectId(s) });
       }
+      // The admin shows bookings as "#" + the last 6 hex characters of the id
+      // (e.g. #8F2EDF). Match that short code against the end of the id.
+      const shortId = s.replace(/^#/, "");
+      if (/^[0-9a-f]{4,23}$/i.test(shortId)) {
+        orClauses.push({ $expr: { $regexMatch: { input: { $toString: "$_id" }, regex: `${shortId}$`, options: "i" } } });
+      }
       if (matchedUsers.length > 0) {
         orClauses.push({ customerId: { $in: matchedUsers.map((u) => u._id) } });
       }

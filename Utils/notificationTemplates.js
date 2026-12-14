@@ -226,6 +226,12 @@ const TEMPLATES = {
       body: resolutionNote || "Your complaint was reviewed and closed.",
     }),
   },
+  KYC_STATUS_UPDATED: {
+    en: ({ status, rejectionReason } = {}) =>
+      status === "approved"
+        ? { title: "KYC approved ✅", body: "Your identity documents are verified. Complete the remaining steps to start taking jobs." }
+        : { title: "KYC needs attention", body: rejectionReason ? `Your KYC was rejected: ${rejectionReason}` : "Your KYC was rejected. Please re-upload your documents." },
+  },
   COMPLAINT_RESOLVED_IN_FAVOUR: {
     en: ({ resolutionNote } = {}) => ({
       title: "Complaint Resolved ✅",

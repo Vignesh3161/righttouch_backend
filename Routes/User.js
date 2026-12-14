@@ -1,4 +1,5 @@
 import express from "express";
+import { setCustomerStatus } from "../Controllers/adminCustomerStatusController.js";
 import { upload } from "../Utils/bunnyUpload.js";
 import rateLimit from 'express-rate-limit';
 import { enumerationLimiter } from "../Middleware/enumerationLimiter.js";
@@ -275,6 +276,7 @@ router.get("/me", Auth, getMyProfile);
 router.post("/complete-profile", Auth, completeProfile);
 router.put("/me", Auth, updateMyProfile);
 // 🔒 Admin/Owner only — user PII & account management
+router.put("/users/customer/:id/status", Auth, authorizeRoles("Owner"), setCustomerStatus);
 router.get("/users/:role/:id", Auth, authorizeRoles("Admin", "Owner"), requireScreenPermission("users", "view"), getUserById);
 router.get("/users/:role", Auth, authorizeRoles("Admin", "Owner"), requireScreenPermission("users", "view"), getAllUsers);
 router.delete("/users/:id", Auth, authorizeRoles("Owner"), deleteUserById);

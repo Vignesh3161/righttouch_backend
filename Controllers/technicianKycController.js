@@ -12,6 +12,7 @@ import { getTechnicianJobEligibility } from "../Utils/technicianEligibility.js";
 import { getSignedKycUrl } from "../Utils/bunnyUpload.js";
 import { maskAadhaar, maskPan, maskAccount, maskUpi, maskIfsc, hashAccountNumber, fingerprintBankDetails } from "../Utils/kycPrivacy.js";
 import { writeAuditLog } from "../Utils/audit.js";
+import { notify } from "../Services/notificationService.js";
 import {
   getDekForKycDoc,
   getOrCreateDekForKycDoc,
@@ -1103,6 +1104,17 @@ export const verifyTechnicianKyc = async (req, res) => {
       action: status === "approved" ? "kyc_approved" : "kyc_rejected",
       extra: { rejectionReason: status === "approved" ? null : rejectionReason || null },
     }).catch(() => {});
+    // Persistent notification + push, so a technician with the app closed
+    // still learns the KYC outcome (the socket events above need the app open).
+    await notify({
+      eventType: "KYC_STATUS_UPDATED",
+      recipientId: technicianId,
+      recipientType: "technician",
+      data: { status, rejectionReason: status === "rejected" ? rejectionReason || null : null },
+      source: { type: "technician_kyc", id: String(kyc._id) },
+      correlationId: String(kyc._id),
+      idempotencyKey: `kyc:${kyc._id}:${status}:${Date.now()}`,
+    }).catch((notifyErr) => console.error("KYC notification failed:", notifyErr.message));
     if (status !== "approved") {
       await emitTechnicianForcedOffline({
         technicianId,
