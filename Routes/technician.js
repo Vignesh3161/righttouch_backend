@@ -258,6 +258,8 @@ router.get("/technician/kyc", Auth, authorizeRoles("Admin", "Owner"), requireScr
 
 // 🔏 Full unmasked PII — audited access, Owner/Admin only. Define BEFORE
 // the generic /:technicianId route (explicit match wins by order).
+// Must stay above "/kyc/:technicianId": otherwise "bank-change-requests" is read as a technician id (400).
+router.get("/kyc/bank-change-requests", Auth, authorizeRoles("Admin", "Owner"), requireScreenPermission("technicians", "verify_kyc"), listBankChangeRequests);
 router.get("/kyc/:technicianId/full", Auth, authorizeRoles("Admin", "Owner"), requireScreenPermission("technicians", "view"), getTechnicianKycFull);
 router.get("/technician/kyc/:technicianId/full", Auth, authorizeRoles("Admin", "Owner"), requireScreenPermission("technicians", "view"), getTechnicianKycFull);
 
@@ -283,7 +285,6 @@ router.put("/technician/kyc/verify", Auth, authorizeRoles("Admin", "Owner"), req
 router.put("/kyc/bank/verify", Auth, authorizeRoles("Owner"), requireScreenPermission("technicians", "verify_kyc"), kycAdminLimiter, verifyBankDetails);
 router.put("/technician/kyc/bank/verify", Auth, authorizeRoles("Owner"), requireScreenPermission("technicians", "verify_kyc"), kycAdminLimiter, verifyBankDetails);
 // P17 #10: bank change requests (technician edits verified details).
-router.get("/kyc/bank-change-requests", Auth, authorizeRoles("Admin", "Owner"), requireScreenPermission("technicians", "verify_kyc"), listBankChangeRequests);
 router.put("/kyc/bank-change-requests/:technicianId/review", Auth, authorizeRoles("Owner"), requireScreenPermission("technicians", "verify_kyc"), kycAdminLimiter, reviewBankChangeRequest);
 
 router.delete("/deletekyc/:technicianId", Auth, authorizeRoles("Owner"), deleteTechnicianKyc);
