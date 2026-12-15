@@ -6,6 +6,7 @@ import WithdrawalRequest from "../Schemas/WithdrawalRequest.js";
 import Refund from "../Schemas/Refund.js";
 import TechnicianSkillRequest from "../Schemas/TechnicianSkillRequest.js";
 import Rating from "../Schemas/Rating.js";
+import OperationalCity from "../Schemas/OperationalCity.js";
 import { ok, fail } from "../Utils/apiResponse.js";
 import {
   buildTechnicianDistrictFilter,
@@ -17,6 +18,43 @@ import { buildRefundDistrictScopeFilter } from "../Utils/refundScope.js";
 const IST_OFFSET_MS = 330 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const ALLOWED_RANGES = new Set(["today", "7d", "30d"]);
+const ALLOWED_INSIGHTS_RANGES = new Set(["7d", "30d", "90d"]);
+
+const resolveIstStartOfTodayMs = (now = new Date()) => {
+  const istNow = new Date(now.getTime() + IST_OFFSET_MS);
+  return (
+    Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), istNow.getUTCDate(), 0, 0, 0, 0) -
+    IST_OFFSET_MS
+  );
+};
+
+/**
+ * Pure date-window resolver for `?range=7d|30d|90d` in IST (UTC+05:30).
+ * Returns `{ range, start, end }`. Throws 400 on unknown range.
+ */
+export const getInsightsRangeBounds = (rawRange = "7d", now = new Date()) => {
+  const normalized =
+    rawRange === undefined || rawRange === null || String(rawRange).trim() === ""
+      ? "7d"
+      : String(rawRange).trim().toLowerCase();
+
+  if (!ALLOWED_INSIGHTS_RANGES.has(normalized)) {
+    const err = new Error("Invalid range; expected 7d, 30d, or 90d");
+    err.statusCode = 400;
+    err.code = "INVALID_RANGE";
+    throw err;
+  }
+
+  const startOfTodayMs = resolveIstStartOfTodayMs(now);
+  const daysBack = normalized === "90d" ? 89 : normalized === "30d" ? 29 : 6;
+  const start = new Date(startOfTodayMs - daysBack * DAY_MS);
+
+  return {
+    range: normalized,
+    start,
+    end: now,
+  };
+};
 
 /**
  * Pure date-window resolver for `?range=today|7d|30d` in IST (UTC+05:30).
@@ -296,6 +334,315 @@ export const getAdminOverview = async (req, res) => {
     });
   } catch (err) {
     return fail(res, err.statusCode || 500, err.message || "Failed to load admin overview", {
+      code: err.code,
+    });
+  }
+};
+
+const formatTechnicianRow = (row) => {
+  const fullName = `${row.fname || ""} ${row.lname || ""}`.trim();
+  return {
+    technicianId: row.technicianId,
+    name: fullName || row.username || row.mobileNumber || "Technician",
+    count: row.count || 0,
+  };
+};
+
+const TECHNICIAN_NAME_LOOKUP_STAGES = [
+  {
+    $lookup: {
+      from: "technicianprofiles",
+      localField: "_id",
+      foreignField: "_id",
+      as: "tech",
+    },
+  },
+  { $unwind: { path: "$tech", preserveNullAndEmptyArrays: true } },
+  {
+    $lookup: {
+      from: "users",
+      localField: "tech.userId",
+      foreignField: "_id",
+      as: "user",
+    },
+  },
+  { $unwind: { path: "$user", preserveNullAndEmptyArrays: true } },
+  {
+    $project: {
+      _id: 0,
+      technicianId: "$_id",
+      count: 1,
+      fname: "$user.fname",
+      lname: "$user.lname",
+      username: "$user.username",
+      mobileNumber: "$user.mobileNumber",
+    },
+  },
+];
+
+export const getAdminInsights = async (req, res) => {
+  try {
+    const now = new Date();
+    const { range, start, end } = getInsightsRangeBounds(req.query?.range, now);
+
+    const scopedDistrictIds = resolveScopedDistrictIds(req);
+    const bookingScope = scopedDistrictIds ? { districtId: { $in: scopedDistrictIds } } : {};
+
+    const [complaintScope, scopedRatingBookingIds, districts] = await Promise.all([
+      buildComplaintDistrictScopeFilter(scopedDistrictIds),
+      scopedDistrictIds
+        ? ServiceBooking.find({ districtId: { $in: scopedDistrictIds } }).distinct("_id")
+        : Promise.resolve(null),
+      OperationalCity.find(scopedDistrictIds ? { _id: { $in: scopedDistrictIds } } : {})
+        .select("_id name city")
+        .lean(),
+    ]);
+
+    const [
+      customerRetentionAgg,
+      topComplaintCategoriesAgg,
+      ratingDistAgg,
+      techComplaintsAgg,
+      techCancellationsAgg,
+      bookingsByDistrictAgg,
+      complaintsByDistrictAgg,
+    ] = await Promise.all([
+      // 1. New vs returning customers over range
+      ServiceBooking.aggregate([
+        {
+          $match: {
+            isArchived: { $ne: true },
+            createdAt: { $gte: start, $lte: end },
+            customerId: { $ne: null },
+            ...bookingScope,
+          },
+        },
+        { $group: { _id: "$customerId" } },
+        {
+          $lookup: {
+            from: "servicebookings",
+            let: { cid: "$_id" },
+            pipeline: [
+              {
+                $match: {
+                  $expr: {
+                    $and: [
+                      { $eq: ["$customerId", "$$cid"] },
+                      { $lt: ["$createdAt", start] },
+                      { $ne: ["$isArchived", true] },
+                    ],
+                  },
+                },
+              },
+              { $limit: 1 },
+              { $project: { _id: 1 } },
+            ],
+            as: "prior",
+          },
+        },
+        {
+          $group: {
+            _id: null,
+            newCustomers: {
+              $sum: { $cond: [{ $eq: [{ $size: "$prior" }, 0] }, 1, 0] },
+            },
+            returningCustomers: {
+              $sum: { $cond: [{ $gt: [{ $size: "$prior" }, 0] }, 1, 0] },
+            },
+          },
+        },
+      ]),
+      // 2. Top complaint categories
+      Report.aggregate([
+        {
+          $match: {
+            createdAt: { $gte: start, $lte: end },
+            ...(complaintScope || {}),
+          },
+        },
+        {
+          $group: {
+            _id: { $ifNull: ["$category", "other"] },
+            count: { $sum: 1 },
+          },
+        },
+        { $sort: { count: -1, _id: 1 } },
+        { $limit: 10 },
+        { $project: { _id: 0, category: "$_id", count: 1 } },
+      ]),
+      // 3. Rating distribution (1..5)
+      Rating.aggregate([
+        {
+          $match: {
+            createdAt: { $gte: start, $lte: end },
+            ...(scopedRatingBookingIds ? { bookingId: { $in: scopedRatingBookingIds } } : {}),
+          },
+        },
+        {
+          $group: {
+            _id: "$rates",
+            count: { $sum: 1 },
+          },
+        },
+      ]),
+      // 4. Technicians with most complaints (top 10)
+      Report.aggregate([
+        {
+          $match: {
+            createdAt: { $gte: start, $lte: end },
+            technicianId: { $ne: null },
+            ...(complaintScope || {}),
+          },
+        },
+        { $group: { _id: "$technicianId", count: { $sum: 1 } } },
+        { $sort: { count: -1 } },
+        { $limit: 10 },
+        ...TECHNICIAN_NAME_LOOKUP_STAGES,
+      ]),
+      // 5. Technicians with most cancellations (top 10)
+      ServiceBooking.aggregate([
+        {
+          $match: {
+            isArchived: { $ne: true },
+            createdAt: { $gte: start, $lte: end },
+            status: { $in: ["cancelled", "canceled"] },
+            technicianId: { $ne: null },
+            ...bookingScope,
+          },
+        },
+        { $group: { _id: "$technicianId", count: { $sum: 1 } } },
+        { $sort: { count: -1 } },
+        { $limit: 10 },
+        ...TECHNICIAN_NAME_LOOKUP_STAGES,
+      ]),
+      // 6a. Bookings & cancellations per district
+      ServiceBooking.aggregate([
+        {
+          $match: {
+            isArchived: { $ne: true },
+            createdAt: { $gte: start, $lte: end },
+            districtId: { $ne: null },
+            ...bookingScope,
+          },
+        },
+        {
+          $group: {
+            _id: "$districtId",
+            bookings: { $sum: 1 },
+            cancellations: {
+              $sum: { $cond: [{ $in: ["$status", ["cancelled", "canceled"]] }, 1, 0] },
+            },
+          },
+        },
+      ]),
+      // 6b. Complaints per district (resolved through booking districtId)
+      Report.aggregate([
+        {
+          $match: {
+            createdAt: { $gte: start, $lte: end },
+            ...(complaintScope || {}),
+          },
+        },
+        {
+          $lookup: {
+            from: "servicebookings",
+            localField: "bookingId",
+            foreignField: "_id",
+            as: "sb",
+          },
+        },
+        {
+          $lookup: {
+            from: "productbookings",
+            localField: "bookingId",
+            foreignField: "_id",
+            as: "pb",
+          },
+        },
+        {
+          $addFields: {
+            resolvedDistrictId: {
+              $ifNull: [
+                { $arrayElemAt: ["$sb.districtId", 0] },
+                { $arrayElemAt: ["$pb.districtId", 0] },
+              ],
+            },
+          },
+        },
+        { $match: { resolvedDistrictId: { $ne: null } } },
+        { $group: { _id: "$resolvedDistrictId", complaints: { $sum: 1 } } },
+      ]),
+    ]);
+
+    const retention = customerRetentionAgg[0] || { newCustomers: 0, returningCustomers: 0 };
+    const newCustomers = retention.newCustomers || 0;
+    const returningCustomers = retention.returningCustomers || 0;
+    const totalCustomers = newCustomers + returningCustomers;
+    const repeatRate =
+      totalCustomers > 0 ? Math.round((returningCustomers / totalCustomers) * 1000) / 10 : 0;
+
+    const ratingDistribution = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+    ratingDistAgg.forEach((row) => {
+      const star = Math.min(5, Math.max(1, Math.round(Number(row._id) || 0)));
+      if (star >= 1 && star <= 5) {
+        ratingDistribution[star] += row.count || 0;
+      }
+    });
+
+    const districtMap = new Map();
+    districts.forEach((d) => {
+      const id = String(d._id);
+      districtMap.set(id, {
+        districtId: id,
+        name: d.name || d.city || id,
+        bookings: 0,
+        complaints: 0,
+        cancellations: 0,
+      });
+    });
+
+    bookingsByDistrictAgg.forEach((row) => {
+      const id = String(row._id);
+      const entry = districtMap.get(id) || {
+        districtId: id,
+        name: id,
+        bookings: 0,
+        complaints: 0,
+        cancellations: 0,
+      };
+      entry.bookings = row.bookings || 0;
+      entry.cancellations = row.cancellations || 0;
+      districtMap.set(id, entry);
+    });
+
+    complaintsByDistrictAgg.forEach((row) => {
+      const id = String(row._id);
+      const entry = districtMap.get(id) || {
+        districtId: id,
+        name: id,
+        bookings: 0,
+        complaints: 0,
+        cancellations: 0,
+      };
+      entry.complaints = row.complaints || 0;
+      districtMap.set(id, entry);
+    });
+
+    const byDistrict = Array.from(districtMap.values()).sort((a, b) => b.bookings - a.bookings);
+
+    return ok(res, 200, "Admin insights", {
+      range,
+      newCustomers,
+      returningCustomers,
+      repeatRate,
+      topComplaintCategories: topComplaintCategoriesAgg,
+      ratingDistribution,
+      techniciansMostComplaints: techComplaintsAgg.map(formatTechnicianRow),
+      techniciansMostCancellations: techCancellationsAgg.map(formatTechnicianRow),
+      byDistrict,
+    });
+  } catch (err) {
+    return fail(res, err.statusCode || 500, err.message || "Failed to load admin insights", {
       code: err.code,
     });
   }
