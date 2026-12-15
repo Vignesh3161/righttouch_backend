@@ -4284,7 +4284,15 @@ export const getOwnerAllBookings = async (req, res) => {
         orClauses.push({ $expr: { $regexMatch: { input: { $toString: "$_id" }, regex: `${shortId}$`, options: "i" } } });
       }
       if (matchedUsers.length > 0) {
-        orClauses.push({ customerId: { $in: matchedUsers.map((u) => u._id) } });
+        const matchedUserIds = matchedUsers.map((u) => u._id);
+        orClauses.push({ customerId: { $in: matchedUserIds } });
+        // The same name/phone may belong to a technician: find their bookings too.
+        const matchedTechs = await TechnicianProfile.find({ userId: { $in: matchedUserIds } })
+          .select("_id")
+          .lean();
+        if (matchedTechs.length > 0) {
+          orClauses.push({ technicianId: { $in: matchedTechs.map((t) => t._id) } });
+        }
       }
       if (matchedServices.length > 0) {
         orClauses.push({ serviceId: { $in: matchedServices.map((svc) => svc._id) } });

@@ -28,6 +28,7 @@ import { transition, REPORT_TRANSITIONS } from "../Utils/stateMachine.js";
 import { assertDistinctActors } from "../Middleware/separationOfDuties.js";
 import { buildComplaintDistrictScopeFilter } from "../Utils/complaintDistrictScope.js";
 import { clampLimit, clampPage, containsRegex } from "../Utils/safeQuery.js";
+import { buildIdClauses, resolveAdminSearchRefs } from "../Utils/adminSearch.js";
 import {
   getPenaltyPolicy,
   resolvePenaltyRule,
@@ -735,7 +736,22 @@ export const adminListComplaintsInternal = async ({
     summaryQuery.assignedAdminId = normalizedAssignedAdminId;
   }
   if (normalizedSeverity) summaryQuery.slaSeverity = normalizedSeverity;
-  if (normalizedSearch) summaryQuery.complaint = containsRegex(normalizedSearch);
+  if (normalizedSearch) {
+    // Staff search with what they see: complaint text, the complaint or
+    // booking short id ("#C-8F2E" / "8F2E"), or the customer's / technician's
+    // name or phone. Kept under $and because the district scope filter below
+    // sets its own $or.
+    const term = normalizedSearch.replace(/^#?C-/i, "");
+    const refs = await resolveAdminSearchRefs(term, { services: false });
+    const or = [
+      { complaint: containsRegex(normalizedSearch) },
+      ...buildIdClauses(term, "_id"),
+      ...buildIdClauses(term, "bookingId"),
+    ];
+    if (refs.userIds.length) or.push({ customerId: { $in: refs.userIds } });
+    if (refs.technicianIds.length) or.push({ technicianId: { $in: refs.technicianIds } });
+    summaryQuery.$and = [...(summaryQuery.$and || []), { $or: or }];
+  }
 
   const scopeFilter = await buildComplaintDistrictScopeFilter(scopedDistrictIds);
   if (scopeFilter) Object.assign(summaryQuery, scopeFilter);

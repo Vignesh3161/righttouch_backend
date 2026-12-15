@@ -23,6 +23,7 @@ import {
   saveDraftPolicy,
   validateCancellationRules,
 } from "../Utils/cancellationPolicy.js";
+import { resolveAdminSearchRefs } from "../Utils/adminSearch.js";
 
 const BOOKING_TYPE_KEYS = new Set(["instant", "schedule", "scheduled"]);
 
@@ -324,14 +325,28 @@ export const listCancellations = async (req, res) => {
           pendingFeeCondition,
           {
             cancellationRefundStatus: {
-              $in: ["manual_refund_required", "manual_review", "failed", "unretryable"],
+              $in: [
+                "manual_refund_required",
+                "manual_review",
+                "failed",
+                "unretryable",
+                "unrefundable_source",
+              ],
             },
           },
         ],
       });
     }
 
-    const search = String(req.query.search || "").trim();
+    // "Refunds" tab: cancellations that have a refund at any stage.
+    const hasRefundFilter = String(req.query.hasRefund || "").toLowerCase();
+    if (["true", "1", "yes"].includes(hasRefundFilter)) {
+      andConditions.push({
+        cancellationRefundStatus: { $nin: [null, "", "not_required"] },
+      });
+    }
+
+    const search = String(req.query.search || "").trim().replace(/^#/, "").slice(0, 100);
     if (search) {
       const escaped = search.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, "\\$&");
       const regex = new RegExp(escaped, "i");
@@ -355,6 +370,10 @@ export const listCancellations = async (req, res) => {
       if (matchingCustomers.length > 0) {
         or.push({ customerId: { $in: matchingCustomers.map((row) => row._id) } });
       }
+      // Service name, and the technician by name/phone, as the list shows them.
+      const refs = await resolveAdminSearchRefs(search);
+      if (refs.serviceIds.length > 0) or.push({ serviceId: { $in: refs.serviceIds } });
+      if (refs.technicianIds.length > 0) or.push({ technicianId: { $in: refs.technicianIds } });
       andConditions.push({ $or: or });
     }
 
