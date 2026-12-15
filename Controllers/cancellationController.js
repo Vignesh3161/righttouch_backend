@@ -24,6 +24,7 @@ import {
   validateCancellationRules,
 } from "../Utils/cancellationPolicy.js";
 import { resolveAdminSearchRefs } from "../Utils/adminSearch.js";
+import { parseObjectIdParam } from "../Utils/safeQuery.js";
 
 const BOOKING_TYPE_KEYS = new Set(["instant", "schedule", "scheduled"]);
 
@@ -95,6 +96,8 @@ const serializeCancellation = (booking) => {
     customerName: customerName || "Customer",
     customerMobile: customer?.mobileNumber || null,
     serviceName: service?.serviceName || "Service",
+    customerId: customer?._id || customer || null,
+    technicianId: booking.technicianId || null,
     districtId: booking.districtId || null,
     scheduledAt: booking.scheduledAt || null,
     createdAt: booking.createdAt || null,
@@ -281,6 +284,12 @@ export const listCancellations = async (req, res) => {
     const query = { status: { $in: ["cancelled", "canceled"] } };
     if (scopedDistrictIds) query.districtId = { $in: scopedDistrictIds };
 
+    const customerId = parseObjectIdParam(req.query.customerId, "customerId");
+    if (customerId) query.customerId = customerId;
+
+    const technicianId = parseObjectIdParam(req.query.technicianId, "technicianId");
+    if (technicianId) query.technicianId = technicianId;
+
     const pendingFeeCondition = {
       $and: [
         { $gt: [{ $ifNull: ["$cancellationFeePaise", 0] }, 0] },
@@ -387,7 +396,7 @@ export const listCancellations = async (req, res) => {
         .skip((page - 1) * limit)
         .limit(limit)
         .select(
-          "bookingType status cancellationStatus cancelledBy cancelledAt cancelReason cancellationFeePaise cancellationFeeStatus cancellationFeeCollectedPaise cancellationRefundAmountPaise cancellationRefundStatus cancellationSettlementAt cancellationAdminNote customerId serviceId districtId scheduledAt createdAt"
+          "bookingType status cancellationStatus cancelledBy cancelledAt cancelReason cancellationFeePaise cancellationFeeStatus cancellationFeeCollectedPaise cancellationRefundAmountPaise cancellationRefundStatus cancellationSettlementAt cancellationAdminNote customerId technicianId serviceId districtId scheduledAt createdAt"
         )
         .populate("customerId", "fname lname mobileNumber")
         .populate("serviceId", "serviceName")

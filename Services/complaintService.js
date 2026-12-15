@@ -27,7 +27,13 @@ import { getIo } from "../Utils/ioAccess.js";
 import { transition, REPORT_TRANSITIONS } from "../Utils/stateMachine.js";
 import { assertDistinctActors } from "../Middleware/separationOfDuties.js";
 import { buildComplaintDistrictScopeFilter } from "../Utils/complaintDistrictScope.js";
-import { clampLimit, clampPage, containsRegex } from "../Utils/safeQuery.js";
+import {
+  clampLimit,
+  clampPage,
+  containsRegex,
+  parseDateBound,
+  parseObjectIdParam,
+} from "../Utils/safeQuery.js";
 import { buildIdClauses, resolveAdminSearchRefs } from "../Utils/adminSearch.js";
 import {
   getPenaltyPolicy,
@@ -657,6 +663,10 @@ export const adminListComplaintsInternal = async ({
   search,
   category = null,
   assignedAdminId = null,
+  customerId = null,
+  technicianId = null,
+  from = null,
+  to = null,
   scopedDistrictIds = null,
   overdue = false,
   severity = null,
@@ -690,15 +700,21 @@ export const adminListComplaintsInternal = async ({
     normalizedCategory = null;
   }
 
-  let normalizedAssignedAdminId = assignedAdminId;
-  if (normalizedAssignedAdminId) {
-    normalizedAssignedAdminId = String(normalizedAssignedAdminId);
-    if (!mongoose.Types.ObjectId.isValid(normalizedAssignedAdminId)) {
-      throw complaintQueryError("Invalid assigned admin id");
+  let normalizedAssignedAdminId = null;
+  let unassignedOnly = false;
+  if (assignedAdminId !== null && assignedAdminId !== undefined && String(assignedAdminId).trim() !== "") {
+    const rawAssigned = String(assignedAdminId).trim();
+    if (rawAssigned.toLowerCase() === "unassigned") {
+      unassignedOnly = true;
+    } else {
+      normalizedAssignedAdminId = parseObjectIdParam(rawAssigned, "assigned admin id");
     }
-  } else {
-    normalizedAssignedAdminId = null;
   }
+
+  const parsedCustomerId = parseObjectIdParam(customerId, "customer id");
+  const parsedTechnicianId = parseObjectIdParam(technicianId, "technician id");
+  const parsedFrom = parseDateBound(from, { name: "from date" });
+  const parsedTo = parseDateBound(to, { endOfDay: true, name: "to date" });
 
   const normalizedSearch = (() => {
     if (search === undefined || search === null) return "";
@@ -732,8 +748,21 @@ export const adminListComplaintsInternal = async ({
     summaryQuery.status = normalizedStatus;
   }
   if (normalizedCategory) summaryQuery.category = normalizedCategory;
-  if (normalizedAssignedAdminId) {
+  if (unassignedOnly) {
+    summaryQuery.$and = [
+      ...(summaryQuery.$and || []),
+      { $or: [{ assignedAdminId: null }, { assignedAdminId: { $exists: false } }] },
+    ];
+  } else if (normalizedAssignedAdminId) {
     summaryQuery.assignedAdminId = normalizedAssignedAdminId;
+  }
+  if (parsedCustomerId) summaryQuery.customerId = parsedCustomerId;
+  if (parsedTechnicianId) summaryQuery.technicianId = parsedTechnicianId;
+  if (parsedFrom || parsedTo) {
+    summaryQuery.createdAt = {
+      ...(parsedFrom ? { $gte: parsedFrom } : {}),
+      ...(parsedTo ? { $lte: parsedTo } : {}),
+    };
   }
   if (normalizedSeverity) summaryQuery.slaSeverity = normalizedSeverity;
   if (normalizedSearch) {

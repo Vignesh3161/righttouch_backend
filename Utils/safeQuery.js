@@ -35,6 +35,44 @@ export const requireObjectId = (res, value, name = "id") => {
   return String(value);
 };
 
+/**
+ * Parse an optional 24-hex ObjectId query parameter.
+ * Returns null when omitted/empty; throws 400 when malformed.
+ */
+export const parseObjectIdParam = (value, name = "id") => {
+  if (value === undefined || value === null) return null;
+  const raw = String(value).trim();
+  if (!raw) return null;
+  if (!mongoose.Types.ObjectId.isValid(raw) || !/^[0-9a-f]{24}$/i.test(raw)) {
+    const err = new Error(`Invalid ${name}`);
+    err.statusCode = 400;
+    err.code = "INVALID_ID";
+    throw err;
+  }
+  return new mongoose.Types.ObjectId(raw);
+};
+
+/**
+ * Parse an optional date boundary query parameter (`from` / `to`).
+ * Returns null when omitted/empty; throws 400 when malformed.
+ */
+export const parseDateBound = (value, { endOfDay = false, name = "date" } = {}) => {
+  if (value === undefined || value === null) return null;
+  const raw = String(value).trim();
+  if (!raw) return null;
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) {
+    const err = new Error(`Invalid ${name}`);
+    err.statusCode = 400;
+    err.code = "INVALID_DATE";
+    throw err;
+  }
+  if (endOfDay && /^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+    d.setUTCHours(23, 59, 59, 999);
+  }
+  return d;
+};
+
 /** Escape literal text before embedding in new RegExp (ReDoS/injection safe). */
 export const escapeRegExp = (s) => String(s ?? "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
