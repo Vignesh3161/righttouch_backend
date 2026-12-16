@@ -1080,6 +1080,56 @@ export const getAdminEligibleTechniciansForBooking = async ({
  * Validates eligibility & schedule feasibility, acquires mutex, confirms slot,
  * updates ServiceBooking and audit trail inside a MongoDB transaction.
  */
+/**
+ * Push "new job assigned" to a technician after an admin assigns or
+ * reassigns a booking to them. Never throws and never blocks the request:
+ * the assignment is already committed when this runs.
+ */
+const notifyTechnicianAssignedByAdmin = (booking, technicianProfileId) => {
+  const run = async () => {
+    if (!booking?._id || !technicianProfileId) return;
+    let serviceName = booking.serviceId?.serviceName || booking.serviceName || null;
+    if (!serviceName && booking.serviceId) {
+      const svc = await Service.findById(booking.serviceId?._id || booking.serviceId)
+        .select("serviceName")
+        .lean();
+      serviceName = svc?.serviceName || null;
+    }
+    const isScheduled = booking.bookingType === "schedule";
+    const whenText = isScheduled && booking.scheduledAt
+      ? new Date(booking.scheduledAt).toLocaleString("en-IN", {
+          timeZone: "Asia/Kolkata",
+          day: "2-digit",
+          month: "short",
+          hour: "2-digit",
+          minute: "2-digit",
+        })
+      : null;
+    const bookingId = String(booking._id);
+    await notify({
+      eventType: "JOB_ASSIGNED_BY_ADMIN",
+      recipientId: technicianProfileId,
+      recipientType: "technician",
+      data: {
+        eventType: "JOB_ASSIGNED_BY_ADMIN",
+        bookingId,
+        bookingCode: bookingId.slice(-6).toUpperCase(),
+        bookingType: booking.bookingType || null,
+        serviceName: serviceName || "Service",
+        whenText,
+      },
+      source: { type: "booking", id: bookingId },
+      correlationId: bookingId,
+      idempotencyKey: `admin_assign:${bookingId}:${technicianProfileId}:${Date.now()}`,
+    });
+  };
+  run().catch((error) => {
+    console.warn(
+      `[ADMIN_ASSIGN_NOTIFY] push failed booking=${booking?._id} tech=${technicianProfileId}: ${error.message}`
+    );
+  });
+};
+
 export const adminAssignScheduledPoolBooking = async ({
   bookingId,
   technicianProfileId,
@@ -1306,6 +1356,7 @@ export const adminAssignScheduledPoolBooking = async ({
         assignedBy: String(adminUser?.userId || ""),
       });
     }
+    notifyTechnicianAssignedByAdmin(booking, technicianProfileId);
 
     return booking;
   } catch (error) {
@@ -1605,6 +1656,7 @@ export const adminReassignBooking = async ({
         }
       );
     }
+    notifyTechnicianAssignedByAdmin(updatedBooking, toTechnicianId);
 
     return updatedBooking;
   } catch (error) {
@@ -2285,6 +2337,7 @@ export const adminAssignInstantBooking = async ({
         assignedBy: String(adminUser?.userId || ""),
       });
     }
+    notifyTechnicianAssignedByAdmin(booking, technicianProfileId);
 
     return booking;
   } catch (error) {

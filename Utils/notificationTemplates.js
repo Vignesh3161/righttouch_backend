@@ -60,6 +60,12 @@ const TEMPLATES = {
       body: `New ${serviceName || "service"} job available in ${locality || "your area"}${payoutRupees ? " (Earn ₹" + payoutRupees + ")" : ""}.`.trim(),
     }),
   },
+  JOB_ASSIGNED_BY_ADMIN: {
+    en: ({ serviceName, whenText } = {}) => ({
+      title: "📋 New job assigned to you",
+      body: `New ${serviceName || "service"} job${whenText ? " on " + whenText : ""} has been assigned to you. Open the app to see the details.`,
+    }),
+  },
   JOB_BROADCAST: {
     en: ({ serviceName, locality, payoutRupees } = {}) => ({
       title: "⚡ Urgent Job Broadcast",

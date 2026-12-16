@@ -122,6 +122,17 @@ export const NOTIFICATION_EVENTS = {
     socketEvent: SOCKET_EVENTS.JOB_NEW,
     recipientTypes: ["technician"],
   },
+  // Admin assigned (or reassigned) a booking straight to this technician.
+  // Push only: the open app already refreshes from technician:jobs_changed,
+  // which is also the socket fallback when push is not allowed.
+  JOB_ASSIGNED_BY_ADMIN: {
+    defaultChannels: ["push"],
+    priority: "high",
+    category: "booking",
+    dndAllowed: false,
+    socketEvent: SOCKET_EVENTS.TECH_JOBS_CHANGED,
+    recipientTypes: ["technician"],
+  },
   JOB_BROADCAST: {
     defaultChannels: ["socket", "push"],
     priority: "high",
