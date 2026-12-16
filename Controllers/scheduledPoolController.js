@@ -60,10 +60,15 @@ export const technicianListScheduledPool = async (req, res) => {
     const technicianProfileId = req.user.technicianProfileId;
     const activation = await checkTechnicianActivation(technicianProfileId);
     if (!activation.isActive) {
-      return res.status(403).json({
-        success: false,
+      // A pending / inactive account is a normal state, not a permission
+      // error: answer like getMyJobs does (200, empty list, the reason), so
+      // the app shows its "awaiting approval" card instead of an error that
+      // it retries. Claiming a job still returns 403.
+      return res.status(200).json({
+        success: true,
         message: activation.message,
         result: [],
+        meta: { blocked: true, reason: "ACCOUNT_NOT_ACTIVE" },
       });
     }
 
