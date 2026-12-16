@@ -8,6 +8,7 @@ import TechnicianSkillRequest from "../Schemas/TechnicianSkillRequest.js";
 import Rating from "../Schemas/Rating.js";
 import OperationalCity from "../Schemas/OperationalCity.js";
 import { ok, fail } from "../Utils/apiResponse.js";
+import { hasScreenPermission } from "../Utils/adminAccessCatalog.js";
 import {
   buildTechnicianDistrictFilter,
   resolveScopedDistrictIds,
@@ -107,6 +108,39 @@ const bookingPaiseExpr = (field) => ({
     { $multiply: [{ $ifNull: [`$${field}`, 0] }, 100] },
   ],
 });
+
+// Which screen permission an Admin needs to see each overview count. These
+// match the guards on the list each count links to. Owners see everything.
+// Counts an Admin may not see are left out (the dashboard reads a missing
+// count as 0), so the sidebar badges and Care Inbox keep working for Admins
+// without the "dashboard" screen.
+export const OVERVIEW_ATTENTION_PERMISSIONS = {
+  openComplaints: ["complaints", "view"],
+  overdueComplaints: ["complaints", "view"],
+  unassignedComplaints: ["complaints", "view"],
+  refundsToApprove: ["complaints", "view"],
+  bookingsWaitingForTechnician: ["scheduling", "view"],
+  failedOrNoShowToday: ["scheduling", "view"],
+  cancellationsNeedingAction: ["scheduling", "view"],
+  pendingKyc: ["technicians", "view"],
+  pendingSkillRequests: ["technicians", "view"],
+  pendingBankChanges: ["technicians", "verify_kyc"],
+  pendingWithdrawals: null, // Pay to Technician is Owner-only
+};
+
+export const filterOverviewForUser = (user, payload) => {
+  const role = String(user?.role || "").trim().toLowerCase();
+  if (role === "owner") return payload;
+
+  const attention = {};
+  for (const [key, value] of Object.entries(payload.attention || {})) {
+    const need = OVERVIEW_ATTENTION_PERMISSIONS[key];
+    if (need && hasScreenPermission(user, need[0], need[1])) attention[key] = value;
+  }
+  const result = { ...payload, attention };
+  if (!hasScreenPermission(user, "dashboard", "view")) delete result.health;
+  return result;
+};
 
 export const getAdminOverview = async (req, res) => {
   try {
@@ -306,7 +340,7 @@ export const getAdminOverview = async (req, res) => {
       bookings > 0 ? Math.round((cancelled / bookings) * 1000) / 10 : 0;
     const averageRating = hr.ratingCount > 0 ? Math.round(hr.averageRating * 100) / 100 : 0;
 
-    return ok(res, 200, "Admin overview", {
+    return ok(res, 200, "Admin overview", filterOverviewForUser(req.user, {
       range,
       attention: {
         openComplaints,
@@ -331,7 +365,7 @@ export const getAdminOverview = async (req, res) => {
         ratingCount: hr.ratingCount || 0,
         revenuePaise: Math.round(hb.revenuePaise || 0),
       },
-    });
+    }));
   } catch (err) {
     return fail(res, err.statusCode || 500, err.message || "Failed to load admin overview", {
       code: err.code,
