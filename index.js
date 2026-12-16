@@ -52,6 +52,7 @@ import { writeAuditLog } from "./Utils/audit.js";
 /* ================= ROUTE IMPORTS ================= */
 // Admin Route Imports
 import adminWalletRoutes from "./Routes/adminWalletRoutes.js";
+import supportContactRoutes from "./Routes/supportContactRoutes.js";
 import adminKycRoutes from "./Routes/adminKycRoutes.js";
 import adminPaymentRoutes from "./Routes/adminPaymentRoutes.js";
 import operationalCityRoutes from "./Routes/operationalCityRoutes.js";
@@ -784,6 +785,7 @@ App.get("/health/socket-rooms/:userId", Auth, authorizeRoles("Admin", "Owner"), 
 /* --------------------------------------------------------------------------
    1. ADMIN & OWNER MANAGEMENT ROUTES (/api/admin)
    -------------------------------------------------------------------------- */
+App.use("/api", supportContactRoutes); // /api/support-contacts/partner + /api/admin/settings/support-contacts
 App.use("/api/admin", adminWalletRoutes);
 App.use("/api/admin", adminSkillRequestRoutes);
 App.use("/api/admin", operationalCityRoutes);
