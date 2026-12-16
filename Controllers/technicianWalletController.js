@@ -432,6 +432,9 @@ export const getTechnicianWallet = async (req, res) => {
       totalEarnings,
       totalEarningsPaise: earningsSummary.totalEarningsPaise,
       jobsCompleted: earningsSummary.jobsCompleted,
+      // Penalties charged so far, after reversals; shown on its own in the app.
+      totalPenaltiesPaise: earningsSummary.netPenaltiesPaise,
+      totalPenalties: paiseToRupees(earningsSummary.netPenaltiesPaise),
       totalJobEarnings,
       totalTips,
       totalBonuses,

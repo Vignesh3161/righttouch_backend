@@ -1856,7 +1856,30 @@ export const updateTechnician = async (req, res) => {
 
       if (finalFname !== undefined) { userUpdate.fname = finalFname; userUpdated = true; }
       if (finalLname !== undefined) { userUpdate.lname = finalLname; userUpdated = true; }
-      if (finalEmail !== undefined) { userUpdate.email = finalEmail; userUpdated = true; }
+      if (finalEmail !== undefined) {
+        // Email is optional. Empty means "no email": remove the field, since
+        // the unique (sparse) index allows any number of users without one,
+        // but not two with "".
+        const email = String(finalEmail ?? "").trim().toLowerCase();
+        if (!email) {
+          userUpdate.$unset = { ...(userUpdate.$unset || {}), email: 1 };
+        } else {
+          const taken = await mongoose
+            .model("User")
+            .exists({ email, _id: { $ne: userId } })
+            .session(session);
+          if (taken) {
+            const err = new Error(
+              "This email is already used by another RightTouch account. Use a different email, or leave it empty."
+            );
+            err.statusCode = 409;
+            err.code = "EMAIL_IN_USE";
+            throw err;
+          }
+          userUpdate.email = email;
+        }
+        userUpdated = true;
+      }
       if (finalGender !== undefined) { userUpdate.gender = finalGender; userUpdated = true; }
 
       // phone number updates are ignored as per requirement
@@ -2039,6 +2062,21 @@ export const updateTechnician = async (req, res) => {
           gps: error.details || null,
           location: availabilityAudit.beforeLocation,
         },
+      });
+    }
+    // A unique-index clash (e.g. two saves racing) must never reach the app
+    // as raw MongoDB text.
+    if (error?.code === 11000 || /E11000/.test(String(error?.message))) {
+      const field = Object.keys(error.keyPattern || error.keyValue || {})[0] ||
+        (/email/i.test(String(error.message)) ? "email" : "");
+      const message = field === "email"
+        ? "This email is already used by another RightTouch account. Use a different email, or leave it empty."
+        : "These details are already used by another account.";
+      return res.status(409).json({
+        success: false,
+        code: field === "email" ? "EMAIL_IN_USE" : "DUPLICATE_VALUE",
+        message,
+        result: { field },
       });
     }
     return res.status(error.statusCode || 400).json({

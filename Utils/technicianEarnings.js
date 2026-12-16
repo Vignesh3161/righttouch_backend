@@ -23,6 +23,8 @@ export const getTechnicianEarningsSummary = async (technicianId) => {
           tipsPaise: { $sum: creditFrom("tip") },
           bonusesPaise: { $sum: creditFrom("bonus") },
           penaltiesPaise: { $sum: { $cond: [{ $and: [{ $eq: ["$type", "debit"] }, { $eq: ["$source", "penalty"] }] }, PAISE, 0] } },
+          // Penalties given back (credit with source "penalty").
+          penaltyReversalsPaise: { $sum: { $cond: [{ $and: [{ $eq: ["$type", "credit"] }, { $eq: ["$source", "penalty"] }] }, PAISE, 0] } },
           withdrawnPaise: { $sum: { $cond: [{ $and: [{ $eq: ["$type", "debit"] }, { $eq: ["$source", "withdraw"] }] }, PAISE, 0] } },
         },
       },
@@ -39,6 +41,8 @@ export const getTechnicianEarningsSummary = async (technicianId) => {
     tipsPaise,
     bonusesPaise,
     penaltiesPaise: l.penaltiesPaise || 0,
+    penaltyReversalsPaise: l.penaltyReversalsPaise || 0,
+    netPenaltiesPaise: Math.max(0, (l.penaltiesPaise || 0) - (l.penaltyReversalsPaise || 0)),
     withdrawnPaise: l.withdrawnPaise || 0,
     jobsCompleted,
   };
