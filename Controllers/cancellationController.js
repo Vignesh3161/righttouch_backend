@@ -60,12 +60,27 @@ const postManualCancellationFeeLedger = async (booking, amountPaise) => {
   });
 };
 
+// Technician name for cancellation rows (TechnicianProfile -> User).
+const TECHNICIAN_NAME_POPULATE = {
+  path: "technicianId",
+  select: "userId",
+  populate: { path: "userId", select: "fname lname" },
+};
+
 const serializeCancellation = (booking) => {
   const customer = booking.customerId;
   const service = booking.serviceId;
   const customerName = customer
     ? `${customer.fname || ""} ${customer.lname || ""}`.trim()
     : "";
+  // technicianId is populated with its userId (name) by the admin queries.
+  const technician = booking.technicianId;
+  const technicianUser =
+    technician && typeof technician === "object" ? technician.userId : null;
+  const technicianName =
+    technicianUser && typeof technicianUser === "object"
+      ? `${technicianUser.fname || ""} ${technicianUser.lname || ""}`.trim() || null
+      : null;
   const feePaise = Math.max(0, Number(booking.cancellationFeePaise) || 0);
   const collectedPaise = Math.max(0, Number(booking.cancellationFeeCollectedPaise) || 0);
   const refundAmountPaise = Math.max(0, Number(booking.cancellationRefundAmountPaise) || 0);
@@ -97,7 +112,9 @@ const serializeCancellation = (booking) => {
     customerMobile: customer?.mobileNumber || null,
     serviceName: service?.serviceName || "Service",
     customerId: customer?._id || customer || null,
-    technicianId: booking.technicianId || null,
+    technicianId:
+      technician && typeof technician === "object" ? technician._id || null : technician || null,
+    technicianName,
     districtId: booking.districtId || null,
     scheduledAt: booking.scheduledAt || null,
     createdAt: booking.createdAt || null,
@@ -400,6 +417,7 @@ export const listCancellations = async (req, res) => {
         )
         .populate("customerId", "fname lname mobileNumber")
         .populate("serviceId", "serviceName")
+        .populate(TECHNICIAN_NAME_POPULATE)
         .lean(),
       ServiceBooking.aggregate([
         { $match: query },
@@ -515,6 +533,7 @@ export const getCancellationDetail = async (req, res) => {
     const booking = await ServiceBooking.findById(id)
       .populate("customerId", "fname lname mobileNumber email")
       .populate("serviceId", "serviceName durationMinutes")
+      .populate(TECHNICIAN_NAME_POPULATE)
       .lean();
     if (!booking) {
       const err = new Error("Booking not found");
@@ -696,7 +715,8 @@ export const updateCancellationNote = async (req, res) => {
       { returnDocument: "after" }
     )
       .populate("customerId", "fname lname mobileNumber")
-      .populate("serviceId", "serviceName");
+      .populate("serviceId", "serviceName")
+      .populate(TECHNICIAN_NAME_POPULATE);
 
     await writeAuditLog({
       actor: req.user?.userId || null,
