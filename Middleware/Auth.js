@@ -2,6 +2,7 @@ import jwt from "jsonwebtoken";
 import User from "../Schemas/User.js";
 import TechnicianProfile from "../Schemas/TechnicianProfile.js";
 import { verifyTokenOptions } from "../Utils/token.js";
+import { isSessionFamilyActive } from "../Services/refreshTokenService.js";
 import {
   hasScreenPermission,
   normalizeAdminPermissions,
@@ -41,6 +42,17 @@ const resolveUserFromAuthHeader = async (authHeader) => {
   // on both sides (legacy) ⇒ 0 ⇒ compatible.
   if ((decoded.tokenVersion ?? 0) !== (user.tokenVersion ?? 0)) {
     return { ok: false, status: 401, message: "Session revoked. Please login again." };
+  }
+
+  // Enforce single-session logout for JWTs carrying a `sid` (RefreshToken familyId).
+  if (decoded.sid) {
+    const sidActive = await isSessionFamilyActive({
+      userId: decoded.userId,
+      sid: decoded.sid,
+    });
+    if (!sidActive) {
+      return { ok: false, status: 401, message: "Session revoked. Please login again." };
+    }
   }
 
   // H4: the AUTHORITATIVE role comes from the database, never from the

@@ -13,6 +13,7 @@ import {
 import { okLegacy } from "../Utils/apiResponse.js";
 import { emitAdminDashboardEvent } from "../Utils/adminRealtime.js";
 import { SOCKET_EVENTS } from "../Utils/socketConstants.js";
+import { parseObjectIdParam, escapeRegExp } from "../Utils/safeQuery.js";
 import {
   assertDistrictInScope,
   resolveScopedDistrictIds,
@@ -105,17 +106,30 @@ export const getAllRatings = async (req, res) => {
     const { search, serviceId, technicianId, userId, bookingType, productId, rates } = req.query;
 
     const query = {};
-    if (serviceId) query.serviceId = serviceId;
-    if (technicianId) query.technicianId = technicianId;
-    if (userId) query.userId = userId;
-    if (productId) query.productId = productId;
-    if (bookingType) query.bookingType = bookingType;
-    if (rates) query.rates = Number(rates);
+    const parsedServiceId = parseObjectIdParam(serviceId, "serviceId");
+    const parsedTechnicianId = parseObjectIdParam(technicianId, "technicianId");
+    const parsedUserId = parseObjectIdParam(userId, "userId");
+    const parsedProductId = parseObjectIdParam(productId, "productId");
+    if (parsedServiceId) query.serviceId = parsedServiceId;
+    if (parsedTechnicianId) query.technicianId = parsedTechnicianId;
+    if (parsedUserId) query.userId = parsedUserId;
+    if (parsedProductId) query.productId = parsedProductId;
+    if (typeof bookingType === "string" && bookingType.trim()) {
+      query.bookingType = bookingType.trim();
+    }
+    if (rates !== undefined && rates !== null && String(rates).trim() !== "") {
+      const rateNum = Number(rates);
+      if (!Number.isFinite(rateNum)) {
+        return res.status(400).json({ success: false, code: "INVALID_RATES", message: "Invalid rates filter", result: {} });
+      }
+      query.rates = rateNum;
+    }
 
-    if (search) {
-      const searchAsNumber = Number(search);
-      query.$or = [{ comment: { $regex: search, $options: "i" } }];
-      if (!isNaN(searchAsNumber)) query.$or.push({ rates: searchAsNumber });
+    if (typeof search === "string" && search.trim()) {
+      const term = search.trim();
+      const searchAsNumber = Number(term);
+      query.$or = [{ comment: { $regex: escapeRegExp(term), $options: "i" } }];
+      if (Number.isFinite(searchAsNumber)) query.$or.push({ rates: searchAsNumber });
     }
 
     const scopedDistrictIds = resolveScopedDistrictIds(req);
@@ -136,17 +150,17 @@ export const getAllRatings = async (req, res) => {
       })
       .sort({ createdAt: -1 });
 
-    if (!ratings || ratings.length === 0) {
-      return res.status(404).json({ success: false, message: "No rating data found", result: {} });
-    }
-
-    res.status(200).json({ success: true, message: "Ratings fetched successfully", result: ratings });
+    return res.status(200).json({
+      success: true,
+      message: ratings.length ? "Ratings fetched successfully" : "No ratings found",
+      result: ratings || [],
+    });
   } catch (error) {
     res.status(error.statusCode || 500).json({
       success: false,
       code: error.code,
       message: error.statusCode ? error.message : "Server Error",
-      result: { error: error.message },
+      result: error.statusCode ? {} : { error: error.message },
     });
   }
 };
@@ -157,10 +171,14 @@ export const getAllRatings = async (req, res) => {
 export const getRatingById = async (req, res) => {
   try {
     const { id } = req.params;
+    const ratingOid = parseObjectIdParam(id, "rating id");
+    if (!ratingOid) {
+      return res.status(400).json({ success: false, code: "INVALID_ID", message: "Invalid rating id", result: {} });
+    }
     const userId = req.user?.userId;
     const role = (req.user?.role || "").toLowerCase();
 
-    const rating = await Rating.findById(id)
+    const rating = await Rating.findById(ratingOid)
       .populate("serviceId", "serviceName")
       .populate("productId", "productName")
       .populate("userId", "email")

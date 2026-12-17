@@ -252,6 +252,22 @@ export const revokeAllForUser = async (userId, reason = "revoked") => {
 };
 
 /**
+ * Checks whether an access token's `sid` (RefreshToken familyId) still has at
+ * least one unrevoked, unexpired refresh token. Returns false as soon as the
+ * user logs out of that session (single-device or logout-all).
+ */
+export const isSessionFamilyActive = async ({ userId, sid }) => {
+  if (!userId || !sid) return false;
+  const exists = await RefreshToken.exists({
+    userId,
+    familyId: String(sid),
+    revokedAt: null,
+    expiresAt: { $gt: new Date() },
+  });
+  return Boolean(exists);
+};
+
+/**
  * Revokes only tokens older than the caller's current generation. Used after
  * a technician login bump so a losing concurrent login cannot revoke the
  * winner's newer refresh token.

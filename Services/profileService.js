@@ -6,6 +6,7 @@ import { hashAccountNumber, maskIfsc, maskUpi } from "../Utils/kycPrivacy.js";
 import { toPlaintext } from "../Utils/kycEncryption.js";
 import { kmsDecryptDek } from "../Utils/kmsClient.js";
 import { normalizeAdminPermissions } from "../Utils/adminAccessCatalog.js";
+import { parseObjectIdParam } from "../Utils/safeQuery.js";
 
 /**
  * Internal Profile Service
@@ -785,10 +786,12 @@ export const getUserByIdInternal = async ({
   if (!role || !id) {
     const err = new Error("Role and id are required");
     err.statusCode = 400;
+    err.code = "VALIDATION_ERROR";
     throw err;
   }
 
-  const user = await User.findOne({ _id: id, role }).select("-password");
+  const userOid = parseObjectIdParam(id, "user id");
+  const user = await User.findOne({ _id: userOid, role }).select("-password");
   if (!user) {
     const err = new Error("User not found");
     err.statusCode = 404;

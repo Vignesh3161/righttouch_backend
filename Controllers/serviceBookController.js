@@ -3125,6 +3125,9 @@ export const cancelBooking = async (req, res) => {
 export const getTechnicianCancelQuote = async (req, res) => {
   try {
     const techId = req.user.technicianProfileId;
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, code: "INVALID_ID", message: "Invalid booking id" });
+    }
     const booking = await ServiceBooking.findById(req.params.id).lean();
     if (!booking) return res.status(404).json({ success: false, message: "Booking not found" });
     if (String(booking.technicianId) !== String(techId)) {
@@ -3139,6 +3142,9 @@ export const getTechnicianCancelQuote = async (req, res) => {
 };
 
 export const technicianCancelBooking = async (req, res) => {
+  if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+    return res.status(400).json({ success: false, code: "INVALID_ID", message: "Invalid booking id" });
+  }
   const session = await mongoose.startSession();
   session.startTransaction();
   try {
@@ -3172,6 +3178,15 @@ export const technicianCancelBooking = async (req, res) => {
     // P17 #13: penalty depends on the reason and timing (policy service).
     const now = new Date();
     const penaltyQuote = await computeTechnicianCancelPenalty({ booking, techId, reasonCode, now, session });
+    if (penaltyQuote.blocked) {
+      await session.abortTransaction();
+      return res.status(400).json({
+        success: false,
+        code: "IN_PROGRESS_CANCEL_BLOCKED",
+        message: penaltyQuote.label,
+        result: penaltyQuote,
+      });
+    }
     const penaltyPaise = penaltyQuote.penaltyPaise;
     const eventId = crypto.randomUUID();
     const idempotencyKey = `penalty:${id}:${techId}:${eventId}`;
@@ -3220,6 +3235,7 @@ export const technicianCancelBooking = async (req, res) => {
           bookingId: id,
           amountPaise: debitedPaise,
           amount: debitedPaise / 100,
+          grossAmountPaise: penaltyPaise,
           type: "debit",
           source: "penalty",
           entryType: "PENALTY",

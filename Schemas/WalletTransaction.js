@@ -37,6 +37,7 @@ const walletTransactionSchema = new mongoose.Schema(
         "JOB_EARNING",
         "TIP",
         "PENALTY",
+        "PENALTY_REVERSAL",
         "ADMIN_ADJUSTMENT",
         "BONUS",
         "PAYOUT_HOLD",

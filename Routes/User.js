@@ -172,12 +172,26 @@ const getClientIp = (req) => {
 
 // 🔒 Strict Rate Limiters for Authentication
 const authLimiter = rateLimit({
-  //sk
-  windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 100, // 100 attempts per window (increased for testing)
+  windowMs: Number(process.env.AUTH_RATE_LIMIT_WINDOW_MINUTES || 15) * 60 * 1000,
+  max: Number(process.env.AUTH_RATE_LIMIT_MAX || 20),
   message: {
     success: false,
+    code: "RATE_LIMIT_EXCEEDED",
     message: "Too many attempts, please try again after 15 minutes",
+    result: {},
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => getClientIp(req),
+});
+
+const loginLimiter = rateLimit({
+  windowMs: Number(process.env.LOGIN_RATE_LIMIT_WINDOW_MINUTES || 15) * 60 * 1000,
+  max: Number(process.env.LOGIN_RATE_LIMIT_MAX || 10),
+  message: {
+    success: false,
+    code: "TOO_MANY_LOGIN_ATTEMPTS",
+    message: "Too many login attempts, please try again after 15 minutes",
     result: {},
   },
   standardHeaders: true,
@@ -217,7 +231,7 @@ router.post("/resend-otp", otpLimiter, resendOtp);
 // per-OTP atomic 5-attempt budget enforced in authService.
 router.post("/verify-otp", otpLimiter, verifyOtp);
 router.post("/set-password", authLimiter, Auth, setPassword);
-router.post("/login", enumerationLimiter, authLimiter, login);
+router.post("/login", enumerationLimiter, loginLimiter, login);
 
 /* ================= CUSTOMER SIGNUP (TERMS REQUIRED) ================= */
 // Customer signup route - requires termsAccepted
@@ -233,7 +247,7 @@ router.post("/signup/customer/verify-otp", otpLimiter, verifyOtp);
 
 /* ================= USER LOGIN ROUTES (Role-specific) ================= */
 // Customer login (default, only allows Customer role)
-router.post("/login/customer", enumerationLimiter, authLimiter, async (req, res, next) => {
+router.post("/login/customer", enumerationLimiter, loginLimiter, async (req, res, next) => {
   req.body = req.body || {};
   req.body.role = "Customer";
   return login(req, res, next);
@@ -243,8 +257,8 @@ router.post("/login/customer", enumerationLimiter, authLimiter, async (req, res,
 router.post("/login/customer/verify-otp", otpLimiter, verifyOtp);
 
 
-// Owner login (only allows Owner role)
-router.post("/login/owner", authLimiter, ownerLogin);
+// Owner login (only allows Owner/Admin role)
+router.post("/login/owner", enumerationLimiter, loginLimiter, ownerLogin);
 
 // ---------------- Owner-specific registration/login routes ----------------
 // Owner: request signup OTP (role pre-filled)
@@ -267,7 +281,7 @@ router.post("/owner/set-password", authLimiter, Auth, async (req, res, next) => 
 });
 
 // Owner: login (role-restricted)
-router.post("/owner/login", authLimiter, ownerLogin);
+router.post("/owner/login", enumerationLimiter, loginLimiter, ownerLogin);
 
 // 🔍 DEBUG: Check user by identifier (PROTECTED, OWNER/ADMIN ONLY)
 router.get("/debug/check-user/:identifier", Auth, authorizeRoles("Owner", "Admin"), checkUserByIdentifier);

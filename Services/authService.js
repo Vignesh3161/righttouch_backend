@@ -31,8 +31,20 @@ import { normalizeAdminPermissions } from "../Utils/adminAccessCatalog.js";
  * Encapsulates authentication, OTP handling, JWT issuance, and login/signup business logic.
  */
 
-// V3: request fields may arrive as objects/arrays; never call .trim() on them.
+// V3: request fields may arrive as objects/arrays/booleans; never call .trim() or bcrypt.compare() on them.
 const asTrimmedString = (v) => (typeof v === "string" ? v.trim() : typeof v === "number" ? String(v) : "");
+
+const rejectNonStringField = (value, fieldName, { allowNumber = false } = {}) => {
+  if (value === undefined || value === null) return;
+  const valid = typeof value === "string" || (allowNumber && typeof value === "number" && Number.isFinite(value));
+  if (!valid) {
+    const err = new Error(`${fieldName} must be a string`);
+    err.statusCode = 400;
+    err.code = "VALIDATION_ERROR";
+    err.details = { field: fieldName };
+    throw err;
+  }
+};
 
 // OT1: wrong-guess budget is carried across resends only inside this window.
 // Carrying it forever let anyone lock a number out of login permanently with
@@ -191,6 +203,8 @@ export const issueSessionForUser = async ({
  * Handles user signup and OTP dispatch.
  */
 export const signupAndSendOtpInternal = async ({ identifier, role, termsAndServices, privacyPolicy, inviteCode }) => {
+  rejectNonStringField(identifier, "identifier", { allowNumber: true });
+  rejectNonStringField(role, "role");
   const normRole = normalizeRole(role);
   const rawIdentifier = asTrimmedString(identifier);
   const normalizedIdentifier = normalizeIndianMobile(rawIdentifier);
@@ -408,6 +422,8 @@ const withOtpTxn = async (fn, label = "OTP operation") => {
  * serializes concurrent ones on a replica set.
  */
 export const resendOtpInternal = async ({ identifier, mobileNumber }) => {
+  rejectNonStringField(identifier, "identifier", { allowNumber: true });
+  rejectNonStringField(mobileNumber, "mobileNumber", { allowNumber: true });
   const finalIdentifier = normalizeIndianMobile(asTrimmedString(identifier) || asTrimmedString(mobileNumber));
   if (!finalIdentifier) {
     const err = new Error("Valid mobile number required (10 digits, optional +91 prefix)");
@@ -600,8 +616,13 @@ export const verifyOtpInternal = async ({
   role,
   meta = {},
 }) => {
+  rejectNonStringField(identifier, "identifier", { allowNumber: true });
+  rejectNonStringField(mobileNumber, "mobileNumber", { allowNumber: true });
+  rejectNonStringField(otp, "otp", { allowNumber: true });
+  rejectNonStringField(role, "role");
+  const normalizedOtp = asTrimmedString(otp);
   const finalIdentifier = normalizeIndianMobile(asTrimmedString(identifier) || asTrimmedString(mobileNumber));
-  if (!finalIdentifier || !otp) {
+  if (!finalIdentifier || !normalizedOtp) {
     const err = new Error("Identifier and OTP required");
     err.statusCode = 400;
     err.code = "VALIDATION_ERROR";
@@ -650,7 +671,7 @@ export const verifyOtpInternal = async ({
     throw err;
   }
 
-  const isMatch = await bcrypt.compare(otp, record.otp);
+  const isMatch = await bcrypt.compare(normalizedOtp, record.otp);
   if (!isMatch) {
     await recordOtpFailure(finalIdentifier);
     const remainingAttempts = Math.max(0, OTP_MAX_ATTEMPTS - record.attempts);
@@ -839,6 +860,8 @@ export const setPasswordInternal = async ({ userId, password }) => {
     throw err;
   }
 
+  rejectNonStringField(password, "password");
+
   if (!password) {
     const err = new Error("Password is required");
     err.statusCode = 400;
@@ -919,6 +942,11 @@ export const loginInternal = async ({
   privileged,
   meta = {},
 }) => {
+  rejectNonStringField(identifier, "identifier", { allowNumber: true });
+  rejectNonStringField(mobileNumber, "mobileNumber", { allowNumber: true });
+  rejectNonStringField(role, "role");
+  rejectNonStringField(password, "password");
+
   const finalIdentifier = normalizeIndianMobile(asTrimmedString(identifier) || asTrimmedString(mobileNumber));
   const requestedRole = privileged ? null : normalizeRole(role);
 
@@ -929,16 +957,27 @@ export const loginInternal = async ({
     throw err;
   }
 
-  const user = await User.findOne({ mobileNumber: finalIdentifier })
-    .select("+password role status tokenVersion assignedDistricts adminPermissions failedPasswordAttempts passwordLockedUntil")
-    .populate("assignedDistricts", "_id name city state active");
   const wantsPassword = privileged || ["Owner", "Admin"].includes(requestedRole);
-  if (!user && wantsPassword) {
-    // N1: the Owner/Admin password path must not reveal which numbers exist.
+  if (wantsPassword && (!password || password.length === 0)) {
+    const err = new Error("Password is required for login");
+    err.statusCode = 400;
+    err.code = "PASSWORD_REQUIRED";
+    throw err;
+  }
+
+  const invalidCredentialsError = () => {
     const err = new Error("Invalid mobile number or password");
     err.statusCode = 401;
     err.code = "INVALID_CREDENTIALS";
-    throw err;
+    return err;
+  };
+
+  const user = await User.findOne({ mobileNumber: finalIdentifier })
+    .select("+password role status tokenVersion assignedDistricts adminPermissions failedPasswordAttempts passwordLockedUntil")
+    .populate("assignedDistricts", "_id name city state active");
+  if (!user && wantsPassword) {
+    // N1: the Owner/Admin password path must not reveal which numbers exist.
+    throw invalidCredentialsError();
   }
   if (!user) {
     const err = new Error("User not found. Please signup first.");
@@ -949,6 +988,9 @@ export const loginInternal = async ({
 
   const normalizedRole = user.role;
   if (!privileged && requestedRole && requestedRole !== user.role) {
+    if (wantsPassword || ["Owner", "Admin"].includes(user.role)) {
+      throw invalidCredentialsError();
+    }
     const err = new Error(
       `This account is registered as a ${user.role}. Please use the ${user.role} app to login.`
     );
@@ -959,6 +1001,9 @@ export const loginInternal = async ({
   }
 
   if (user.status === "Blocked") {
+    if (wantsPassword || ["Owner", "Admin"].includes(user.role)) {
+      throw invalidCredentialsError();
+    }
     const err = new Error("Account is blocked. Please contact support.");
     err.statusCode = 403;
     err.code = "ACCOUNT_BLOCKED";
@@ -966,6 +1011,9 @@ export const loginInternal = async ({
   }
 
   if (user.status === "Deleted") {
+    if (wantsPassword || ["Owner", "Admin"].includes(user.role)) {
+      throw invalidCredentialsError();
+    }
     const err = new Error("Account deleted");
     err.statusCode = 403;
     err.code = "ACCOUNT_DELETED";
@@ -975,27 +1023,12 @@ export const loginInternal = async ({
   // Owner & Admin password login
   if (privileged || normalizedRole === "Owner" || normalizedRole === "Admin") {
     if (privileged && !["Owner", "Admin"].includes(user.role)) {
-      const err = new Error(
-        `This endpoint is for Owner/Admin accounts only. This number is registered as a ${user.role}.`
-      );
-      err.statusCode = 403;
-      err.code = "ROLE_MISMATCH";
-      err.details = { registeredRole: user.role };
-      throw err;
+      // Do not disclose that a non-privileged account exists for this number.
+      throw invalidCredentialsError();
     }
 
-    if (!user.password) {
-      const err = new Error("Password not set for this account. Use the Owner signup flow to set one.");
-      err.statusCode = 400;
-      err.code = "PASSWORD_NOT_SET";
-      throw err;
-    }
-
-    if (!password) {
-      const err = new Error("Password is required for login");
-      err.statusCode = 400;
-      err.code = "PASSWORD_REQUIRED";
-      throw err;
+    if (!user.password || !password) {
+      throw invalidCredentialsError();
     }
 
     // PW2: per-account lockout (the IP limiter alone allows distributed guessing).

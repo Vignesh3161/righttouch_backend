@@ -3,6 +3,7 @@ import mongoose from "mongoose";
 import User from "../Schemas/User.js";
 import TechnicianProfile from "../Schemas/TechnicianProfile.js";
 import { verifyTokenOptions } from "../Utils/token.js";
+import { isSessionFamilyActive } from "../Services/refreshTokenService.js";
 
 const mongooseTypesObjectIdValid = (v) => {
   try {
@@ -49,6 +50,16 @@ export const socketAuth = (socket, next) => {
             // the client must re-authenticate (which re-runs this handshake).
             if ((decoded.tokenVersion ?? 0) !== (user.tokenVersion ?? 0)) {
                 return next(new Error("Authentication error: Session revoked"));
+            }
+
+            if (decoded.sid) {
+                const sidActive = await isSessionFamilyActive({
+                    userId: decoded.userId,
+                    sid: decoded.sid,
+                });
+                if (!sidActive) {
+                    return next(new Error("Authentication error: Session revoked"));
+                }
             }
 
             // H4: authoritative role from the database, never the token claim.

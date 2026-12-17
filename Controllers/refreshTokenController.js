@@ -8,6 +8,7 @@ import {
   revokeAllForUser,
   revokeFamilyBySid,
   revokeRefreshTokenFamily,
+  isSessionFamilyActive,
 } from "../Services/refreshTokenService.js";
 import {
   issueSessionForUser,
@@ -161,6 +162,18 @@ export const refreshSession = async (req, res) => {
       err.code = "SESSION_REVOKED";
       throw err;
     }
+    if (decoded.sid) {
+      const active = await isSessionFamilyActive({
+        userId: decoded.userId,
+        sid: decoded.sid,
+      });
+      if (!active) {
+        const err = new Error("Session revoked. Please login again.");
+        err.statusCode = 401;
+        err.code = "SESSION_REVOKED";
+        throw err;
+      }
+    }
 
     const technicianProfileId = await technicianProfileIdFor(user);
     const session = await issueSessionForUser({
@@ -191,16 +204,19 @@ export const refreshSession = async (req, res) => {
 export const logoutSession = async (req, res) => {
   try {
     const rawToken = readBodyToken(req);
+    const affectedUserIds = new Set();
+    let revokedAnySid = false;
+
     if (rawToken) {
       const tokenDoc = await RefreshToken.findOne({
         tokenHash: hashRefreshToken(rawToken),
       })
-        .select("userId")
+        .select("userId familyId")
         .lean()
         .catch(() => null);
-      await revokeRefreshTokenFamily(rawToken, "logout");
-      if (tokenDoc?.userId) await markTechnicianOfflineOnLogout(tokenDoc.userId);
-      return ok(res, 200, "Logged out successfully");
+      const count = await revokeRefreshTokenFamily(rawToken, "logout");
+      if (count > 0 || tokenDoc?.familyId) revokedAnySid = true;
+      if (tokenDoc?.userId) affectedUserIds.add(String(tokenDoc.userId));
     }
 
     const accessToken = readBearerToken(req);
@@ -211,20 +227,28 @@ export const logoutSession = async (req, res) => {
           process.env.JWT_SECRET,
           verifyTokenOptions()
         );
-        if (decoded.sid) {
-          await revokeFamilyBySid({
-            userId: decoded.userId,
-            sid: decoded.sid,
-            reason: "logout",
-          });
-        }
-        if (decoded.userId) {
-          await markTechnicianOfflineOnLogout(decoded.userId);
+        if (decoded?.userId) {
+          affectedUserIds.add(String(decoded.userId));
+          if (decoded.sid) {
+            await revokeFamilyBySid({
+              userId: decoded.userId,
+              sid: decoded.sid,
+              reason: "logout",
+            });
+            revokedAnySid = true;
+          } else if (!revokedAnySid) {
+            // Legacy JWT without `sid`: bump tokenVersion so the presented JWT
+            // cannot be reused after logout.
+            await bumpTokenVersion(decoded.userId).catch(() => {});
+          }
         }
       } catch (e) {
-        // Expired/legacy access token: there is nothing safe to revoke here.
-        // Local client cleanup remains authoritative.
+        // Expired/invalid access token: local client cleanup remains authoritative.
       }
+    }
+
+    for (const uid of affectedUserIds) {
+      await markTechnicianOfflineOnLogout(uid);
     }
 
     return ok(res, 200, "Logged out successfully");

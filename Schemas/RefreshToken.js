@@ -67,6 +67,7 @@ const refreshTokenSchema = new mongoose.Schema(
 // MongoDB TTL cleanup; expired rows disappear without a cron.
 refreshTokenSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 refreshTokenSchema.index({ userId: 1, revokedAt: 1, expiresAt: 1 });
+refreshTokenSchema.index({ userId: 1, familyId: 1, revokedAt: 1, expiresAt: 1 });
 
 const RefreshToken =
   mongoose.models.RefreshToken ||

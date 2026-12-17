@@ -1,6 +1,7 @@
 import mongoose from "mongoose";
 
 export const PENALTY_CATEGORIES = [
+  "CANCELLATION",
   "LATE_ARRIVAL",
   "NO_SHOW",
   "DAMAGE_CLAIM",
@@ -90,6 +91,31 @@ const technicianPenaltyDeductionSchema = new mongoose.Schema(
       type: String,
       enum: ["applied", "reversed"],
       default: "applied",
+      index: true,
+    },
+    reversedAt: { type: Date, default: null },
+    reversedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+    reversalReason: { type: String, trim: true, maxlength: 1000, default: null },
+    reversalTransactionId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "WalletTransaction",
+      default: null,
+    },
+    disputeStatus: {
+      type: String,
+      enum: ["none", "pending", "approved", "rejected"],
+      default: "none",
+      index: true,
+    },
+    disputeReason: { type: String, trim: true, maxlength: 1000, default: null },
+    disputedAt: { type: Date, default: null },
+    disputeReviewedAt: { type: Date, default: null },
+    disputeReviewedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+    disputeReviewNote: { type: String, trim: true, maxlength: 1000, default: null },
+    sourceLedgerTransactionId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "WalletTransaction",
+      default: null,
       index: true,
     },
   },

@@ -11,6 +11,10 @@ import {
   cancelMyWithdrawal,
   getWithdrawalReceipt,
 } from "../Controllers/technicianWalletController.js";
+import {
+  disputeMyPenaltyController,
+  getMyPenaltiesController,
+} from "../Controllers/adminPenaltyController.js";
 
 const router = express.Router();
 
@@ -39,5 +43,9 @@ router.get("/wallet/withdrawalhistory", Auth, isTechnician, getMyWithdrawalReque
 // 💸 Per-technician auto-payout overrides (threshold, maintenance floor,
 //    enable/disable, preferred payout mode)
 router.put("/wallet/payout-settings", Auth, isTechnician, updateMyPayoutSettings);
+
+// Technician penalties & dispute submission
+router.get("/penalties", Auth, isTechnician, getMyPenaltiesController);
+router.post("/penalties/:id/dispute", Auth, isTechnician, disputeMyPenaltyController);
 
 export default router;
