@@ -47,6 +47,7 @@ import {
   resolveScopedDistrictIds,
   shouldEnforceDistrictScope,
 } from "../Utils/districtScope.js";
+import { parseObjectIdParam } from "../Utils/safeQuery.js";
 import {
   resolveScheduleInput,
   resolveServiceZoneAvailability,
@@ -4136,6 +4137,8 @@ export const getOwnerAllBookings = async (req, res) => {
       assignment,
       hasNoShow,
       search,
+      customerId,
+      technicianId,
       customerMobile,
       technicianMobile,
       archived,
@@ -4146,6 +4149,20 @@ export const getOwnerAllBookings = async (req, res) => {
       limit = 50,
       skip = 0,
     } = req.query;
+
+    let parsedCustomerId = null;
+    let parsedTechnicianId = null;
+    try {
+      parsedCustomerId = parseObjectIdParam(customerId, "customerId");
+      parsedTechnicianId = parseObjectIdParam(technicianId, "technicianId");
+    } catch (paramErr) {
+      return res.status(paramErr.statusCode || 400).json({
+        success: false,
+        message: paramErr.message,
+        result: {},
+        code: paramErr.code || "INVALID_ID",
+      });
+    }
 
     const ACTIVE_STATUSES = [
       "pending",
@@ -4251,6 +4268,18 @@ export const getOwnerAllBookings = async (req, res) => {
       }
     }
 
+    if (parsedCustomerId) {
+      query.customerId = parsedCustomerId;
+    }
+    if (parsedTechnicianId) {
+      if (query.technicianId !== undefined) {
+        query.$and = query.$and || [];
+        query.$and.push({ technicianId: parsedTechnicianId });
+      } else {
+        query.technicianId = parsedTechnicianId;
+      }
+    }
+
     if (String(hasNoShow).toLowerCase() === "true") {
       query.$and = query.$and || [];
       query.$and.push({
@@ -4284,7 +4313,15 @@ export const getOwnerAllBookings = async (req, res) => {
         orClauses.push({ $expr: { $regexMatch: { input: { $toString: "$_id" }, regex: `${shortId}$`, options: "i" } } });
       }
       if (matchedUsers.length > 0) {
-        orClauses.push({ customerId: { $in: matchedUsers.map((u) => u._id) } });
+        const matchedUserIds = matchedUsers.map((u) => u._id);
+        orClauses.push({ customerId: { $in: matchedUserIds } });
+        // The same name/phone may belong to a technician: find their bookings too.
+        const matchedTechs = await TechnicianProfile.find({ userId: { $in: matchedUserIds } })
+          .select("_id")
+          .lean();
+        if (matchedTechs.length > 0) {
+          orClauses.push({ technicianId: { $in: matchedTechs.map((t) => t._id) } });
+        }
       }
       if (matchedServices.length > 0) {
         orClauses.push({ serviceId: { $in: matchedServices.map((svc) => svc._id) } });

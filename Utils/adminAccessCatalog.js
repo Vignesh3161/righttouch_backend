@@ -11,7 +11,7 @@ export const ADMIN_MODULES = Object.freeze({
     key: "dashboard",
     label: "Operations Dashboard",
     description: "View operations KPIs and service bookings for assigned districts.",
-    paths: ["/dashboard"],
+    paths: ["/dashboard", "/insights"],
     actions: [
       { key: "view", label: "View Operations Overview", description: "View district service booking KPIs and recent activity." },
     ],

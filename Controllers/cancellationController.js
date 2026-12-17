@@ -23,6 +23,8 @@ import {
   saveDraftPolicy,
   validateCancellationRules,
 } from "../Utils/cancellationPolicy.js";
+import { resolveAdminSearchRefs } from "../Utils/adminSearch.js";
+import { parseObjectIdParam } from "../Utils/safeQuery.js";
 
 const BOOKING_TYPE_KEYS = new Set(["instant", "schedule", "scheduled"]);
 
@@ -58,12 +60,27 @@ const postManualCancellationFeeLedger = async (booking, amountPaise) => {
   });
 };
 
+// Technician name for cancellation rows (TechnicianProfile -> User).
+const TECHNICIAN_NAME_POPULATE = {
+  path: "technicianId",
+  select: "userId",
+  populate: { path: "userId", select: "fname lname" },
+};
+
 const serializeCancellation = (booking) => {
   const customer = booking.customerId;
   const service = booking.serviceId;
   const customerName = customer
     ? `${customer.fname || ""} ${customer.lname || ""}`.trim()
     : "";
+  // technicianId is populated with its userId (name) by the admin queries.
+  const technician = booking.technicianId;
+  const technicianUser =
+    technician && typeof technician === "object" ? technician.userId : null;
+  const technicianName =
+    technicianUser && typeof technicianUser === "object"
+      ? `${technicianUser.fname || ""} ${technicianUser.lname || ""}`.trim() || null
+      : null;
   const feePaise = Math.max(0, Number(booking.cancellationFeePaise) || 0);
   const collectedPaise = Math.max(0, Number(booking.cancellationFeeCollectedPaise) || 0);
   const refundAmountPaise = Math.max(0, Number(booking.cancellationRefundAmountPaise) || 0);
@@ -94,6 +111,10 @@ const serializeCancellation = (booking) => {
     customerName: customerName || "Customer",
     customerMobile: customer?.mobileNumber || null,
     serviceName: service?.serviceName || "Service",
+    customerId: customer?._id || customer || null,
+    technicianId:
+      technician && typeof technician === "object" ? technician._id || null : technician || null,
+    technicianName,
     districtId: booking.districtId || null,
     scheduledAt: booking.scheduledAt || null,
     createdAt: booking.createdAt || null,
@@ -280,6 +301,12 @@ export const listCancellations = async (req, res) => {
     const query = { status: { $in: ["cancelled", "canceled"] } };
     if (scopedDistrictIds) query.districtId = { $in: scopedDistrictIds };
 
+    const customerId = parseObjectIdParam(req.query.customerId, "customerId");
+    if (customerId) query.customerId = customerId;
+
+    const technicianId = parseObjectIdParam(req.query.technicianId, "technicianId");
+    if (technicianId) query.technicianId = technicianId;
+
     const pendingFeeCondition = {
       $and: [
         { $gt: [{ $ifNull: ["$cancellationFeePaise", 0] }, 0] },
@@ -324,14 +351,28 @@ export const listCancellations = async (req, res) => {
           pendingFeeCondition,
           {
             cancellationRefundStatus: {
-              $in: ["manual_refund_required", "manual_review", "failed", "unretryable"],
+              $in: [
+                "manual_refund_required",
+                "manual_review",
+                "failed",
+                "unretryable",
+                "unrefundable_source",
+              ],
             },
           },
         ],
       });
     }
 
-    const search = String(req.query.search || "").trim();
+    // "Refunds" tab: cancellations that have a refund at any stage.
+    const hasRefundFilter = String(req.query.hasRefund || "").toLowerCase();
+    if (["true", "1", "yes"].includes(hasRefundFilter)) {
+      andConditions.push({
+        cancellationRefundStatus: { $nin: [null, "", "not_required"] },
+      });
+    }
+
+    const search = String(req.query.search || "").trim().replace(/^#/, "").slice(0, 100);
     if (search) {
       const escaped = search.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, "\\$&");
       const regex = new RegExp(escaped, "i");
@@ -355,6 +396,10 @@ export const listCancellations = async (req, res) => {
       if (matchingCustomers.length > 0) {
         or.push({ customerId: { $in: matchingCustomers.map((row) => row._id) } });
       }
+      // Service name, and the technician by name/phone, as the list shows them.
+      const refs = await resolveAdminSearchRefs(search);
+      if (refs.serviceIds.length > 0) or.push({ serviceId: { $in: refs.serviceIds } });
+      if (refs.technicianIds.length > 0) or.push({ technicianId: { $in: refs.technicianIds } });
       andConditions.push({ $or: or });
     }
 
@@ -368,10 +413,11 @@ export const listCancellations = async (req, res) => {
         .skip((page - 1) * limit)
         .limit(limit)
         .select(
-          "bookingType status cancellationStatus cancelledBy cancelledAt cancelReason cancellationFeePaise cancellationFeeStatus cancellationFeeCollectedPaise cancellationRefundAmountPaise cancellationRefundStatus cancellationSettlementAt cancellationAdminNote customerId serviceId districtId scheduledAt createdAt"
+          "bookingType status cancellationStatus cancelledBy cancelledAt cancelReason cancellationFeePaise cancellationFeeStatus cancellationFeeCollectedPaise cancellationRefundAmountPaise cancellationRefundStatus cancellationSettlementAt cancellationAdminNote customerId technicianId serviceId districtId scheduledAt createdAt"
         )
         .populate("customerId", "fname lname mobileNumber")
         .populate("serviceId", "serviceName")
+        .populate(TECHNICIAN_NAME_POPULATE)
         .lean(),
       ServiceBooking.aggregate([
         { $match: query },
@@ -487,6 +533,7 @@ export const getCancellationDetail = async (req, res) => {
     const booking = await ServiceBooking.findById(id)
       .populate("customerId", "fname lname mobileNumber email")
       .populate("serviceId", "serviceName durationMinutes")
+      .populate(TECHNICIAN_NAME_POPULATE)
       .lean();
     if (!booking) {
       const err = new Error("Booking not found");
@@ -668,7 +715,8 @@ export const updateCancellationNote = async (req, res) => {
       { returnDocument: "after" }
     )
       .populate("customerId", "fname lname mobileNumber")
-      .populate("serviceId", "serviceName");
+      .populate("serviceId", "serviceName")
+      .populate(TECHNICIAN_NAME_POPULATE);
 
     await writeAuditLog({
       actor: req.user?.userId || null,

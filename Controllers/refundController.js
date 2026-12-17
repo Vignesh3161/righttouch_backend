@@ -29,6 +29,7 @@ import {
   buildRefundDistrictScopeFilter,
 } from "../Utils/refundScope.js";
 import { assertReportInAdminDistrict } from "../Utils/complaintDistrictScope.js";
+import { parseObjectIdParam } from "../Utils/safeQuery.js";
 
 const isFinanceStaff = (role) =>
   ["admin", "owner", "finance_approver"].includes(String(role || "").toLowerCase());
@@ -299,6 +300,7 @@ export const adminListRefunds = async (req, res) => {
       return fail(res, 400, "Invalid refund status filter");
     }
 
+    const customerId = parseObjectIdParam(req.query.customerId, "customerId");
     const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
     const limit = Math.min(
       200,
@@ -307,6 +309,7 @@ export const adminListRefunds = async (req, res) => {
     const scope = await buildRefundDistrictScopeFilter(req);
     const q = {
       ...(status ? { status } : {}),
+      ...(customerId ? { customerId } : {}),
       ...(scope || {}),
     };
 

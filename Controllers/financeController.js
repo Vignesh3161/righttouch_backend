@@ -8,6 +8,12 @@ import PlatformLedgerEntry from "../Schemas/PlatformLedgerEntry.js";
 import { toPaise, paiseToRupees } from "../Utils/money.js";
 import { buildPaymentDetailsSummary } from "../Utils/paymentReadModel.js";
 import { getTechnicianEarningsSummary } from "../Utils/technicianEarnings.js";
+import { containsRegex } from "../Utils/safeQuery.js";
+import {
+  normalizeAdminSearch,
+  buildIdClauses,
+  resolveAdminSearchRefs,
+} from "../Utils/adminSearch.js";
 
 /**
  * 💹 FINANCE TRACKING API
@@ -303,6 +309,21 @@ export const getFinanceBreakdown = async (req, res) => {
       }
     }
 
+    // Search across all bookings (not just the page on screen): booking id or
+    // short code, customer or technician name/phone, service name, payment id.
+    const search = normalizeAdminSearch(req.query.search);
+    if (search) {
+      const refs = await resolveAdminSearchRefs(search);
+      const or = [
+        ...buildIdClauses(search, "_id"),
+        { paymentProviderPaymentId: refs.regex },
+      ];
+      if (refs.userIds.length) or.push({ customerId: { $in: refs.userIds } });
+      if (refs.technicianIds.length) or.push({ technicianId: { $in: refs.technicianIds } });
+      if (refs.serviceIds.length) or.push({ serviceId: { $in: refs.serviceIds } });
+      query.$or = or;
+    }
+
     const [rows, total] = await Promise.all([
       ServiceBooking.find(query)
         .select(
@@ -412,6 +433,20 @@ export const getPaymentsLedger = async (req, res) => {
         end.setHours(23, 59, 59, 999);
         query.createdAt.$lte = end;
       }
+    }
+
+    // Search across all payments: payment or booking id / short code, the
+    // gateway's order and payment ids, and the item type.
+    const search = normalizeAdminSearch(req.query.search);
+    if (search) {
+      const regex = containsRegex(search);
+      query.$or = [
+        ...buildIdClauses(search, "_id"),
+        ...buildIdClauses(search, "bookingId"),
+        { providerOrderId: regex },
+        { providerPaymentId: regex },
+        { itemType: regex },
+      ];
     }
 
     const [rows, total] = await Promise.all([
