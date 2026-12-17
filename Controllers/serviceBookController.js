@@ -1639,6 +1639,7 @@ export const getTechnicianJobHistory = async (req, res) => {
       // Ensure technicianAmount is from service
       return {
         ...jobWithoutBaseAmount,
+        quantity: Math.max(1, Math.floor(Number(jobData.quantity) || 1)),
         technicianAmount: jobData.serviceId?.technicianAmount || jobData.technicianAmount || 0,
       };
     });
@@ -1795,6 +1796,7 @@ export const getTechnicianCurrentJobs = async (req, res) => {
       const responseData = {
         jobId: jobObj._id,
         ...buildJobScheduleFields(jobObj),
+        quantity: Math.max(1, Math.floor(Number(jobObj.quantity) || 1)),
         status: normalizeBookingStatus(jobObj.status),
         customer,
         technician,
@@ -1903,6 +1905,7 @@ export const getAllAcceptedJobs = async (req, res) => {
       const responseData = {
         jobId: jobObj._id,
         ...buildJobScheduleFields(jobObj),
+        quantity: Math.max(1, Math.floor(Number(jobObj.quantity) || 1)),
         status: normalizeBookingStatus(jobObj.status),
         customer,
         technician,
@@ -1949,6 +1952,7 @@ const formatScheduledJobPayload = (jobObj, userRole) => {
   const responseData = {
     jobId: jobObj._id,
     ...buildJobScheduleFields(jobObj),
+    quantity: Math.max(1, Math.floor(Number(jobObj.quantity) || 1)),
     status: normalizeBookingStatus(jobObj.status),
     customer,
     technician,

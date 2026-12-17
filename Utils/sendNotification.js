@@ -368,6 +368,35 @@ setInterval(() => {
  * - `options.deliverPush === false` is used by the legacy bulk path which
  *   sends one batched FCM call for all technicians.
  */
+export const buildNewJobPushData = ({
+  bookingId,
+  serviceId,
+  serviceName,
+  location,
+  expiresAt,
+  bookingType,
+  scheduledAt,
+  slotLabel,
+  tipAmountPaise,
+  technicianAmountPaise,
+} = {}) => {
+  const idStr = String(bookingId || "");
+  return {
+    type: "new_job",
+    bookingId: idStr,
+    bookingCode: idStr ? idStr.slice(-6).toUpperCase() : "",
+    serviceId: String(serviceId || ""),
+    serviceName: String(serviceName || ""),
+    location: String(location || ""),
+    expiresAt: String(expiresAt || ""),
+    bookingType: bookingType === "schedule" ? "schedule" : "instant",
+    scheduledAt: String(scheduledAt || ""),
+    slotLabel: String(slotLabel || ""),
+    tipAmountPaise: String(Math.max(Number(tipAmountPaise) || 0, 0)),
+    technicianAmountPaise: String(Math.max(Number(technicianAmountPaise) || 0, 0)),
+  };
+};
+
 export const notifyTechnicianOfNewJob = async (io, technicianId, jobData, broadcast, options = {}) => {
   let deliverPush = options.deliverPush !== false;
   const isScheduled = jobData?.bookingType === "schedule" || Boolean(jobData?.scheduledAt);
@@ -451,12 +480,6 @@ export const notifyTechnicianOfNewJob = async (io, technicianId, jobData, broadc
       ? { success: true, message: "Job alert emitted to live socket" }
       : { success: false, error: socketError };
 
-    // Scheduled offers: quiet hours and push cooldown are enforced only when
-    // no live socket is present. A foreground app already received job:new.
-    if (isScheduled && socketDelivered) {
-      deliverPush = false;
-    }
-
     const prefs = techProfile?.notificationPreferences || {};
     if (isScheduled && deliverPush && !socketDelivered &&
         isScheduledQuietHours(new Date(), prefs.quietHoursStart, prefs.quietHoursEnd)) {
@@ -500,16 +523,18 @@ export const notifyTechnicianOfNewJob = async (io, technicianId, jobData, broadc
       pushResult = await sendPushNotification(technicianId, {
         title: offerTitle,
         body: offerBody,
-        data: {
-          type: "new_job",
-          bookingId: String(jobDTO.bookingId || ""),
-          serviceId: String(jobDTO.serviceId || ""),
-          bookingType: String(jobDTO.bookingType || "instant"),
-          scheduledAt: String(jobDTO.scheduledAt || ""),
-          slotLabel: String(jobDTO.slotLabel || ""),
-          tipAmountPaise: String(jobDTO.tipAmountPaise || 0),
-          technicianAmountPaise: String(jobDTO.technicianAmountPaise || 0),
-        },
+        data: buildNewJobPushData({
+          bookingId: jobDTO.bookingId,
+          serviceId: jobDTO.serviceId,
+          serviceName: jobDTO.serviceName,
+          location: jobDTO.address,
+          expiresAt: jobData?.expiresAt || broadcast?.expiresAt || "",
+          bookingType: jobDTO.bookingType,
+          scheduledAt: jobDTO.scheduledAt,
+          slotLabel: jobDTO.slotLabel,
+          tipAmountPaise: jobDTO.tipAmountPaise,
+          technicianAmountPaise: jobDTO.technicianAmountPaise,
+        }),
       }, { recipientType: "technician" }).catch((err) => ({
         success: false,
         error: err.message,
@@ -583,15 +608,54 @@ export const sendPushNotificationBatch = async (recipientIds, payload, options =
   const recipientType = options.recipientType || "technician";
 
   try {
-    const stringIds = recipientIds.map(String);
+    const stringIds = [...new Set(recipientIds.map(String).filter(Boolean))];
+    const rawTokens = [];
+    const lookupUserIds = new Set(stringIds);
 
-    // ⚡ 1 SINGLE BATCH QUERY for all active tokens
+    if (recipientType === "technician") {
+      const techs = await TechnicianProfile.find({ _id: { $in: stringIds } })
+        .select("fcmTokens userId")
+        .lean()
+        .catch(() => []);
+      const techUserIds = [];
+      for (const tech of techs) {
+        if (Array.isArray(tech.fcmTokens)) rawTokens.push(...tech.fcmTokens);
+        if (tech.userId) {
+          const uid = String(tech.userId);
+          lookupUserIds.add(uid);
+          techUserIds.push(tech.userId);
+        }
+      }
+      if (techUserIds.length) {
+        const users = await User.find({ _id: { $in: techUserIds } })
+          .select("fcmTokens")
+          .lean()
+          .catch(() => []);
+        for (const u of users) {
+          if (Array.isArray(u.fcmTokens)) rawTokens.push(...u.fcmTokens);
+        }
+      }
+    } else {
+      const users = await User.find({ _id: { $in: stringIds } })
+        .select("fcmTokens")
+        .lean()
+        .catch(() => []);
+      for (const u of users) {
+        if (Array.isArray(u.fcmTokens)) rawTokens.push(...u.fcmTokens);
+      }
+    }
+
+    // ⚡ Query DeviceToken across resolved User IDs (and raw recipientIds for legacy compatibility)
     const deviceDocs = await DeviceToken.find({
-      userId: { $in: stringIds },
+      userId: { $in: [...lookupUserIds] },
       isActive: true,
     }).select("userId fcmToken").lean().catch(() => []);
 
-    const tokens = [...new Set(deviceDocs.map(d => d.fcmToken).filter(t => typeof t === "string" && t.trim().length > 10))];
+    for (const d of deviceDocs) {
+      if (d?.fcmToken) rawTokens.push(d.fcmToken);
+    }
+
+    const tokens = [...new Set(rawTokens.filter(t => typeof t === "string" && t.trim().length > 10))];
 
     if (!tokens.length) {
       return { success: true, skipped: true, reason: "no_fcm_tokens" };
@@ -629,18 +693,24 @@ export const broadcastJobToTechnicians = async (io, technicianIds, jobData, broa
     // ⚡ 2. BATCH FCM PUSH IN BACKGROUND (1 Query, Non-blocking)
     const batchTipPaise = Math.max(Number(jobData.tipAmountPaise) || 0, 0);
     const pushPayload = {
-      title: "🆕 New Job Available",
+      title: jobData.bookingType === "schedule" ? "🗓 New Scheduled Job Available" : "🆕 New Job Available",
       body:
-        `New ${jobData.serviceName || "service"} job in your area` +
+        (jobData.bookingType === "schedule"
+          ? `Scheduled ${jobData.serviceName || "service"}${jobData.slotLabel ? ` · ${jobData.slotLabel}` : ""}`
+          : `New ${jobData.serviceName || "service"} job in your area`) +
         (batchTipPaise > 0 ? ` · Tip ₹${(batchTipPaise / 100).toFixed(0)}` : ""),
-      data: {
-        type: "new_job",
-        bookingId: String(jobData.bookingId || ""),
-        serviceId: String(jobData.serviceId || ""),
-        scheduledAt: String(jobData.scheduledAt || ""),
-        tipAmountPaise: String(batchTipPaise),
-        technicianAmountPaise: String(Math.max(Number(jobData.technicianAmountPaise) || 0, 0)),
-      },
+      data: buildNewJobPushData({
+        bookingId: jobData.bookingId,
+        serviceId: jobData.serviceId,
+        serviceName: jobData.serviceName,
+        location: jobData.address,
+        expiresAt: jobData.expiresAt,
+        bookingType: jobData.bookingType,
+        scheduledAt: jobData.scheduledAt,
+        slotLabel: jobData.slotLabel,
+        tipAmountPaise: batchTipPaise,
+        technicianAmountPaise: jobData.technicianAmountPaise,
+      }),
     };
 
     sendPushNotificationBatch(technicianIds, pushPayload, { recipientType: "technician" }).catch((e) =>

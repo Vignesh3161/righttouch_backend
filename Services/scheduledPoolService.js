@@ -31,7 +31,8 @@ import {
 import { evaluateJobFeasibility, loadCommittedQueues, matchAndBroadcastBooking } from "../Utils/technicianMatching.js";
 import { computeBookingSlaState, buildSlaMongoClauses } from "../Utils/bookingSla.js";
 import { emitAdminDashboardEvent } from "../Utils/adminRealtime.js";
-import { SOCKET_EVENTS } from "../Utils/socketConstants.js";
+import { SOCKET_EVENTS, SOCKET_ROOMS } from "../Utils/socketConstants.js";
+import { getIo } from "../Utils/ioAccess.js";
 import {
   confirmScheduledSlot,
   confirmSlotCapacity,
@@ -110,6 +111,7 @@ const publicPoolJob = (booking, eligibility, now) => {
     serviceName: service.serviceName || "Service",
     description: service.description || null,
     durationMinutes: booking.estimatedDurationMinutes || service.durationMinutes || 60,
+    quantity: Math.max(1, Math.floor(Number(booking.quantity) || 1)),
     scheduledAt: booking.scheduledAt,
     scheduledDateLocal: booking.scheduledDateLocal || null,
     scheduledTimeLocal: booking.scheduledTimeLocal || null,
@@ -1085,7 +1087,7 @@ export const getAdminEligibleTechniciansForBooking = async ({
  * reassigns a booking to them. Never throws and never blocks the request:
  * the assignment is already committed when this runs.
  */
-const notifyTechnicianAssignedByAdmin = (booking, technicianProfileId) => {
+export const notifyTechnicianAssignedByAdmin = (booking, technicianProfileId, io = null) => {
   const run = async () => {
     if (!booking?._id || !technicianProfileId) return;
     let serviceName = booking.serviceId?.serviceName || booking.serviceName || null;
@@ -1096,6 +1098,7 @@ const notifyTechnicianAssignedByAdmin = (booking, technicianProfileId) => {
       serviceName = svc?.serviceName || null;
     }
     const isScheduled = booking.bookingType === "schedule";
+    const normalizedBookingType = isScheduled ? "schedule" : (booking.bookingType || "instant");
     const whenText = isScheduled && booking.scheduledAt
       ? new Date(booking.scheduledAt).toLocaleString("en-IN", {
           timeZone: "Asia/Kolkata",
@@ -1106,6 +1109,30 @@ const notifyTechnicianAssignedByAdmin = (booking, technicianProfileId) => {
         })
       : null;
     const bookingId = String(booking._id);
+    const bookingCode = bookingId.slice(-6).toUpperCase();
+    const resolvedServiceName = serviceName || "Service";
+
+    const liveIo = io || getIo();
+    if (liveIo) {
+      try {
+        liveIo.to(SOCKET_ROOMS.TECHNICIAN(technicianProfileId)).emit(SOCKET_EVENTS.NOTIFICATION_NEW, {
+          id: `admin_assign-${bookingId}-${technicianProfileId}`,
+          type: "JOB_ASSIGNED_BY_ADMIN",
+          eventType: "JOB_ASSIGNED_BY_ADMIN",
+          title: "📋 New job assigned to you",
+          message: `New ${resolvedServiceName} job${whenText ? " on " + whenText : ""} has been assigned to you. Open the app to see the details.`,
+          bookingId,
+          bookingCode,
+          bookingType: normalizedBookingType,
+          serviceName: resolvedServiceName,
+          whenText,
+          createdAt: new Date().toISOString(),
+        });
+      } catch (err) {
+        console.warn(`[ADMIN_ASSIGN_NOTIFY] socket emit warning booking=${bookingId}: ${err.message}`);
+      }
+    }
+
     await notify({
       eventType: "JOB_ASSIGNED_BY_ADMIN",
       recipientId: technicianProfileId,
@@ -1113,9 +1140,9 @@ const notifyTechnicianAssignedByAdmin = (booking, technicianProfileId) => {
       data: {
         eventType: "JOB_ASSIGNED_BY_ADMIN",
         bookingId,
-        bookingCode: bookingId.slice(-6).toUpperCase(),
-        bookingType: booking.bookingType || null,
-        serviceName: serviceName || "Service",
+        bookingCode,
+        bookingType: normalizedBookingType,
+        serviceName: resolvedServiceName,
         whenText,
       },
       source: { type: "booking", id: bookingId },
@@ -1356,7 +1383,7 @@ export const adminAssignScheduledPoolBooking = async ({
         assignedBy: String(adminUser?.userId || ""),
       });
     }
-    notifyTechnicianAssignedByAdmin(booking, technicianProfileId);
+    notifyTechnicianAssignedByAdmin(booking, technicianProfileId, io);
 
     return booking;
   } catch (error) {
@@ -1656,7 +1683,7 @@ export const adminReassignBooking = async ({
         }
       );
     }
-    notifyTechnicianAssignedByAdmin(updatedBooking, toTechnicianId);
+    notifyTechnicianAssignedByAdmin(updatedBooking, toTechnicianId, io);
 
     return updatedBooking;
   } catch (error) {
@@ -2337,7 +2364,7 @@ export const adminAssignInstantBooking = async ({
         assignedBy: String(adminUser?.userId || ""),
       });
     }
-    notifyTechnicianAssignedByAdmin(booking, technicianProfileId);
+    notifyTechnicianAssignedByAdmin(booking, technicianProfileId, io);
 
     return booking;
   } catch (error) {

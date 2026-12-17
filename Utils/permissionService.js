@@ -181,23 +181,24 @@ export const upsertPermissions = async ({
 
   buildUpdate(existing);
 
+  const setOnInsertFields = {
+    userId,
+    role: normRole,
+    deviceId,
+  };
+  for (const key of ALL_PERMISSION_KEYS) {
+    if (!(key in parsed)) {
+      setOnInsertFields[`permissions.${key}`] = { status: "not_requested", updatedAt: now };
+    }
+  }
+
   const doc = await Permission.findOneAndUpdate(
     { userId, deviceId },
     {
       $set: setFields,
-      $setOnInsert: {
-        userId,
-        role: normRole,
-        deviceId,
-        permissions: {
-          location: { status: "not_requested", updatedAt: now },
-          camera: { status: "not_requested", updatedAt: now },
-          notification: { status: "not_requested", updatedAt: now },
-          microphone: { status: "not_requested", updatedAt: now },
-        },
-      },
+      $setOnInsert: setOnInsertFields,
     },
-    { upsert: true, returnDocument: "after", setDefaultsOnInsert: true }
+    { upsert: true, returnDocument: "after", setDefaultsOnInsert: false }
   ).lean();
 
   if (historyWrites.length) {

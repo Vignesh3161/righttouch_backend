@@ -230,6 +230,56 @@ const withTimeout = (promise, ms, label) =>
  * On transport failure returns { success:false, error, retryable:true } so
  * callers/outboxes can retry instead of silently treating the send as done.
  */
+export const buildFcmMulticastMessage = (tokens, { title, body, data = {}, badge = 1 } = {}) => {
+  const stringData = Object.fromEntries(
+    Object.entries(data || {}).map(([k, v]) => [k, String(v ?? "")])
+  );
+  const badgeCount = Number(badge) || 1;
+  const androidIcon = process.env.FCM_ANDROID_ICON?.trim();
+
+  return {
+    tokens,
+    notification: {
+      title: title || "RightTouch Alert",
+      body: body || "",
+    },
+    data: stringData,
+    android: {
+      priority: "high",
+      ttl: 86400 * 1000, // 24 hours
+      notification: {
+        channelId: "righttouch_alerts",
+        ...(androidIcon ? { icon: androidIcon } : {}),
+        color: "#16A34A",
+        sound: "default",
+        priority: "high",
+        visibility: "public",
+        notificationCount: badgeCount,
+        defaultSound: true,
+        defaultVibrateTimings: true,
+        // A re-sent job replaces its earlier notification instead of stacking.
+        ...(stringData.type === "new_job" && stringData.bookingId ? { tag: `job-${stringData.bookingId}` } : {}),
+      },
+    },
+    apns: {
+      headers: {
+        "apns-push-type": "alert",
+        "apns-priority": "10",
+      },
+      payload: {
+        aps: {
+          alert: {
+            title: title || "RightTouch Alert",
+            body: body || "",
+          },
+          badge: badgeCount,
+          sound: "default",
+        },
+      },
+    },
+  };
+};
+
 export const sendFcmMulticast = async (tokens, { title, body, data = {}, badge = 1 }) => {
   const fcmApp = getFcmApp();
   if (!fcmApp) return { skipped: true, reason: "fcm_not_configured" };
@@ -240,47 +290,7 @@ export const sendFcmMulticast = async (tokens, { title, body, data = {}, badge =
 
   try {
     const messaging = getMessaging(fcmApp);
-    const message = {
-      tokens,
-      notification: {
-        title: title || "RightTouch Alert",
-        body: body || "",
-      },
-      data: Object.fromEntries(
-        Object.entries(data || {}).map(([k, v]) => [k, String(v ?? "")])
-      ),
-      android: {
-        priority: "high",
-        ttl: 86400 * 1000, // 24 hours
-        notification: {
-          channelId: "righttouch_alerts",
-          icon: "ic_notification",
-          color: "#16A34A",
-          sound: "default",
-          priority: "high",
-          defaultSound: true,
-          defaultVibrateTimings: true,
-          // A re-sent job replaces its earlier notification instead of stacking.
-          ...(data?.type === "new_job" && data.bookingId ? { tag: `job-${data.bookingId}` } : {}),
-        },
-      },
-      apns: {
-        headers: {
-          "apns-push-type": "alert",
-          "apns-priority": "10",
-        },
-        payload: {
-          aps: {
-            alert: {
-              title: title || "RightTouch Alert",
-              body: body || "",
-            },
-            badge: Number(badge) || 1,
-            sound: "default",
-          },
-        },
-      },
-    };
+    const message = buildFcmMulticastMessage(tokens, { title, body, data, badge });
 
     const resp = await withTimeout(
       messaging.sendEachForMulticast(message),

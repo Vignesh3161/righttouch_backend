@@ -65,6 +65,7 @@ export const toJobNewDTO = (jobData, broadcast) => {
     serviceType: jobData?.serviceType,
     description: jobData?.description,
     duration: jobData?.duration,
+    quantity: Math.max(1, Math.floor(Number(jobData?.quantity) || 1)),
     bookingType: jobData?.bookingType === "schedule" ? "schedule" : "instant",
     customerName: jobData?.customerName || "Customer",
     customerMobile: jobData?.customerMobile || "",

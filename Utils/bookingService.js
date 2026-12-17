@@ -189,6 +189,8 @@ export const buildServiceBookingDoc = async ({
 }) => {
   const now = new Date();
 
+  const normalizedQuantity = Math.max(1, Math.floor(Number(quantity) || 1));
+
   // The owner-entered price is the customer-facing TOTAL. Use the live
   // resolved selling price (handles ₹0 / 100% discounts safely); the
   // discount off MRP is recorded for the breakdown and reflected in total.
@@ -198,8 +200,8 @@ export const buildServiceBookingDoc = async ({
   const inclusivePricePaise =
     baseAmountOverride !== null && baseAmountOverride !== undefined
       ? Math.round(Number(baseAmountOverride) * 100)
-      : unitPricePaise * quantity;
-  const mrpPaise = Math.max(0, Math.round((Number(service.serviceCost) || 0) * 100)) * quantity;
+      : unitPricePaise * normalizedQuantity;
+  const mrpPaise = Math.max(0, Math.round((Number(service.serviceCost) || 0) * 100)) * normalizedQuantity;
   const discountPaise = Math.max(mrpPaise - inclusivePricePaise, 0);
 
   const snapshot = await resolveCommissionSnapshot({
@@ -241,6 +243,7 @@ export const buildServiceBookingDoc = async ({
     districtId: districtId || null,
     cityZoneId: cityZoneId || null,
     bookingType,
+    quantity: normalizedQuantity,
     baseAmount: paiseToRupees(snapshot.baseAmountPaise),
     financialSnapshot: snapshot,
     scheduledAt,

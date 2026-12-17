@@ -73,6 +73,12 @@ const serviceBookingSchema = new mongoose.Schema(
     },
 
     // 💰 PRICE SNAPSHOT
+    quantity: {
+      type: Number,
+      default: 1,
+      min: 1,
+    },
+
     baseAmount: {
       type: Number,
       required: true,
