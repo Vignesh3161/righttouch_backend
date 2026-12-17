@@ -14,6 +14,11 @@ export const downloadDatabaseZip = async (req, res) => {
   const actorRole = req.user?.role || null;
 
   try {
+    // Override the 60s global timeout in index.js so large ZIP streams aren't cut off.
+    if (typeof res.setTimeout === "function") {
+      res.setTimeout(300000);
+    }
+
     const rawPassword = req.body?.password;
     if (typeof rawPassword !== "string" || rawPassword.length === 0) {
       return fail(res, 400, "Password is required to download the database", {}, {
