@@ -314,12 +314,16 @@ export const listCancellations = async (req, res) => {
         { $ne: [{ $ifNull: ["$cancellationFeeStatus", "not_collected"] }, "waived"] },
       ],
     };
+    const pendingFeeQuery = {
+      cancellationFeePaise: { $gt: 0 },
+      cancellationFeeStatus: { $nin: ["collected", "waived"] },
+    };
 
     const andConditions = [];
 
     const feeStatusFilter = String(req.query.feeStatus || "").trim().toLowerCase();
     if (feeStatusFilter === "pending") {
-      andConditions.push(pendingFeeCondition);
+      andConditions.push(pendingFeeQuery);
     } else if (["collected", "waived", "not_collected", "disputed"].includes(feeStatusFilter)) {
       query.cancellationFeeStatus = feeStatusFilter;
     }
@@ -348,7 +352,7 @@ export const listCancellations = async (req, res) => {
     if (["true", "1", "yes"].includes(needsActionFilter)) {
       andConditions.push({
         $or: [
-          pendingFeeCondition,
+          pendingFeeQuery,
           {
             cancellationRefundStatus: {
               $in: [

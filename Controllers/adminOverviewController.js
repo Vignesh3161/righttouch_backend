@@ -91,13 +91,11 @@ export const getOverviewRangeBounds = (rawRange = "today", now = new Date()) => 
   };
 };
 
-// Matches Controllers/cancellationController.js:284-290
+// Matches Controllers/cancellationController.js pending-fee semantics using
+// standard query operators so countDocuments() never gets bare $gt/$ne/$ifNull.
 const PENDING_CANCELLATION_FEE_CONDITION = {
-  $and: [
-    { $gt: [{ $ifNull: ["$cancellationFeePaise", 0] }, 0] },
-    { $ne: [{ $ifNull: ["$cancellationFeeStatus", "not_collected"] }, "collected"] },
-    { $ne: [{ $ifNull: ["$cancellationFeeStatus", "not_collected"] }, "waived"] },
-  ],
+  cancellationFeePaise: { $gt: 0 },
+  cancellationFeeStatus: { $nin: ["collected", "waived"] },
 };
 
 // Matches Controllers/financeController.js:79-85
