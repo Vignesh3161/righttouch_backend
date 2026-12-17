@@ -758,9 +758,31 @@ export const broadcastPendingJobsToTechnician = async (technicianProfileId, io, 
         const existing = await JobBroadcast.findOne({
           bookingId: booking._id,
           technicianId: tech._id,
-        }).select("status");
+        }).select("status expiresAt version").lean();
 
         if (existing && ["accepted", "rejected"].includes(existing.status)) {
+          continue;
+        }
+
+        // Idempotent guard: an active unexpired `sent` broadcast already exposes this
+        // booking on `my-jobs` and `jobs_list`. Skipping version bumps & re-enqueueing
+        // prevents repeated 30s location pings from churning broadcast versions or
+        // racing into `stale_broadcast`.
+        const isLiveUnexpired =
+          existing &&
+          existing.status === "sent" &&
+          existing.expiresAt &&
+          new Date(existing.expiresAt).getTime() > Date.now();
+        if (isLiveUnexpired) {
+          if (booking.status === "pending") {
+            await ServiceBooking.updateOne(
+              { _id: booking._id, status: "pending", technicianId: null },
+              {
+                $set: { status: "broadcasted", broadcastedAt: new Date(), assignmentStatus: "broadcasted" },
+                $inc: { activeBroadcastVersion: 1, version: 1 },
+              }
+            ).catch(() => {});
+          }
           continue;
         }
 
@@ -796,6 +818,13 @@ export const broadcastPendingJobsToTechnician = async (technicianProfileId, io, 
             scheduledOfferBookingIds.add(String(booking._id));
             scheduledOfferCount += 1;
           }
+          await ServiceBooking.updateOne(
+            { _id: booking._id, status: { $in: ["pending", "broadcasted"] }, technicianId: null },
+            {
+              $set: { status: "broadcasted", broadcastedAt: new Date(), assignmentStatus: "broadcasted" },
+              $inc: { activeBroadcastVersion: 1, version: 1 },
+            }
+          ).catch(() => {});
 
           const service = serviceById.get(String(booking.serviceId));
           const jobLocation = resolveBookingJobLocation(booking);
@@ -810,6 +839,7 @@ export const broadcastPendingJobsToTechnician = async (technicianProfileId, io, 
               serviceType: service?.serviceType,
               description: service?.description,
               duration: service?.duration,
+              quantity: Math.max(1, Math.floor(Number(booking.quantity) || 1)),
               ...buildJobScheduleFields(booking),
               customerName: jobLocation.customerName,
               customerMobile: jobLocation.customerMobile,
@@ -1761,6 +1791,7 @@ export const matchAndBroadcastBooking = async (bookingId, io, traceId) => {
       description: service.description,
       duration: service.duration,
       durationMinutes: service.durationMinutes ?? booking.estimatedDurationMinutes ?? 60,
+      quantity: Math.max(1, Math.floor(Number(booking.quantity) || 1)),
       ...buildJobScheduleFields(booking),
       customerName: jobLocation.customerName,
       customerMobile: jobLocation.customerMobile,

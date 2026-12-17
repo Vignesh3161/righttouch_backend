@@ -189,6 +189,7 @@ export const fetchTechnicianJobsInternal = async (technicianProfileId) => {
             serviceType: booking.serviceId?.serviceType || "General",
             description: booking.serviceId?.description || "",
             duration: booking.serviceId?.duration || "Flexible",
+            quantity: Math.max(1, Math.floor(Number(booking.quantity) || 1)),
             customerName: customerName,
             customerMobile: booking.customerId?.mobileNumber || jobLocation.customerMobile || "",
             address: jobLocation.address,

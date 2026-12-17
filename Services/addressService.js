@@ -40,53 +40,194 @@ const AddressCounter =
     )
   );
 
-/**
- * Searches address using LocationIQ text search.
- */
-export const searchAddressInternal = async (queryText) => {
-  const apiKey = process.env.GEOCODING_API_KEY;
-  const url = `https://us1.locationiq.com/v1/search.php?key=${apiKey}&q=${encodeURIComponent(queryText)}&format=json&addressdetails=1&limit=1`;
-  const response = await axios.get(url, { headers: { "User-Agent": "MappBackendNodeJS/1.0" } });
+const INDIAN_PINCODE_RE = /\b([1-9]\d{2})\s?(\d{3})\b/;
 
-  if (!response.data || response.data.length === 0) {
+export const extractIndianPincode = (rawPostcode, fallbackText = "") => {
+  for (const candidate of [rawPostcode, fallbackText]) {
+    if (!candidate) continue;
+    const match = INDIAN_PINCODE_RE.exec(String(candidate));
+    if (match) return `${match[1]}${match[2]}`;
+  }
+  return "";
+};
+
+export const parseGeocoderPlace = (raw, fallbackLat = null, fallbackLng = null) => {
+  if (!raw || typeof raw !== "object" || raw.error) return null;
+  const addr = raw.address && typeof raw.address === "object" ? raw.address : {};
+  const displayName =
+    (typeof raw.display_name === "string" && raw.display_name.trim()) || "";
+
+  const isUsefulPart = (val) => {
+    if (typeof val !== "string") return false;
+    const t = val.trim();
+    if (!t || /^\d+$/.test(t) || t.toLowerCase() === "unnamed road") return false;
+    return true;
+  };
+
+  const localityCandidates = [
+    addr.suburb,
+    addr.neighbourhood,
+    addr.quarter,
+    addr.city_district,
+    addr.residential,
+    addr.hamlet,
+    addr.village,
+    addr.town,
+    addr.road,
+  ];
+  const locality =
+    localityCandidates.find(isUsefulPart)?.trim() ||
+    displayName.split(",").map((s) => s.trim()).find(isUsefulPart) ||
+    "";
+
+  const cityCandidates = [
+    addr.city,
+    addr.town,
+    addr.city_district,
+    addr.state_district,
+    addr.district,
+    addr.county,
+    addr.village,
+  ];
+  const city = cityCandidates.find(isUsefulPart)?.trim() || "";
+  const state = (addr.state || addr.region || "").toString().trim();
+  const pincode = extractIndianPincode(addr.postcode || addr.postal_code, displayName);
+
+  const lat = Number.isFinite(Number(raw.lat)) ? parseFloat(raw.lat) : fallbackLat;
+  const lng = Number.isFinite(Number(raw.lon)) ? parseFloat(raw.lon) : fallbackLng;
+  if (!displayName && (!Number.isFinite(lat) || !Number.isFinite(lng))) return null;
+
+  return {
+    displayName,
+    addressLine: displayName,
+    locality,
+    city,
+    state,
+    pincode,
+    latitude: lat,
+    longitude: lng,
+  };
+};
+
+const mergeParsedPlaces = (primary, secondary) => {
+  if (!primary) return secondary;
+  if (!secondary) return primary;
+  return {
+    displayName: primary.displayName || secondary.displayName,
+    addressLine: primary.addressLine || secondary.addressLine,
+    locality: primary.locality || secondary.locality,
+    city: primary.city || secondary.city,
+    state: primary.state || secondary.state,
+    pincode: primary.pincode || secondary.pincode,
+    latitude: primary.latitude ?? secondary.latitude,
+    longitude: primary.longitude ?? secondary.longitude,
+  };
+};
+
+const NOMINATIM_HEADERS = {
+  "User-Agent": "RightTouchBackend/1.0 (partner-support@righttouch.com)",
+  "Accept-Language": "en",
+};
+
+/**
+ * Searches address using LocationIQ text search, falling back to Nominatim.
+ */
+export const searchAddressInternal = async (queryText, options = {}) => {
+  const q = typeof queryText === "string" ? queryText.trim() : "";
+  if (!q) {
+    const err = new Error("Search query q is required");
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const httpGet = options.httpGet || axios.get;
+  const apiKey = options.apiKey !== undefined ? options.apiKey : process.env.GEOCODING_API_KEY;
+  let parsedResults = [];
+
+  if (apiKey) {
+    try {
+      const url = `https://us1.locationiq.com/v1/search.php?key=${apiKey}&q=${encodeURIComponent(q)}&format=json&addressdetails=1&countrycodes=in&limit=5&normalizeaddress=1&accept-language=en`;
+      const response = await httpGet(url, { headers: NOMINATIM_HEADERS, timeout: 6000 });
+      if (Array.isArray(response?.data)) {
+        parsedResults = response.data.map((r) => parseGeocoderPlace(r)).filter(Boolean);
+      }
+    } catch {
+      /* fall back to Nominatim */
+    }
+  }
+
+  if (parsedResults.length === 0) {
+    const nomUrl = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(q)}&format=jsonv2&addressdetails=1&countrycodes=in&limit=5&accept-language=en`;
+    const response = await httpGet(nomUrl, { headers: NOMINATIM_HEADERS, timeout: 6000 });
+    if (Array.isArray(response?.data)) {
+      parsedResults = response.data.map((r) => parseGeocoderPlace(r)).filter(Boolean);
+    }
+  }
+
+  if (parsedResults.length === 0) {
     const err = new Error("Address fetch failed, no results");
     err.statusCode = 404;
     throw err;
   }
 
-  const result = response.data[0];
+  const first = parsedResults[0];
   return {
-    addressLine: result.display_name,
-    city: result.address?.city || result.address?.town || result.address?.county,
-    state: result.address?.state,
-    pincode: result.address?.postcode,
-    latitude: parseFloat(result.lat),
-    longitude: parseFloat(result.lon),
+    ...first,
+    results: parsedResults,
   };
 };
 
 /**
- * Reverse geocodes latitude/longitude using LocationIQ.
+ * Reverse geocodes latitude/longitude using LocationIQ, enriching missing
+ * address/pincode fields from Nominatim fallback.
  */
-export const reverseAddressInternal = async (lat, lng) => {
-  const apiKey = process.env.GEOCODING_API_KEY;
-  const url = `https://us1.locationiq.com/v1/reverse.php?key=${apiKey}&lat=${lat}&lon=${lng}&format=json`;
-  const response = await axios.get(url, { headers: { "User-Agent": "MappBackendNodeJS/1.0" } });
-  const result = response.data;
+export const reverseAddressInternal = async (lat, lng, options = {}) => {
+  const la = parseFloat(lat);
+  const ln = parseFloat(lng);
+  const httpGet = options.httpGet || axios.get;
+  const apiKey = options.apiKey !== undefined ? options.apiKey : process.env.GEOCODING_API_KEY;
 
-  if (result.error) {
-    const err = new Error(result.error);
+  let primary = null;
+  let lastErrorMessage = null;
+
+  if (apiKey) {
+    try {
+      const url = `https://us1.locationiq.com/v1/reverse.php?key=${apiKey}&lat=${la}&lon=${ln}&format=json&addressdetails=1&zoom=18&normalizeaddress=1&accept-language=en`;
+      const response = await httpGet(url, { headers: NOMINATIM_HEADERS, timeout: 6000 });
+      if (response?.data?.error) {
+        lastErrorMessage = response.data.error;
+      } else {
+        primary = parseGeocoderPlace(response?.data, la, ln);
+      }
+    } catch (e) {
+      lastErrorMessage = e.message;
+    }
+  }
+
+  // Fallback / enrichment when LocationIQ failed or omitted pincode/locality/city.
+  if (!primary || !primary.pincode || !primary.locality || !primary.city) {
+    try {
+      const nomUrl = `https://nominatim.openstreetmap.org/reverse?lat=${la}&lon=${ln}&format=jsonv2&addressdetails=1&zoom=18&accept-language=en`;
+      const nomResp = await httpGet(nomUrl, { headers: NOMINATIM_HEADERS, timeout: 6000 });
+      if (nomResp?.data && !nomResp.data.error) {
+        const nomPlace = parseGeocoderPlace(nomResp.data, la, ln);
+        primary = mergeParsedPlaces(primary, nomPlace);
+      }
+    } catch (e) {
+      lastErrorMessage = lastErrorMessage || e.message;
+    }
+  }
+
+  if (!primary) {
+    const err = new Error(lastErrorMessage || "Unable to geocode");
     err.statusCode = 400;
     throw err;
   }
 
   return {
-    addressLine: result.display_name,
-    city: result.address?.city || result.address?.town || result.address?.county,
-    state: result.address?.state,
-    pincode: result.address?.postcode,
-    latitude: parseFloat(lat),
-    longitude: parseFloat(lng),
+    ...primary,
+    latitude: la,
+    longitude: ln,
   };
 };
 
