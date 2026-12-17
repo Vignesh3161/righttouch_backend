@@ -60,6 +60,7 @@ import adminTechnicianDistrictRoutes from "./Routes/adminTechnicianDistrictRoute
 import adminZoneRoutes from "./Routes/adminZones.js";
 import adminPermissionRoutes from "./Routes/adminPermissionRoutes.js";
 import adminOverviewRoutes from "./Routes/adminOverviewRoutes.js";
+import adminExportRoutes from "./Routes/adminExportRoutes.js";
 import adminUserRoutes from "./Routes/adminUserRoutes.js";
 import adminProductDashboardRoutes from "./Routes/adminProductDashboardRoutes.js";
 import adminServiceAvailabilityRoutes from "./Routes/adminServiceAvailabilityRoutes.js";
@@ -190,7 +191,7 @@ App.use(cors({
     "Cache-Control",
     "Pragma",
   ],
-  exposedHeaders: ["x-new-token", "x-rtb-fingerprint-id", "request-id", "x-request-id"],
+  exposedHeaders: ["x-new-token", "x-rtb-fingerprint-id", "request-id", "x-request-id", "Content-Disposition"],
   optionsSuccessStatus: 204,
 }));
 App.use(helmet({
@@ -808,6 +809,7 @@ App.use("/api/admin/payments", adminPaymentRoutes);
 App.use("/api/admin/notifications", Auth, authorizeRoles("Admin", "Owner"), notificationRoutes);
 App.use("/api/admin/permissions", adminPermissionRoutes);
 App.use("/api/admin", adminOverviewRoutes);
+App.use("/api/admin", adminExportRoutes);
 App.use("/api/admin", adminUserRoutes);
 
 /* --------------------------------------------------------------------------
