@@ -12,7 +12,7 @@ import { getTechnicianJobEligibility } from "../Utils/technicianEligibility.js";
 import { getSignedKycUrl } from "../Utils/bunnyUpload.js";
 import { maskAadhaar, maskPan, maskAccount, maskUpi, maskIfsc, hashAccountNumber, fingerprintBankDetails } from "../Utils/kycPrivacy.js";
 import { writeAuditLog } from "../Utils/audit.js";
-import { notify } from "../Services/notificationService.js";
+import { notify, notifyAdmins } from "../Services/notificationService.js";
 import {
   getDekForKycDoc,
   getOrCreateDekForKycDoc,
@@ -363,6 +363,17 @@ export const submitTechnicianBankDetails = async (req, res) => {
         metadata: { technicianId: String(technicianProfileId), accountLast4: maskAccount(processedBankDetails.accountNumber) },
       }).catch(() => {});
       emitAdminDashboardEvent("bank_change:new", { technicianId: String(technicianProfileId) });
+      notifyAdmins({
+        eventType: "BANK_CHANGE_REQUESTED",
+        data: {
+          technicianId: String(technicianProfileId),
+          bankName: processedBankDetails.bankName || "",
+          accountLast4: maskAccount(processedBankDetails.accountNumber),
+        },
+        source: { type: "TechnicianKyc", id: String(kyc._id) },
+        correlationId: String(kyc._id),
+        idempotencyKey: `bank-change-req:${kyc._id}:${kyc.pendingBankChange.requestedAt.getTime()}`,
+      }).catch(() => {});
       return res.status(202).json({
         success: true,
         code: "BANK_CHANGE_PENDING",
@@ -1161,16 +1172,26 @@ export const listBankChangeRequests = async (req, res) => {
       const techIds = await TechnicianProfile.find(techFilter).distinct("_id");
       filter.technicianId = { $in: techIds };
     }
-    const rows = await TechnicianKyc.find(filter).sort({ "pendingBankChange.requestedAt": -1 }).limit(200);
+    const rows = await TechnicianKyc.find(filter)
+      .populate("pendingBankChange.reviewedBy", "fname lname email role")
+      .sort({ "pendingBankChange.requestedAt": -1 })
+      .limit(200);
     const result = [];
     for (const kyc of rows) {
       const dek = await getDekForKycDoc(kyc);
-      const current = decryptBankDetails(kyc.bankDetails, dek) || {};
+      const currentRaw =
+        kyc.pendingBankChange?.status === "approved" && kyc.pendingBankChange?.previousDetails
+          ? kyc.pendingBankChange.previousDetails
+          : kyc.bankDetails;
+      const current = decryptBankDetails(currentRaw, dek) || {};
       const next = decryptBankDetails(kyc.pendingBankChange?.details, dek) || {};
       const tech = await TechnicianProfile.findById(kyc.technicianId)
-        .select("userId")
-        .populate({ path: "userId", select: "fname lname mobileNumber" })
+        .select("userId workStatus")
+        .populate({ path: "userId", select: "fname lname mobileNumber email" })
         .lean();
+      const reviewer = kyc.pendingBankChange?.reviewedBy && typeof kyc.pendingBankChange.reviewedBy === "object"
+        ? kyc.pendingBankChange.reviewedBy
+        : null;
       const view = (b) => ({
         accountHolderName: b.accountHolderName || null,
         bankName: b.bankName || null,
@@ -1183,9 +1204,14 @@ export const listBankChangeRequests = async (req, res) => {
         technicianId: String(kyc.technicianId),
         technicianName: [tech?.userId?.fname, tech?.userId?.lname].filter(Boolean).join(" ") || null,
         technicianMobile: tech?.userId?.mobileNumber || null,
+        technicianEmail: tech?.userId?.email || null,
+        technicianWorkStatus: tech?.workStatus || null,
         status: kyc.pendingBankChange?.status,
         requestedAt: kyc.pendingBankChange?.requestedAt,
         reviewedAt: kyc.pendingBankChange?.reviewedAt,
+        reviewedBy: reviewer?._id ? String(reviewer._id) : null,
+        reviewedByName: reviewer ? [reviewer.fname, reviewer.lname].filter(Boolean).join(" ") || reviewer.email || "Admin" : null,
+        reviewedByEmail: reviewer?.email || null,
         rejectionReason: kyc.pendingBankChange?.rejectionReason || null,
         current: view(current),
         requested: view(next),
@@ -1219,6 +1245,7 @@ export const reviewBankChangeRequest = async (req, res) => {
     }
     const dek = await getDekForKycDoc(kyc);
     const now = new Date();
+    const previousSnapshot = kyc.bankDetails || null;
     if (approve) {
       const next = decryptBankDetails(kyc.pendingBankChange.details, dek);
       const check = validateBankDetails(next);
@@ -1235,7 +1262,7 @@ export const reviewBankChangeRequest = async (req, res) => {
       kyc.bankDetailsFingerprint = fingerprintBankDetails(next);
     }
     kyc.set("pendingBankChange.status", approve ? "approved" : "rejected");
-    kyc.set("pendingBankChange.details", null);
+    kyc.set("pendingBankChange.previousDetails", previousSnapshot);
     kyc.set("pendingBankChange.reviewedAt", now);
     kyc.set("pendingBankChange.reviewedBy", req.user.userId);
     kyc.set("pendingBankChange.rejectionReason", approve ? null : reason);
@@ -1250,11 +1277,24 @@ export const reviewBankChangeRequest = async (req, res) => {
       reason: approve ? null : reason,
       metadata: { technicianId },
     }).catch(() => {});
-    await sendPushNotification(String(technicianId), {
+    await notify({
+      eventType: approve ? "BANK_CHANGE_APPROVED" : "BANK_CHANGE_REJECTED",
+      recipientId: technicianId,
+      recipientType: "technician",
+      data: {
+        technicianId: String(technicianId),
+        rejectionReason: approve ? "" : reason || "",
+      },
+      source: { type: "TechnicianKyc", id: String(kyc._id) },
+      correlationId: String(kyc._id),
+      idempotencyKey: `bank-change-review:${kyc._id}:${approve ? "approved" : "rejected"}:${now.getTime()}`,
+    }).catch(() => {});
+    getIo()?.to(SOCKET_ROOMS.TECHNICIAN(String(technicianId))).emit(SOCKET_EVENTS.NOTIFICATION_NEW, {
+      type: approve ? "BANK_CHANGE_APPROVED" : "BANK_CHANGE_REJECTED",
       title: approve ? "Bank details updated" : "Bank change rejected",
       body: approve ? "Your new bank account is approved for payouts." : `Your bank change was rejected: ${reason}`,
-      data: { type: approve ? "BANK_CHANGE_APPROVED" : "BANK_CHANGE_REJECTED" },
-    }, { recipientType: "technician" }).catch(() => {});
+      createdAt: now.toISOString(),
+    });
     await emitTechnicianStateChanged({
       technicianId,
       action: approve ? "bank_change_approved" : "bank_change_rejected",
@@ -1367,6 +1407,27 @@ export const verifyBankDetails = async (req, res) => {
 
     const kycObj = await maskKycPii(kyc.toObject());
     kycObj.documents = signKycDocuments(kycObj.documents);
+
+    await notify({
+      eventType: verified ? "BANK_VERIFIED" : "BANK_REJECTED",
+      recipientId: technicianId,
+      recipientType: "technician",
+      data: {
+        technicianId: String(technicianId),
+        rejectionReason: verified ? "" : bankRejectionReason || "",
+      },
+      source: { type: "TechnicianKyc", id: String(kyc._id) },
+      correlationId: String(kyc._id),
+      idempotencyKey: `bank-verify:${kyc._id}:${verified ? "approved" : "rejected"}:${kyc.bankVerifiedAt.getTime()}`,
+    }).catch(() => {});
+    getIo()?.to(SOCKET_ROOMS.TECHNICIAN(String(technicianId))).emit(SOCKET_EVENTS.NOTIFICATION_NEW, {
+      type: verified ? "BANK_VERIFIED" : "BANK_REJECTED",
+      title: verified ? "Bank Account Verified" : "Bank Verification Failed",
+      body: verified
+        ? "Your bank details have been verified for payouts."
+        : `Your bank details require updates${bankRejectionReason ? `: ${bankRejectionReason}` : "."}`,
+      createdAt: new Date().toISOString(),
+    });
 
     await emitTechnicianStateChanged({
       technicianId,

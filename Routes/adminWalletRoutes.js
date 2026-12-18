@@ -20,6 +20,7 @@ import {
   getAutoPayoutSettings,
   updateAutoPayoutSettings,
   adminManualPayoutToTechnician,
+  recordOfflineTechnicianPayment,
   approveAdminManualPayout,
   resolveManualReviewPayout,
   getTechnicianWalletOverview,
@@ -124,6 +125,7 @@ router.put("/wallet/technician/:technicianId/freeze", Auth, authorizeRoles("Owne
 // origin = admin_direct; below the configurable dual-approval threshold it
 // parks in `approved`, at/above it parks in `requested` for a second admin.
 router.post("/wallet/technician/:technicianId/send-money", Auth, authorizeRoles("Owner"), adminManualPayoutToTechnician);
+router.post("/wallet/technician/:technicianId/record-payment", Auth, authorizeRoles("Owner"), recordOfflineTechnicianPayment);
 
 // ✅ Second-admin approval for a high-value (dual-approval) admin_direct payout.
 router.put("/wallet/withdrawal/:id/approve-manual-payout", Auth, authorizeRoles("Owner", "Finance_Approver"), approveAdminManualPayout);

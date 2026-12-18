@@ -20,6 +20,7 @@ import { postPayoutLedgerEntry, postLedgerEntry } from "../Utils/ledger.js";
 import { sendPushNotification } from "../Utils/sendNotification.js";
 import { SOCKET_ROOMS, SOCKET_EVENTS } from "../Utils/socketConstants.js";
 import { emitAdminDashboardEvent } from "../Utils/adminRealtime.js";
+import { notify } from "../Services/notificationService.js";
 import {
   AUTO_PAYOUT_EXECUTION_ENABLED,
   DEFAULT_DUAL_APPROVAL_THRESHOLD_PAISE,
@@ -1131,6 +1132,41 @@ export const approveWithdrawal = async (req, res) => {
       reason: adminNote || null,
     });
 
+    try {
+      const netRupees = paiseToRupees(netPayoutAmountPaise);
+      await notify({
+        eventType: "WITHDRAWAL_APPROVED",
+        recipientId: withdrawal.technicianId,
+        recipientType: "technician",
+        data: {
+          withdrawalId: String(withdrawal._id),
+          netRupees,
+          netPayoutAmountPaise,
+        },
+        source: { type: "WithdrawalRequest", id: String(withdrawal._id) },
+        correlationId: String(withdrawal._id),
+        idempotencyKey: `withdrawal-approved:${withdrawal._id}`,
+      });
+      const io = getIo();
+      const techRoom = SOCKET_ROOMS.TECHNICIAN(String(withdrawal.technicianId));
+      io?.to(techRoom).emit(SOCKET_EVENTS.WITHDRAWAL_STATE, {
+        action: "approved",
+        withdrawalId: String(withdrawal._id),
+        status: "approved",
+        netPayoutAmount: netRupees,
+        netPayoutAmountPaise,
+      });
+      io?.to(techRoom).emit(SOCKET_EVENTS.NOTIFICATION_NEW, {
+        type: "WITHDRAWAL_APPROVED",
+        title: "Withdrawal Approved",
+        body: `Your withdrawal request of ₹${netRupees} has been approved and is queued for payout.`,
+        withdrawalId: String(withdrawal._id),
+        createdAt: new Date().toISOString(),
+      });
+    } catch (notifyErr) {
+      console.warn("[approveWithdrawal] technician notify failed:", notifyErr.message);
+    }
+
     emitAdminDashboardEvent(SOCKET_EVENTS.WITHDRAWAL_STATE, {
       action: "approved",
       withdrawalId: String(withdrawal._id),
@@ -1317,15 +1353,45 @@ export const rejectWithdrawal = async (req, res) => {
 
     // Best-effort technician notification (never breaks the committed flow).
     try {
+      const rejectBody = `Your withdrawal request was rejected by Admin. Reason: ${reason}. ${refundedToWalletPaise > 0 ? `₹${paiseToRupees(refundedToWalletPaise).toFixed(2)} has been returned to your wallet.` : ""}`.trim();
       await Notification.create({
         recipientId: existing.technicianId,
         recipientType: "technician",
         eventType: "WITHDRAWAL_REJECTED",
         title: "Withdrawal request rejected",
-        body: `Your withdrawal request was rejected by Admin. Reason: ${reason}. ${refundedToWalletPaise > 0 ? `₹${paiseToRupees(refundedToWalletPaise).toFixed(2)} has been returned to your wallet.` : ""}`,
+        body: rejectBody,
         data: { type: "WITHDRAWAL_REJECTED", withdrawalId: String(rejectedId) },
         category: "finance",
       });
+      const io = getIo();
+      const techRoom = SOCKET_ROOMS.TECHNICIAN(String(existing.technicianId));
+      io?.to(techRoom).emit(SOCKET_EVENTS.WITHDRAWAL_FAILED, {
+        withdrawalId: String(rejectedId),
+        reason,
+        message: rejectBody,
+        status: "rejected",
+      });
+      io?.to(techRoom).emit(SOCKET_EVENTS.WALLET_UPDATED, {
+        action: "withdrawal_rejected",
+        withdrawalId: String(rejectedId),
+        refundedToWalletPaise,
+      });
+      io?.to(techRoom).emit(SOCKET_EVENTS.NOTIFICATION_NEW, {
+        type: "WITHDRAWAL_REJECTED",
+        title: "Withdrawal request rejected",
+        body: rejectBody,
+        withdrawalId: String(rejectedId),
+        createdAt: new Date().toISOString(),
+      });
+      await sendPushNotification(
+        existing.technicianId,
+        {
+          title: "Withdrawal request rejected",
+          body: rejectBody,
+          data: { type: "WITHDRAWAL_REJECTED", withdrawalId: String(rejectedId) },
+        },
+        { recipientType: "technician" }
+      );
     } catch (notifyErr) {
       console.warn("[rejectWithdrawal] technician notify failed:", notifyErr.message);
     }
@@ -1984,7 +2050,8 @@ export const markWithdrawalPaid = async (req, res) => {
         category: "finance",
       });
       const io = getIo();
-      io?.to(SOCKET_ROOMS.TECHNICIAN(String(existing.technicianId))).emit(
+      const techRoom = SOCKET_ROOMS.TECHNICIAN(String(existing.technicianId));
+      io?.to(techRoom).emit(
         SOCKET_EVENTS.AUTO_PAYOUT_PAID,
         {
           withdrawalId: String(existing._id),
@@ -1997,6 +2064,18 @@ export const markWithdrawalPaid = async (req, res) => {
           timestamp: new Date().toISOString(),
         }
       );
+      io?.to(techRoom).emit(SOCKET_EVENTS.WALLET_UPDATED, {
+        action: "withdrawal_paid",
+        withdrawalId: String(existing._id),
+        netPayoutAmountPaise: netPaise,
+      });
+      io?.to(techRoom).emit(SOCKET_EVENTS.NOTIFICATION_NEW, {
+        type: "WITHDRAWAL_PAID",
+        title: "Payout transferred",
+        body: `₹${net.toFixed(2)} has been transferred to your verified bank/UPI account. UTR: ${utr}.`,
+        withdrawalId: String(existing._id),
+        createdAt: new Date().toISOString(),
+      });
       await sendPushNotification(
         existing.technicianId,
         {
@@ -2467,15 +2546,45 @@ export const revertPaidWithdrawal = async (req, res) => {
     });
 
     try {
+      const revertBody = `Your payout record of ₹${paiseToRupees(netPaise).toFixed(2)} was corrected by Admin and the amount has been returned to your wallet. Reason: ${reason}.`;
       await Notification.create({
         recipientId: existing.technicianId,
         recipientType: "technician",
         eventType: "WITHDRAWAL_FAILED",
         title: "Payout record corrected",
-        body: `Your payout record of ₹${paiseToRupees(netPaise).toFixed(2)} was corrected by Admin and the amount has been returned to your wallet. Reason: ${reason}.`,
+        body: revertBody,
         data: { type: "PAYOUT_REVERTED", withdrawalId: String(existing._id) },
         category: "finance",
       });
+      const io = getIo();
+      const techRoom = SOCKET_ROOMS.TECHNICIAN(String(existing.technicianId));
+      io?.to(techRoom).emit(SOCKET_EVENTS.WITHDRAWAL_FAILED, {
+        withdrawalId: String(existing._id),
+        reason,
+        message: revertBody,
+        status: "failed",
+      });
+      io?.to(techRoom).emit(SOCKET_EVENTS.WALLET_UPDATED, {
+        action: "payout_reverted",
+        withdrawalId: String(existing._id),
+        refundedToWalletPaise: grossPaise,
+      });
+      io?.to(techRoom).emit(SOCKET_EVENTS.NOTIFICATION_NEW, {
+        type: "PAYOUT_REVERTED",
+        title: "Payout record corrected",
+        body: revertBody,
+        withdrawalId: String(existing._id),
+        createdAt: new Date().toISOString(),
+      });
+      await sendPushNotification(
+        existing.technicianId,
+        {
+          title: "Payout record corrected",
+          body: revertBody,
+          data: { type: "PAYOUT_REVERTED", withdrawalId: String(existing._id) },
+        },
+        { recipientType: "technician" }
+      );
     } catch (notifyErr) {
       console.warn("[revertPaidWithdrawal] technician notify failed:", notifyErr.message);
     }
@@ -3027,6 +3136,241 @@ export const adminManualPayoutToTechnician = async (req, res) => {
     });
   } catch (error) {
     res.status(error.statusCode || 500).json({ success: false, message: error.message });
+  } finally {
+    session.endSession();
+  }
+};
+
+/**
+ * Record an offline / manual payment entry made by the Owner directly in the
+ * dashboard without requiring a technician withdrawal request. Strictly
+ * bookkeeping — no gateway or automated money transfer happens here.
+ */
+export const recordOfflineTechnicianPayment = async (req, res) => {
+  const session = await mongoose.startSession();
+  try {
+    ensureAdmin(req);
+    const {
+      technicianId: bodyTechnicianId,
+      amount,
+      amountPaise,
+      paymentMethod = "UPI",
+      paymentDate,
+      referenceNumber,
+      status = "paid",
+      notes,
+      deductFromWallet = true,
+      clientIdempotencyKey,
+    } = req.body || {};
+
+    const technicianId = req.params.technicianId || bodyTechnicianId;
+    if (!technicianId || !isValidObjectId(technicianId)) {
+      return res.status(400).json({ success: false, message: "Valid technicianId is required" });
+    }
+
+    const amountPaiseNum = toPaise(amountPaise ?? rupeesToPaise(amount));
+    if (amountPaiseNum == null || amountPaiseNum <= 0) {
+      return res.status(400).json({ success: false, message: "Enter a valid payment amount greater than 0" });
+    }
+
+    const normalizedMethod = String(paymentMethod || "UPI").trim().toUpperCase();
+    const allowedMethods = new Set(["UPI", "NEFT", "IMPS", "RTGS", "BANK_TRANSFER", "CASH", "CHEQUE", "OTHER"]);
+    const payoutMode = allowedMethods.has(normalizedMethod) ? normalizedMethod : "OTHER";
+
+    const normalizedStatus = String(status || "paid").trim().toLowerCase();
+    if (!["paid", "pending"].includes(normalizedStatus)) {
+      return res.status(400).json({ success: false, message: "status must be 'paid' or 'pending'" });
+    }
+    const targetStatus = normalizedStatus === "paid" ? "paid" : "approved";
+
+    const parsedDate = paymentDate ? new Date(paymentDate) : new Date();
+    const effectiveDate = Number.isFinite(parsedDate.getTime()) ? parsedDate : new Date();
+    const cleanRef = String(referenceNumber || "").trim() || null;
+    const cleanNote = String(notes || "").trim() || `Manual payment entry (${payoutMode})`;
+
+    const tech = await TechnicianProfile.findById(technicianId);
+    if (!tech) {
+      return res.status(404).json({ success: false, message: "Technician not found" });
+    }
+
+    let withdrawal = null;
+    let walletDeducted = false;
+
+    await session.withTransaction(async () => {
+      const latestTech = await TechnicianProfile.findById(technicianId).session(session);
+      const avail = Math.max(0, Number(latestTech?.availableBalancePaise) || 0);
+      const shouldDeduct = Boolean(deductFromWallet) && targetStatus === "paid" && avail >= amountPaiseNum;
+
+      let updatedTech = latestTech;
+      if (shouldDeduct) {
+        updatedTech = await TechnicianProfile.findOneAndUpdate(
+          { _id: technicianId, availableBalancePaise: { $gte: amountPaiseNum } },
+          {
+            $inc: {
+              availableBalancePaise: -amountPaiseNum,
+              totalWithdrawnPaise: amountPaiseNum,
+              walletVersion: 1,
+            },
+          },
+          { returnDocument: "after", session }
+        );
+        walletDeducted = Boolean(updatedTech);
+      }
+
+      const payoutCode = generatePayoutCode();
+      const postBalance =
+        (Math.round(updatedTech?.availableBalancePaise) || 0) -
+        (Math.round(updatedTech?.outstandingDuesPaise) || 0);
+
+      [withdrawal] = await WithdrawalRequest.create(
+        [
+          {
+            technicianId,
+            payoutCode,
+            amount: paiseToRupees(amountPaiseNum),
+            amountPaise: amountPaiseNum,
+            requestedAmountPaise: amountPaiseNum,
+            netPayoutAmountPaise: amountPaiseNum,
+            status: targetStatus,
+            origin: "admin_direct",
+            requiresApproval: false,
+            requestedAt: effectiveDate,
+            approvedAt: effectiveDate,
+            approvedBy: req.user.userId,
+            decidedAt: effectiveDate,
+            decidedBy: req.user.userId,
+            paidAt: targetStatus === "paid" ? effectiveDate : null,
+            processedAt: targetStatus === "paid" ? effectiveDate : null,
+            paidBy: targetStatus === "paid" ? req.user.userId : null,
+            payoutProvider: "manual_record",
+            payoutMode,
+            payoutReference: cleanRef || payoutCode,
+            adminNote: cleanNote,
+            clientIdempotencyKey: clientIdempotencyKey || undefined,
+            initiatedBy: { actorType: "admin", actorId: req.user.userId },
+          },
+        ],
+        { session }
+      );
+
+      await WalletTransaction.create(
+        [
+          {
+            technicianId,
+            amountPaise: amountPaiseNum,
+            amount: paiseToRupees(amountPaiseNum),
+            type: "debit",
+            source: "withdraw",
+            entryType: targetStatus === "paid" ? "PAYOUT_SETTLED" : "PAYOUT_HOLD",
+            direction: "DEBIT",
+            grossAmountPaise: amountPaiseNum,
+            commissionAmountPaise: 0,
+            gstAmountPaise: 0,
+            netAmountPaise: walletDeducted ? -amountPaiseNum : 0,
+            balanceAfterPaise: postBalance,
+            referenceId: cleanRef || payoutCode,
+            withdrawalId: withdrawal._id,
+            idempotencyKey: `manual-record:${withdrawal._id}`,
+            note: cleanNote,
+            reasonNote: walletDeducted
+              ? `Manual payout recorded (${payoutMode}${cleanRef ? `, Ref: ${cleanRef}` : ""})`
+              : `Manual payout entry recorded without wallet deduction (${payoutMode}${cleanRef ? `, Ref: ${cleanRef}` : ""})`,
+            createdBy: {
+              actorType: "ADMIN",
+              actorId: req.user.userId,
+              label: req.user.role || "Owner",
+            },
+          },
+        ],
+        { session }
+      );
+    });
+
+    await writeAuditLog({
+      actor: req.user.userId,
+      actorRole: req.user.role,
+      action: "ADMIN_MANUAL_PAYMENT_RECORDED",
+      targetType: "WithdrawalRequest",
+      targetId: withdrawal._id,
+      after: {
+        technicianId,
+        amountPaise: amountPaiseNum,
+        payoutMode,
+        status: targetStatus,
+        referenceNumber: cleanRef,
+        walletDeducted,
+      },
+    }).catch(() => {});
+
+    emitAdminDashboardEvent(SOCKET_EVENTS.WALLET_UPDATED, {
+      action: "manual_payment_recorded",
+      technicianId: String(technicianId),
+      withdrawalId: String(withdrawal._id),
+    });
+
+    try {
+      const notifDoc = await Notification.create({
+        recipientType: "technician",
+        recipientId: technicianId,
+        title: targetStatus === "paid" ? "Payment recorded" : "Payout entry created",
+        message:
+          targetStatus === "paid"
+            ? `₹${paiseToRupees(amountPaiseNum).toFixed(2)} payout (${payoutMode}) has been recorded${cleanRef ? ` (Ref: ${cleanRef})` : ""}.`
+            : `₹${paiseToRupees(amountPaiseNum).toFixed(2)} payout entry (${payoutMode}) is pending settlement.`,
+        eventType: targetStatus === "paid" ? "WITHDRAWAL_PAID" : "WITHDRAWAL_APPROVED",
+        relatedEntityId: withdrawal._id,
+        relatedEntityType: "WithdrawalRequest",
+        metadata: {
+          withdrawalId: String(withdrawal._id),
+          amountPaise: amountPaiseNum,
+          payoutMode,
+          referenceNumber: cleanRef,
+        },
+      });
+      const io = getIo();
+      if (io) {
+        io.to(SOCKET_ROOMS.TECHNICIAN(String(technicianId))).emit(SOCKET_EVENTS.NOTIFICATION_NEW, {
+          notification: notifDoc.toObject ? notifDoc.toObject() : notifDoc,
+        });
+        io.to(SOCKET_ROOMS.TECHNICIAN(String(technicianId))).emit(SOCKET_EVENTS.WITHDRAWAL_STATE, {
+          withdrawalId: String(withdrawal._id),
+          status: targetStatus,
+          amountPaise: amountPaiseNum,
+        });
+      }
+      await sendPushNotification(
+        String(technicianId),
+        {
+          title: notifDoc.title,
+          body: notifDoc.message,
+          data: {
+            type: targetStatus === "paid" ? "WITHDRAWAL_PAID" : "WITHDRAWAL_APPROVED",
+            withdrawalId: String(withdrawal._id),
+          },
+        },
+        { recipientType: "technician" }
+      ).catch(() => {});
+    } catch {
+      // Non-blocking notification delivery
+    }
+
+    return res.status(201).json({
+      success: true,
+      message: "Manual payment entry recorded successfully",
+      result: {
+        withdrawalId: withdrawal._id,
+        payoutCode: withdrawal.payoutCode,
+        status: targetStatus,
+        amount: paiseToRupees(amountPaiseNum),
+        amountPaise: amountPaiseNum,
+        paymentMethod: payoutMode,
+        paymentDate: effectiveDate,
+        referenceNumber: withdrawal.payoutReference,
+        walletDeducted,
+      },
+    });
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({ success: false, message: error.message });
   } finally {
     session.endSession();
   }

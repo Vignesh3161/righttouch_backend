@@ -146,7 +146,24 @@ export const addTechnicianDistrictPermission = async (req, res) => {
       action: "district_permission_granted",
     });
 
-    return res.status(200).json({ success: true, message: result.message });
+    const updatedPermissions = await technicianDistrictService.listTechnicianDistrictPermissions(technicianId);
+    const enabledDistricts = (updatedPermissions || []).filter((d) => d.isEnabled !== false);
+    const allowedDistricts = enabledDistricts.map((d) => ({
+      _id: d.districtId || d._id,
+      id: d.districtId || d._id,
+      name: d.name || d.districtName || "",
+      isEnabled: true,
+    }));
+
+    return res.status(200).json({
+      success: true,
+      message: result.message,
+      result: {
+        allowedDistricts,
+        enabledDistrictIds: allowedDistricts.map((d) => d.id),
+      },
+      allowedDistricts,
+    });
   } catch (err) {
     return res
       .status(err.statusCode || 400)

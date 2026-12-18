@@ -11,6 +11,8 @@ import CustomerRefundPayout from "../Schemas/CustomerRefundPayout.js";
 import ApprovalRequest from "../Schemas/ApprovalRequest.js";
 import WithdrawalRequest from "../Schemas/WithdrawalRequest.js";
 import ServiceBooking from "../Schemas/ServiceBooking.js";
+import ProductBooking from "../Schemas/ProductBooking.js";
+import Quotation from "../Schemas/Quotation.js";
 import WalletTransaction from "../Schemas/WalletTransaction.js";
 import TechnicianProfile from "../Schemas/TechnicianProfile.js";
 
@@ -129,9 +131,7 @@ const runTxn = async (fn, meta = {}) => {
 const getBookingParties = async (bookingId, itemType) => {
   if (itemType === "product") {
     try {
-      const pb = await (await import("../Schemas/ProductBooking.js")).default
-        .findById(bookingId)
-        .lean();
+      const pb = await ProductBooking.findById(bookingId).lean();
       if (pb) return { technicianId: null, customerId: pb.userId || pb.customerId || null };
     } catch {}
   }
@@ -268,7 +268,7 @@ const syncCancellationRefundStatus = async ({ bookingId, refundId, status }) => 
 
 const markPaymentRefundedIfFullySettled = async (paymentId, session = null) => {
   const payment = await Payment.findById(paymentId)
-    .select("capturedAmountPaise totalAmountPaise")
+    .select("capturedAmountPaise totalAmountPaise itemType bookingId")
     .session(session || null)
     .lean();
   if (!payment) return false;
@@ -280,11 +280,42 @@ const markPaymentRefundedIfFullySettled = async (paymentId, session = null) => {
   const rows = await (session ? pipeline.session(session) : pipeline);
   const settledPaise = toPaise(rows?.[0]?.settledPaise || 0);
   if (settledPaise < captured) return false;
+  const opts = session ? { session } : {};
   await Payment.updateOne(
     { _id: paymentId, status: "success" },
     { $set: { status: "refunded" } },
-    session ? { session } : {}
+    opts
   );
+  if (payment.itemType === "product" && payment.bookingId) {
+    try {
+      const pb = await ProductBooking.findById(payment.bookingId)
+        .select("quotationId quoteRequestId status")
+        .session(session || null)
+        .lean();
+      await ProductBooking.updateOne(
+        { _id: payment.bookingId, paymentStatus: { $ne: "refunded" } },
+        { $set: { paymentStatus: "refunded" } },
+        opts
+      );
+      if (pb?.quotationId) {
+        await Quotation.updateOne(
+          { _id: pb.quotationId, paymentStatus: { $ne: "refunded" } },
+          { $set: { paymentStatus: "refunded" } },
+          opts
+        );
+      }
+      emit(SOCKET_ROOMS.ADMIN_DASHBOARD, SOCKET_EVENTS.PRODUCT_BOOKING_CHANGED, {
+        action: "refunded",
+        bookingId: String(payment.bookingId),
+        quotationId: pb?.quotationId ? String(pb.quotationId) : null,
+        requestId: pb?.quoteRequestId ? String(pb.quoteRequestId) : null,
+        status: pb?.status || "active",
+        paymentStatus: "refunded",
+      });
+    } catch (e) {
+      console.error(`[Refund] product booking sync failed for payment ${paymentId}: ${e?.message || e}`);
+    }
+  }
   return true;
 };
 
@@ -385,11 +416,15 @@ export const computeRefundAllocation = async ({
   const processingFee = speed === "optimum" ? toPaise(policyObj.INSTANT_REFUND_FEE_PAISE || 0) : 0;
   const gstRecoverable = isGstRecoverable(p.createdAt);
 
+  const isProductPayment = p.itemType === "product" || p.itemType === "quotation";
+  const basePaise = Math.round(net * (toPaise(p.baseAmountPaise) / total));
+  const gstPaise = Math.round(net * (toPaise(p.gstAmountPaise) / total));
+  const tipPaise = Math.round(net * (toPaise(p.tipAmountPaise) / total));
   const breakdown = {
-    basePaise: Math.round(net * (toPaise(p.baseAmountPaise) / total)),
-    gstPaise: Math.round(net * (toPaise(p.gstAmountPaise) / total)),
-    tipPaise: Math.round(net * (toPaise(p.tipAmountPaise) / total)),
-    productPaise: 0,
+    basePaise: isProductPayment ? 0 : basePaise,
+    gstPaise,
+    tipPaise,
+    productPaise: isProductPayment ? Math.max(net - gstPaise - tipPaise, 0) : 0,
   };
 
   return {

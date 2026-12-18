@@ -136,7 +136,7 @@ router.get("/failed", Auth, adminOnly, canViewScheduling, async (req, res) => {
     const limit = Math.min(parseInt(req.query.limit, 10) || 25, 100);
     const skip = (page - 1) * limit;
 
-    const [items, total] = await Promise.all([
+    const [items, total, bookingItems, bookingTotal] = await Promise.all([
       DispatchOutbox.find({ ...scopeFilter, status: "failed" })
         .populate("bookingId", "status serviceId customerId bookingType scheduledAt districtId")
         .populate({
@@ -149,16 +149,29 @@ router.get("/failed", Auth, adminOnly, canViewScheduling, async (req, res) => {
         .limit(limit)
         .lean(),
       DispatchOutbox.countDocuments({ ...scopeFilter, status: "failed" }),
+      BookingOutbox.find({ ...scopeFilter, status: "failed" })
+        .populate("bookingId", "status serviceId customerId bookingType scheduledAt districtId")
+        .sort({ updatedAt: -1, createdAt: -1 })
+        .limit(limit)
+        .lean(),
+      BookingOutbox.countDocuments({ ...scopeFilter, status: "failed" }),
     ]);
 
-    const totalPages = Math.ceil(total / limit) || 1;
+    const combinedItems = [
+      ...items.map((row) => ({ ...row, outboxKind: "dispatch" })),
+      ...bookingItems.map((row) => ({ ...row, outboxKind: "booking" })),
+    ]
+      .sort((a, b) => new Date(b.updatedAt || b.createdAt) - new Date(a.updatedAt || a.createdAt))
+      .slice(0, limit);
+    const combinedTotal = total + bookingTotal;
+    const totalPages = Math.ceil(combinedTotal / limit) || 1;
     res.json({
       success: true,
       result: {
-        items,
-        pagination: { total, page, totalPages, limit },
+        items: combinedItems,
+        pagination: { total: combinedTotal, page, totalPages, limit },
       },
-      total,
+      total: combinedTotal,
       page,
       totalPages,
       limit,
@@ -181,7 +194,7 @@ router.get("/pending", Auth, adminOnly, canViewScheduling, async (req, res) => {
       ? { ...scopeFilter, status: { $in: ["pending", "inflight"] } }
       : { ...scopeFilter, status };
 
-    const [items, total] = await Promise.all([
+    const [items, total, bookingItems, bookingTotal] = await Promise.all([
       DispatchOutbox.find(query)
         .populate("bookingId", "status serviceId customerId bookingType scheduledAt districtId")
         .populate({
@@ -194,16 +207,29 @@ router.get("/pending", Auth, adminOnly, canViewScheduling, async (req, res) => {
         .limit(limit)
         .lean(),
       DispatchOutbox.countDocuments(query),
+      BookingOutbox.find(query)
+        .populate("bookingId", "status serviceId customerId bookingType scheduledAt districtId")
+        .sort({ nextAttemptAt: 1, createdAt: -1 })
+        .limit(limit)
+        .lean(),
+      BookingOutbox.countDocuments(query),
     ]);
 
-    const totalPages = Math.ceil(total / limit) || 1;
+    const combinedItems = [
+      ...items.map((row) => ({ ...row, outboxKind: "dispatch" })),
+      ...bookingItems.map((row) => ({ ...row, outboxKind: "booking" })),
+    ]
+      .sort((a, b) => new Date(a.nextAttemptAt || a.createdAt) - new Date(b.nextAttemptAt || b.createdAt))
+      .slice(0, limit);
+    const combinedTotal = total + bookingTotal;
+    const totalPages = Math.ceil(combinedTotal / limit) || 1;
     res.json({
       success: true,
       result: {
-        items,
-        pagination: { total, page, totalPages, limit },
+        items: combinedItems,
+        pagination: { total: combinedTotal, page, totalPages, limit },
       },
-      total,
+      total: combinedTotal,
       page,
       totalPages,
       limit,
@@ -216,7 +242,10 @@ router.get("/pending", Auth, adminOnly, canViewScheduling, async (req, res) => {
 // POST /api/admin/dispatch/:id/retry — Manually retry a failed/pending item
 router.post("/:id/retry", Auth, adminOnly, canDispatchScheduling, async (req, res) => {
   try {
-    const item = await DispatchOutbox.findById(req.params.id);
+    let item = await DispatchOutbox.findById(req.params.id);
+    if (!item) {
+      item = await BookingOutbox.findById(req.params.id);
+    }
     if (!item) {
       return res.status(404).json({ success: false, message: "Dispatch item not found" });
     }

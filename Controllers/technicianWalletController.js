@@ -17,11 +17,12 @@ import {
 import { hasActivePayoutBlock, getTechnicianWithdrawableSummary } from "../Utils/complaintFreeze.js";
 import { getDekForKycDoc, decryptBankDetails } from "../Utils/kycFieldCrypto.js";
 import { fingerprintBankDetails, maskAccount } from "../Utils/kycPrivacy.js";
-import { SOCKET_ROOMS } from "../Utils/socketConstants.js";
+import { SOCKET_ROOMS, SOCKET_EVENTS } from "../Utils/socketConstants.js";
 import { atomicWalletDebit } from "../Utils/walletDebit.js";
 import { getIo } from "../Utils/ioAccess.js";
 import { fail, okLegacy } from "../Utils/apiResponse.js";
 import { getTechnicianEarningsSummary } from "../Utils/technicianEarnings.js";
+import { notifyAdmins } from "../Services/notificationService.js";
 
 const isValidObjectId = mongoose.Types.ObjectId.isValid;
 
@@ -1052,7 +1053,7 @@ export const requestWithdrawal = async (req, res) => {
     // committed money flow).
     try {
       const io = getIo();
-      io?.to(SOCKET_ROOMS.ADMIN_DASHBOARD).emit("withdrawal:requested", {
+      io?.to(SOCKET_ROOMS.ADMIN_DASHBOARD).emit(SOCKET_EVENTS.WITHDRAWAL_REQUESTED, {
         withdrawalId: String(withdrawal[0]._id),
         technicianId: String(tech._id),
         amount: amountRupees,
@@ -1060,6 +1061,19 @@ export const requestWithdrawal = async (req, res) => {
         status: "requested",
         timestamp: new Date().toISOString(),
       });
+      notifyAdmins({
+        eventType: "WITHDRAWAL_REQUESTED",
+        data: {
+          withdrawalId: String(withdrawal[0]._id),
+          technicianId: String(tech._id),
+          technicianName: `${tech.fname || ""} ${tech.lname || ""}`.trim() || undefined,
+          amountRupees,
+          amountPaise: amountPaiseNum,
+        },
+        source: { type: "WithdrawalRequest", id: String(withdrawal[0]._id) },
+        correlationId: String(withdrawal[0]._id),
+        idempotencyKey: `withdrawal-req:${withdrawal[0]._id}`,
+      }).catch(() => {});
     } catch (notifyErr) {
       console.warn("[requestWithdrawal] admin notify failed:", notifyErr.message);
     }

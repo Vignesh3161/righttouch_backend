@@ -6,7 +6,8 @@ import ZoneServiceMapping from "../Schemas/ZoneServiceMapping.js";
 import { writeAuditLog } from "../Utils/audit.js";
 import { getIo } from "../Utils/ioAccess.js";
 import { emitTechnicianStateChanged } from "../Utils/technicianRealtime.js";
-import { sendPushNotification } from "../Utils/sendNotification.js";
+import { SOCKET_EVENTS, SOCKET_ROOMS } from "../Utils/socketConstants.js";
+import { notify, notifyAdmins } from "./notificationService.js";
 import {
   assertTechnicianInAdminDistrict,
   buildTechnicianDistrictFilter,
@@ -68,6 +69,7 @@ const shape = (doc) => {
   const d = doc?.toObject ? doc.toObject() : doc;
   const tech = d?.technicianId && typeof d.technicianId === "object" ? d.technicianId : null;
   const user = tech?.userId && typeof tech.userId === "object" ? tech.userId : null;
+  const reviewer = d?.reviewedBy && typeof d.reviewedBy === "object" ? d.reviewedBy : null;
   const service = d?.serviceId && typeof d.serviceId === "object" ? d.serviceId : null;
   return {
     ...d,
@@ -75,6 +77,12 @@ const shape = (doc) => {
     serviceId: service?._id || d?.serviceId,
     technicianName: user ? `${user.fname || ""} ${user.lname || ""}`.trim() || "Technician" : undefined,
     technicianMobile: user?.mobileNumber || undefined,
+    technicianEmail: user?.email || undefined,
+    technicianWorkStatus: tech?.workStatus || undefined,
+    reviewedBy: reviewer?._id || d?.reviewedBy || null,
+    reviewedByName: reviewer ? `${reviewer.fname || ""} ${reviewer.lname || ""}`.trim() || reviewer.email || "Admin" : undefined,
+    reviewedByEmail: reviewer?.email || undefined,
+    reviewedByRole: reviewer?.role || undefined,
     skill: service?.serviceName || d?.serviceName || undefined,
   };
 };
@@ -159,11 +167,25 @@ export const createSkillRequests = async ({
   }
 
   if (created.length) {
-    getIo()?.to("admin_dashboard").emit("skill_request:new", {
+    const requestIds = created.map((c) => String(c._id));
+    const serviceNames = created.map((c) => c.serviceName).filter(Boolean).join(", ");
+    getIo()?.to(SOCKET_ROOMS.ADMIN_DASHBOARD).emit("skill_request:new", {
       technicianId: String(technicianProfileId),
       count: created.length,
-      requestIds: created.map((c) => String(c._id)),
+      requestIds,
     });
+    notifyAdmins({
+      eventType: "SKILL_REQUEST_NEW",
+      data: {
+        technicianId: String(technicianProfileId),
+        count: created.length,
+        serviceNames,
+        requestIds,
+      },
+      source: { type: "TechnicianSkillRequest", id: requestIds[0] },
+      correlationId: String(technicianProfileId),
+      idempotencyKey: `skill-req:${requestIds.join(",")}`,
+    }).catch(() => {});
   }
   return { created, skipped };
 };
@@ -201,8 +223,9 @@ export const listAdminSkillRequests = async (req, { status = null, technicianId 
       .sort({ status: 1, createdAt: -1 })
       .skip(skip)
       .limit(lim)
-      .populate({ path: "technicianId", select: "userId workStatus", populate: { path: "userId", select: "fname lname mobileNumber" } })
+      .populate({ path: "technicianId", select: "userId workStatus", populate: { path: "userId", select: "fname lname mobileNumber email" } })
       .populate("serviceId", "serviceName category")
+      .populate("reviewedBy", "fname lname email role")
       .lean(),
     TechnicianSkillRequest.countDocuments(q),
   ]);
@@ -302,23 +325,37 @@ export const reviewSkillRequest = async (req, { requestId, action, adminRemarks 
       ? `Your request for ${updated.serviceName || "a new skill"} was approved.`
       : `Your request for ${updated.serviceName || "a new skill"} was rejected${remarks ? `: ${remarks}` : "."}`,
   };
-  io?.to(`technician_${updated.technicianId}`).emit("skill_request:reviewed", payload);
-  io?.to("admin_dashboard").emit("skill_request:reviewed", { requestId: payload.requestId, status: payload.status });
+  io?.to(SOCKET_ROOMS.TECHNICIAN(updated.technicianId)).emit("skill_request:reviewed", payload);
+  io?.to(SOCKET_ROOMS.TECHNICIAN(updated.technicianId)).emit(SOCKET_EVENTS.NOTIFICATION_NEW, {
+    type: approve ? "SKILL_REQUEST_APPROVED" : "SKILL_REQUEST_REJECTED",
+    title: approve ? "Skill Approved" : "Skill Request Rejected",
+    body: payload.message,
+    requestId: payload.requestId,
+    status: payload.status,
+    createdAt: new Date().toISOString(),
+  });
+  io?.to(SOCKET_ROOMS.ADMIN_DASHBOARD).emit("skill_request:reviewed", { requestId: payload.requestId, status: payload.status });
   // Refresh the app's profile (skills) live, and notify when the app is closed.
   emitTechnicianStateChanged({
     technicianId: updated.technicianId,
     action: approve ? "skill_request_approved" : "skill_request_rejected",
     extra: { message: payload.message },
   }).catch(() => {});
-  sendPushNotification(
-    updated.technicianId,
-    {
-      title: approve ? "Skill approved" : "Skill request rejected",
-      body: payload.message,
-      data: { type: "SKILL_REQUEST_REVIEWED", requestId: payload.requestId, status: payload.status },
+  notify({
+    eventType: approve ? "SKILL_REQUEST_APPROVED" : "SKILL_REQUEST_REJECTED",
+    recipientId: updated.technicianId,
+    recipientType: "technician",
+    data: {
+      requestId: payload.requestId,
+      serviceId: payload.serviceId,
+      serviceName: payload.serviceName,
+      status: payload.status,
+      adminRemarks: payload.adminRemarks || "",
     },
-    { recipientType: "technician" }
-  ).catch(() => {});
+    source: { type: "TechnicianSkillRequest", id: payload.requestId },
+    correlationId: payload.requestId,
+    idempotencyKey: `skill-req-review:${payload.requestId}:${updated.status}`,
+  }).catch(() => {});
 
   return { request: updated.toObject ? updated.toObject() : updated, zoneEnabled };
 };

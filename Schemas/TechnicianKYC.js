@@ -215,6 +215,7 @@ const technicianKycSchema = new mongoose.Schema(
     // Sensitive fields are encrypted with the same per-document DEK.
     pendingBankChange: {
       details: { type: mongoose.Schema.Types.Mixed, default: null },
+      previousDetails: { type: mongoose.Schema.Types.Mixed, default: null },
       status: { type: String, enum: ["none", "pending", "approved", "rejected"], default: "none", index: true },
       requestedAt: { type: Date, default: null },
       reviewedAt: { type: Date, default: null },

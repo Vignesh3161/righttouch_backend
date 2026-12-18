@@ -84,6 +84,15 @@ const serializeCancellation = (booking) => {
   const feePaise = Math.max(0, Number(booking.cancellationFeePaise) || 0);
   const collectedPaise = Math.max(0, Number(booking.cancellationFeeCollectedPaise) || 0);
   const refundAmountPaise = Math.max(0, Number(booking.cancellationRefundAmountPaise) || 0);
+  const technicianPenaltyPaise = Math.max(0, Number(booking.technicianPenaltyPaise) || 0);
+  const technicianPenaltyDebitedPaise = Math.max(
+    0,
+    Number(booking.technicianPenaltyDebitedPaise) || 0
+  );
+  const technicianPenaltyDuesPaise = Math.max(
+    0,
+    technicianPenaltyPaise - technicianPenaltyDebitedPaise
+  );
 
   return {
     bookingId: booking._id,
@@ -99,6 +108,14 @@ const serializeCancellation = (booking) => {
     feeCollectedPaise: collectedPaise,
     feeCollected: collectedPaise / 100,
     feeStatus: feeStatusOf(booking),
+    technicianPenaltyPaise,
+    technicianPenalty: technicianPenaltyPaise / 100,
+    technicianPenaltyDebitedPaise,
+    technicianPenaltyDuesPaise,
+    technicianCancelPenaltyRule: booking.technicianCancelPenaltyRule || null,
+    assignmentAttempts: Array.isArray(booking.assignmentAttempts)
+      ? booking.assignmentAttempts
+      : [],
     refundAmountPaise,
     refundAmount: refundAmountPaise / 100,
     refundId: booking.cancellationRefundId || null,
@@ -417,7 +434,7 @@ export const listCancellations = async (req, res) => {
         .skip((page - 1) * limit)
         .limit(limit)
         .select(
-          "bookingType status cancellationStatus cancelledBy cancelledAt cancelReason cancellationFeePaise cancellationFeeStatus cancellationFeeCollectedPaise cancellationRefundAmountPaise cancellationRefundStatus cancellationSettlementAt cancellationAdminNote customerId technicianId serviceId districtId scheduledAt createdAt"
+          "bookingType status cancellationStatus cancelledBy cancelledAt cancelReason cancellationFeePaise cancellationFeeStatus cancellationFeeCollectedPaise cancellationRefundAmountPaise cancellationRefundStatus cancellationSettlementAt cancellationAdminNote technicianPenaltyPaise technicianPenaltyDebitedPaise technicianCancelPenaltyRule assignmentAttempts customerId technicianId serviceId districtId scheduledAt createdAt"
         )
         .populate("customerId", "fname lname mobileNumber")
         .populate("serviceId", "serviceName")

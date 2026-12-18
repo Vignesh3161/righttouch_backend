@@ -39,6 +39,7 @@ import {
   releaseScheduledSlot,
 } from "./slotCapacityService.js";
 import { resolveServiceAvailability } from "./serviceAvailabilityService.js";
+import { expireUnassignedBooking } from "../Utils/bookingExpiry.js";
 
 const DISPATCH_LOCK_MS = 10000;
 
@@ -685,12 +686,15 @@ export const listAdminScheduledPool = async ({
     const statuses = clause.status?.$in || [clause.status];
     return statuses.every((status) => PRE_START_ACTIVE_STATUSES.includes(status));
   });
+  const poolConfig = await getScheduledPoolConfig().catch(() => ({ escalationLeadMinutes: 120 }));
+  const leadMinutes = Math.max(15, Number(poolConfig?.escalationLeadMinutes) || 120);
   const inReviewOrClause = [
     { "scheduledPool.adminReviewStatus": "open" },
     {
       status: { $in: ["pending", "broadcasted", "open"] },
       technicianId: null,
-      scheduledAt: { $lt: new Date(now.getTime() + 2 * 60 * 60 * 1000) },
+      "scheduledPool.adminReviewStatus": { $nin: ["reviewed", "closed"] },
+      scheduledAt: { $lt: new Date(now.getTime() + leadMinutes * 60 * 1000) },
     },
     ...PRE_START_SLA_CLAUSES,
   ];
@@ -1031,6 +1035,7 @@ export const getAdminEligibleTechniciansForBooking = async ({
     }
 
     const hasActiveImmediate = activeImmediateSet.has(techIdStr);
+    const activeImmediateBlocks = isInstant && hasActiveImmediate;
 
     const offlineReason =
       isInstant && tech.availability?.isOnline !== true && !eligibility.reasons.includes("TECHNICIAN_OFFLINE")
@@ -1040,7 +1045,7 @@ export const getAdminEligibleTechniciansForBooking = async ({
     const isFullyEligible =
       eligibility.eligible &&
       feasibilityResult.feasible &&
-      !hasActiveImmediate &&
+      !activeImmediateBlocks &&
       offlineReason.length === 0;
 
     const summary = {
@@ -1061,7 +1066,7 @@ export const getAdminEligibleTechniciansForBooking = async ({
         ...eligibility.reasons,
         ...offlineReason,
         ...(feasibilityResult.feasible ? [] : [feasibilityResult.reason]),
-        ...(hasActiveImmediate ? ["ACTIVE_JOB_IN_PROGRESS"] : []),
+        ...(activeImmediateBlocks ? ["ACTIVE_JOB_IN_PROGRESS"] : []),
       ],
     };
 
@@ -1563,7 +1568,6 @@ export const adminReassignBooking = async ({
       deleted: false,
     };
     const attemptCount = Array.isArray(current.assignmentAttempts) ? current.assignmentAttempts.length : 0;
-    const cleanReason = reason ? String(reason).trim() : "Reassigned by admin";
     const pushEntries = [];
     if (oldTechnicianId) {
       pushEntries.push({
@@ -1571,7 +1575,7 @@ export const adminReassignBooking = async ({
         attemptNumber: attemptCount + 1,
         status: "released",
         releasedAt: now,
-        releaseReason: `admin_reassigned: ${cleanReason}`,
+        releaseReason: "reassigned",
         assignedBy: adminUser?.userId || null,
         assignedByRole: adminUser?.role || "Admin",
       });
@@ -1581,7 +1585,7 @@ export const adminReassignBooking = async ({
       attemptNumber: attemptCount + pushEntries.length + 1,
       status: "assigned",
       acceptedAt: now,
-      reason: cleanReason,
+      reason: null,
       assignedBy: adminUser?.userId || null,
       assignedByRole: adminUser?.role || "Admin",
     });
@@ -2162,7 +2166,39 @@ export const runScheduledPoolWatchdog = async ({ io = null, now = new Date(), li
     }
   }
 
-  return { escalated, markedOverdue, customerOverdueNotified };
+  // Stage 3 Expiry: expire unassigned pooled scheduled bookings once their
+  // scheduled slot window has elapsed without a technician.
+  const expiryCutoff = new Date(now.getTime() - 3 * 60 * 60 * 1000);
+  const expiredCandidates = await ServiceBooking.find({
+    bookingType: "schedule",
+    status: { $in: ["pending", "broadcasted"] },
+    technicianId: null,
+    isArchived: { $ne: true },
+    "scheduledPool.enabled": true,
+    $or: [
+      { slotEndAt: { $lte: now } },
+      { slotEndAt: null, scheduledAt: { $lte: expiryCutoff } },
+    ],
+  })
+    .select("_id")
+    .limit(limit)
+    .lean();
+
+  let expiredCount = 0;
+  for (const row of expiredCandidates) {
+    try {
+      const outcome = await expireUnassignedBooking(row._id, {
+        now,
+        reason: "Scheduled appointment window elapsed with no technician accepted",
+        io,
+      });
+      if (outcome?.expired) expiredCount += 1;
+    } catch (expErr) {
+      console.error("[Watchdog] Failed to expire scheduled pool booking:", expErr?.message || expErr);
+    }
+  }
+
+  return { escalated, markedOverdue, customerOverdueNotified, expiredCount };
 };
 
 /**

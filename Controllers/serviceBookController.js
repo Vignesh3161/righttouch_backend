@@ -4157,6 +4157,8 @@ export const getOwnerAllBookings = async (req, res) => {
       assignment,
       hasNoShow,
       search,
+      from,
+      to,
       customerId,
       technicianId,
       customerMobile,
@@ -4212,6 +4214,27 @@ export const getOwnerAllBookings = async (req, res) => {
     if (bookingType && String(bookingType).toLowerCase() !== "all") {
       const normalizedType = String(bookingType).toLowerCase() === "scheduled" ? "schedule" : String(bookingType).toLowerCase();
       query.bookingType = normalizedType;
+    }
+
+    if (from || to) {
+      const dateRange = {};
+      if (from) {
+        const fromDt = new Date(String(from).includes("T") ? from : `${from}T00:00:00+05:30`);
+        if (Number.isFinite(fromDt.getTime())) dateRange.$gte = fromDt;
+      }
+      if (to) {
+        const toDt = new Date(String(to).includes("T") ? to : `${to}T23:59:59.999+05:30`);
+        if (Number.isFinite(toDt.getTime())) dateRange.$lte = toDt;
+      }
+      if (Object.keys(dateRange).length > 0) {
+        query.$and = query.$and || [];
+        query.$and.push({
+          $or: [
+            { scheduledAt: dateRange },
+            { scheduledAt: null, createdAt: dateRange },
+          ],
+        });
+      }
     }
 
     const adminEnforcedScope = shouldEnforceDistrictScope(req);

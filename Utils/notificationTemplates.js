@@ -146,6 +146,78 @@ const TEMPLATES = {
       body: `Your ${permissionType || "account"} validation status is now ${status || "UPDATED"}.`.trim(),
     }),
   },
+  SKILL_REQUEST_NEW: {
+    en: ({ technicianName, serviceNames, count } = {}) => ({
+      title: "New Skill Request",
+      body: `${technicianName || "A technician"} requested ${count || 1} new skill${Number(count) > 1 ? "s" : ""}${serviceNames ? `: ${serviceNames}` : ""}.`.trim(),
+    }),
+  },
+  SKILL_REQUEST_APPROVED: {
+    en: ({ serviceName } = {}) => ({
+      title: "Skill Approved",
+      body: `Your request for ${serviceName || "a new skill"} was approved.`.trim(),
+    }),
+  },
+  SKILL_REQUEST_REJECTED: {
+    en: ({ serviceName, adminRemarks } = {}) => ({
+      title: "Skill Request Rejected",
+      body: `Your request for ${serviceName || "a new skill"} was rejected${adminRemarks ? `: ${adminRemarks}` : "."}`.trim(),
+    }),
+  },
+  BANK_CHANGE_REQUESTED: {
+    en: ({ technicianName, bankName } = {}) => ({
+      title: "Bank Change Request",
+      body: `${technicianName || "A technician"} submitted a bank account change request${bankName ? ` (${bankName})` : ""}.`.trim(),
+    }),
+  },
+  BANK_CHANGE_APPROVED: {
+    en: () => ({
+      title: "Bank Details Updated",
+      body: "Your new bank account has been approved for payouts.",
+    }),
+  },
+  BANK_CHANGE_REJECTED: {
+    en: ({ rejectionReason } = {}) => ({
+      title: "Bank Change Rejected",
+      body: `Your bank change request was rejected${rejectionReason ? `: ${rejectionReason}` : "."}`.trim(),
+    }),
+  },
+  BANK_VERIFIED: {
+    en: () => ({
+      title: "Bank Account Verified",
+      body: "Your bank details have been verified for payouts.",
+    }),
+  },
+  BANK_REJECTED: {
+    en: ({ rejectionReason } = {}) => ({
+      title: "Bank Verification Failed",
+      body: `Your bank details require updates${rejectionReason ? `: ${rejectionReason}` : "."}`.trim(),
+    }),
+  },
+  WITHDRAWAL_REQUESTED: {
+    en: ({ technicianName, amountRupees } = {}) => ({
+      title: "New Withdrawal Request",
+      body: `${technicianName || "A technician"} requested a withdrawal of ₹${amountRupees || 0}.`.trim(),
+    }),
+  },
+  WITHDRAWAL_APPROVED: {
+    en: ({ netRupees } = {}) => ({
+      title: "Withdrawal Approved",
+      body: `Your withdrawal request of ₹${netRupees || 0} has been approved and is queued for payout.`.trim(),
+    }),
+  },
+  WITHDRAWAL_REJECTED: {
+    en: ({ reason, amountRupees } = {}) => ({
+      title: "Withdrawal Request Rejected",
+      body: `Your withdrawal request${amountRupees ? ` of ₹${amountRupees}` : ""} was rejected${reason ? `: ${reason}` : "."}`.trim(),
+    }),
+  },
+  WITHDRAWAL_PAID: {
+    en: ({ amountRupees, utr } = {}) => ({
+      title: "Payout Transferred",
+      body: `₹${amountRupees || 0} has been transferred to your verified bank/UPI account${utr ? ` (UTR: ${utr})` : ""}.`.trim(),
+    }),
+  },
 
   // 👤 CUSTOMER TEMPLATES
   OTP: {

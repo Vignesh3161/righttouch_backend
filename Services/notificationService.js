@@ -7,6 +7,9 @@ import { getEventPolicy, isValidEventType } from "../config/notificationEvents.j
 import { renderTemplate } from "../Utils/notificationTemplates.js";
 import { hasNotificationPushAllowed } from "../Utils/permissionService.js";
 import TechnicianProfile from "../Schemas/TechnicianProfile.js";
+import User from "../Schemas/User.js";
+import { emitAdminDashboardEvent, emitAdminUserEvent } from "../Utils/adminRealtime.js";
+import { SOCKET_EVENTS } from "../Utils/socketConstants.js";
 
 // Channels actually wired in this deployment. WhatsApp/email reserved.
 const ENABLED_CHANNELS = new Set(["socket", "push", "sms"]);
@@ -170,6 +173,48 @@ export const notify = async (input = {}) => {
   } catch (e) {
     console.error("[notify] error:", e.message);
     return { success: false, reason: e.message };
+  }
+};
+
+/**
+ * Fan out a persistent admin inbox notification to all active Owner/Admin users
+ * and ping the admin dashboard room so bell counts refresh live. Best-effort.
+ */
+export const notifyAdmins = async (input = {}) => {
+  const { eventType, data = {}, source = {}, correlationId, idempotencyKey } = input;
+  try {
+    const admins = await User.find({
+      role: { $in: ["Admin", "Owner"] },
+      isActive: { $ne: false },
+    })
+      .select("_id")
+      .lean();
+    if (!admins.length) return { success: true, count: 0 };
+
+    await Promise.allSettled(
+      admins.map((admin) =>
+        notify({
+          eventType,
+          recipientId: admin._id,
+          recipientType: "admin",
+          data,
+          source,
+          correlationId,
+          idempotencyKey: idempotencyKey ? `${idempotencyKey}:admin:${admin._id}` : undefined,
+        }).then((res) => {
+          emitAdminUserEvent(admin._id, SOCKET_EVENTS.ADMIN_INBOX_UPDATED, {
+            eventType,
+            notificationId: res?.notificationId ? String(res.notificationId) : null,
+          });
+          return res;
+        })
+      )
+    );
+    emitAdminDashboardEvent(SOCKET_EVENTS.ADMIN_INBOX_UPDATED, { eventType });
+    return { success: true, count: admins.length };
+  } catch (e) {
+    console.warn("[notifyAdmins] error:", e?.message || e);
+    return { success: false, reason: e?.message || "notify_admins_failed" };
   }
 };
 

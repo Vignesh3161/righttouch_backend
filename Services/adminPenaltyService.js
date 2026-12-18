@@ -430,10 +430,10 @@ export const listAdminPenalties = async ({
       ? TechnicianPenaltyDeduction.find(structuredQuery)
           .populate({
             path: "technicianId",
-            select: "userId primaryCityId primaryDistrictId",
+            select: "userId primaryCityId primaryDistrictId availableBalancePaise outstandingDuesPaise",
             populate: { path: "userId", select: "fname lname mobileNumber" },
           })
-          .populate("bookingId", "status scheduledAt bookingType bookingCode technicianPenaltyPaise")
+          .populate("bookingId", "status scheduledAt bookingType bookingCode technicianPenaltyPaise technicianPenaltyDebitedPaise technicianCancelPenaltyRule")
           .populate("createdBy", "fname lname role")
           .populate("reversedBy", "fname lname role")
           .sort({ createdAt: -1 })
@@ -445,10 +445,10 @@ export const listAdminPenalties = async ({
       ? WalletTransaction.find(ledgerQuery)
           .populate({
             path: "technicianId",
-            select: "userId primaryCityId primaryDistrictId",
+            select: "userId primaryCityId primaryDistrictId availableBalancePaise outstandingDuesPaise",
             populate: { path: "userId", select: "fname lname mobileNumber" },
           })
-          .populate("bookingId", "status scheduledAt bookingType bookingCode technicianPenaltyPaise")
+          .populate("bookingId", "status scheduledAt bookingType bookingCode technicianPenaltyPaise technicianPenaltyDebitedPaise technicianCancelPenaltyRule")
           .sort({ createdAt: -1 })
           .limit(window)
           .lean()
@@ -456,9 +456,25 @@ export const listAdminPenalties = async ({
     includeLedger ? WalletTransaction.countDocuments(ledgerQuery) : 0,
   ]);
 
+  const enrichRecovery = (row) => {
+    const dues = Math.max(0, Number(row?.technicianId?.outstandingDuesPaise) || 0);
+    const statusVal = String(row?.status || "applied").toLowerCase();
+    const recoveryStatus =
+      statusVal === "reversed" || statusVal === "waived"
+        ? statusVal
+        : dues > 0
+          ? "pending_dues_recovery"
+          : "recovered";
+    return {
+      ...row,
+      recoveryStatus,
+      technicianOutstandingDuesPaise: dues,
+    };
+  };
+
   const rows = [
-    ...structured.map((r) => ({ ...r, origin: "structured" })),
-    ...ledger.map(mapLedgerPenaltyRow),
+    ...structured.map((r) => enrichRecovery({ ...r, origin: "structured" })),
+    ...ledger.map((r) => enrichRecovery(mapLedgerPenaltyRow(r))),
   ]
     .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
     .slice(skip, skip + safeLimit);

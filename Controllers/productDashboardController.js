@@ -15,13 +15,29 @@ export const getProductDashboardSummaryController = async (req, res) => {
       allBookings,
       productPayments,
       allQuotations,
-      productsCount,
+      allProducts,
     ] = await Promise.all([
       ProductBooking.find({}).lean(),
       Payment.find({ itemType: "product", status: "success" }).lean(),
       Quotation.find({}).lean(),
-      Product.countDocuments({}),
+      Product.find({}).select("isActive stock stockQuantity lowStockThreshold").lean(),
     ]);
+
+    let activeProductsCount = 0;
+    let inactiveProductsCount = 0;
+    let lowStockCount = 0;
+    let outOfStockCount = 0;
+    for (const prod of allProducts) {
+      if (prod?.isActive === false) inactiveProductsCount++;
+      else activeProductsCount++;
+      const stockVal = prod?.stockQuantity ?? prod?.stock;
+      if (typeof stockVal === "number" && Number.isFinite(stockVal)) {
+        const threshold = typeof prod?.lowStockThreshold === "number" ? prod.lowStockThreshold : 5;
+        if (stockVal <= 0) outOfStockCount++;
+        else if (stockVal <= threshold) lowStockCount++;
+      }
+    }
+    const productsCount = allProducts.length;
 
     let totalPaidPaise = 0;
     let totalUnpaidPaise = 0;
@@ -90,8 +106,10 @@ export const getProductDashboardSummaryController = async (req, res) => {
       completedBookingsCount,
       cancelledBookingsCount,
       totalProductsCount: productsCount,
-      lowStockCount: 0,
-      outOfStockCount: 0,
+      activeProductsCount,
+      inactiveProductsCount,
+      lowStockCount,
+      outOfStockCount,
     };
 
     return ok(
@@ -134,13 +152,10 @@ export const getSalesReportController = async (req, res) => {
       .sort({ createdAt: -1 })
       .lean();
 
-    let totalSales = 0;
-    const reportData = bookings.map((b) => {
+    const mappedData = bookings.map((b) => {
       const amt = b.paidAmount || b.amount || (b.amountPaise ? b.amountPaise / 100 : 0);
-      if (b.paymentStatus === "paid") {
-        totalSales += amt;
-      }
       return {
+        _id: b._id,
         bookingId: b._id,
         bookingNumber: b._id.toString().slice(-8).toUpperCase(),
         customerName: b.customerId ? `${b.customerId.fname || ""} ${b.customerId.lname || ""}`.trim() : "Valued Customer",
@@ -157,6 +172,28 @@ export const getSalesReportController = async (req, res) => {
         paidAt: b.updatedAt,
       };
     });
+
+    const term = String(search || "").trim().toLowerCase();
+    const reportData = term
+      ? mappedData.filter((row) =>
+          [
+            row.bookingNumber,
+            row.bookingId,
+            row.customerName,
+            row.customerPhone,
+            row.productName,
+            row.transactionRef,
+            row.paymentMode,
+            row.status,
+            row.paymentStatus,
+          ].some((val) => String(val || "").toLowerCase().includes(term))
+        )
+      : mappedData;
+
+    const totalSales = reportData.reduce(
+      (sum, row) => (row.paymentStatus === "paid" ? sum + Number(row.amount || 0) : sum),
+      0
+    );
 
     return ok(
       res,
