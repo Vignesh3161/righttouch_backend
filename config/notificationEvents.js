@@ -49,7 +49,7 @@ export const NOTIFICATION_EVENTS = {
     recipientTypes: ["customer"],
   },
   COMPLAINT_REOPENED: {
-    defaultChannels: ["socket"],
+    defaultChannels: ["socket", "push"],
     priority: "high",
     category: "complaint",
     dndAllowed: false,
@@ -218,6 +218,14 @@ export const NOTIFICATION_EVENTS = {
     priority: "normal",
     category: "financial",
     dndAllowed: true,
+    socketEvent: SOCKET_EVENTS.PENALTY_CLEARED,
+    recipientTypes: ["technician"],
+  },
+  PENALTY_REVERSED: {
+    defaultChannels: ["socket", "push"],
+    priority: "high",
+    category: "financial",
+    dndAllowed: false,
     socketEvent: SOCKET_EVENTS.PENALTY_CLEARED,
     recipientTypes: ["technician"],
   },
@@ -470,6 +478,14 @@ export const NOTIFICATION_EVENTS = {
     dndAllowed: false,
     socketEvent: SOCKET_EVENTS.COMPLAINT_STATUS_UPDATED,
     recipientTypes: ["admin"],
+  },
+  COMPLAINT_WITHDRAWN: {
+    defaultChannels: ["socket", "push"],
+    priority: "normal",
+    category: "complaint",
+    dndAllowed: false,
+    socketEvent: SOCKET_EVENTS.COMPLAINT_STATUS_UPDATED,
+    recipientTypes: ["technician", "customer"],
   },
 };
 

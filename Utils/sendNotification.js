@@ -234,7 +234,7 @@ export const sendPushNotification = async (recipientId, payload, options = {}) =
       return { success: true, skipped: true, reason: "no_fcm_token" };
     }
 
-    const result = await sendFcmMulticast(tokens, payload);
+    const result = await sendFcmMulticast(tokens, payload, { recipientType });
 
     if (result?.skipped) {
       return { success: true, skipped: true, reason: result.reason || "fcm_not_configured" };
@@ -661,7 +661,7 @@ export const sendPushNotificationBatch = async (recipientIds, payload, options =
       return { success: true, skipped: true, reason: "no_fcm_tokens" };
     }
 
-    const result = await sendFcmMulticast(tokens, payload);
+    const result = await sendFcmMulticast(tokens, payload, { recipientType });
     return { success: true, count: tokens.length, ...result };
   } catch (err) {
     console.warn(`[sendPushNotificationBatch] Error for ${recipientType}s:`, err.message);

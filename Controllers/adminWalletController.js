@@ -2546,45 +2546,27 @@ export const revertPaidWithdrawal = async (req, res) => {
     });
 
     try {
+      const revertTitle = "Payout record corrected";
       const revertBody = `Your payout record of ₹${paiseToRupees(netPaise).toFixed(2)} was corrected by Admin and the amount has been returned to your wallet. Reason: ${reason}.`;
+      const revertData = { type: "PAYOUT_REVERTED", withdrawalId: String(existing._id) };
       await Notification.create({
         recipientId: existing.technicianId,
         recipientType: "technician",
         eventType: "WITHDRAWAL_FAILED",
-        title: "Payout record corrected",
+        title: revertTitle,
         body: revertBody,
-        data: { type: "PAYOUT_REVERTED", withdrawalId: String(existing._id) },
+        data: revertData,
         category: "finance",
       });
-      const io = getIo();
-      const techRoom = SOCKET_ROOMS.TECHNICIAN(String(existing.technicianId));
-      io?.to(techRoom).emit(SOCKET_EVENTS.WITHDRAWAL_FAILED, {
-        withdrawalId: String(existing._id),
-        reason,
-        message: revertBody,
-        status: "failed",
-      });
-      io?.to(techRoom).emit(SOCKET_EVENTS.WALLET_UPDATED, {
-        action: "payout_reverted",
-        withdrawalId: String(existing._id),
-        refundedToWalletPaise: grossPaise,
-      });
-      io?.to(techRoom).emit(SOCKET_EVENTS.NOTIFICATION_NEW, {
-        type: "PAYOUT_REVERTED",
-        title: "Payout record corrected",
-        body: revertBody,
-        withdrawalId: String(existing._id),
-        createdAt: new Date().toISOString(),
-      });
       await sendPushNotification(
-        existing.technicianId,
+        String(existing.technicianId),
         {
-          title: "Payout record corrected",
+          title: revertTitle,
           body: revertBody,
-          data: { type: "PAYOUT_REVERTED", withdrawalId: String(existing._id) },
+          data: revertData,
         },
         { recipientType: "technician" }
-      );
+      ).catch(() => {});
     } catch (notifyErr) {
       console.warn("[revertPaidWithdrawal] technician notify failed:", notifyErr.message);
     }

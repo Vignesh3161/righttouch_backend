@@ -3034,17 +3034,35 @@ export const cancelBooking = async (req, res) => {
     );
 
     // Notify the assigned technician (if any) that the job was cancelled
-    if (cancelled.technicianId && req.io) {
+    if (cancelled.technicianId) {
       const code = String(id).slice(-6).toUpperCase();
-      req.io.to(`technician_${cancelled.technicianId}`).emit("job_cancelled_by_customer", {
-        bookingId: id,
-        bookingCode: code,
-        cancelledBy: "customer",
-        message: `Booking ${code} was cancelled by the customer. Do not travel to this job.`,
-        type: "BOOKING_CANCELLED",
-      });
-      // RT4: drop the job card at once instead of waiting for the next poll.
-      emitJobsChanged(req.io, cancelled.technicianId, { action: "booking_cancelled_by_customer", bookingId: id });
+      if (req.io) {
+        const cancelPayload = {
+          bookingId: String(id),
+          bookingCode: code,
+          cancelledBy: "customer",
+          message: `Booking ${code} was cancelled by the customer. Do not travel to this job.`,
+          type: "BOOKING_CANCELLED",
+        };
+        req.io.to(`technician_${cancelled.technicianId}`).emit("job_cancelled_by_customer", cancelPayload);
+        req.io.to(`technician_${cancelled.technicianId}`).emit(SOCKET_EVENTS.BOOKING_CANCELLED, cancelPayload);
+        // RT4: drop the job card at once instead of waiting for the next poll.
+        emitJobsChanged(req.io, cancelled.technicianId, { action: "booking_cancelled_by_customer", bookingId: id });
+      }
+      await notify({
+        eventType: "BOOKING_CANCELLED",
+        recipientId: cancelled.technicianId,
+        recipientType: "technician",
+        data: {
+          bookingId: String(id),
+          bookingCode: code,
+          bookingType: cancelled.bookingType || "instant",
+          reason: reason || "Customer cancelled",
+          cancelledBy: "customer",
+        },
+        source: { type: "booking", id: String(id) },
+        idempotencyKey: `customer_cancel:${id}:tech:${cancelled.technicianId}`,
+      }).catch(() => {});
     }
     if (req.io) {
       // RT4: live admin feed for customer cancellations.
@@ -5103,7 +5121,13 @@ export const adminCancelBooking = async (req, res) => {
         eventType: "BOOKING_CANCELLED",
         recipientId: releasedTechId,
         recipientType: "technician",
-        data: { bookingCode: String(id).slice(-6).toUpperCase(), reason: cleanReason },
+        data: {
+          bookingId: String(id),
+          bookingCode: String(id).slice(-6).toUpperCase(),
+          bookingType: cancelledBooking?.bookingType || "instant",
+          reason: cleanReason,
+          cancelledBy: "admin",
+        },
         source: { type: "booking", id: String(id) },
         idempotencyKey: `admin_cancel:${id}:tech:${releasedTechId}`,
       }).catch(() => {});

@@ -1667,6 +1667,14 @@ export const adminReassignBooking = async ({
         });
       }
       if (oldTechnicianId) {
+        const bookingCode = String(updatedBooking._id).slice(-6).toUpperCase();
+        io.to(SOCKET_ROOMS.TECHNICIAN(oldTechnicianId)).emit("booking:backup_replaced", {
+          bookingId: String(updatedBooking._id),
+          bookingCode,
+          reason: cleanReason || "This booking was reassigned by support",
+          message: `Booking ${bookingCode} has been reassigned to another technician.`,
+          type: "JOB_REASSIGNED_AWAY",
+        });
         emitJobsChanged(io, oldTechnicianId, {
           action: "job_reassigned_away",
           bookingId: updatedBooking._id,
@@ -1686,6 +1694,23 @@ export const adminReassignBooking = async ({
           adminUserId: String(adminUser?.userId || ""),
         }
       );
+    }
+    if (oldTechnicianId) {
+      await notify({
+        eventType: "BOOKING_CANCELLED",
+        recipientId: oldTechnicianId,
+        recipientType: "technician",
+        data: {
+          eventType: "JOB_REASSIGNED_AWAY",
+          bookingId: String(updatedBooking._id),
+          bookingCode: String(updatedBooking._id).slice(-6).toUpperCase(),
+          bookingType: current.bookingType || (isInstant ? "instant" : "schedule"),
+          reason: cleanReason || "This booking was reassigned by support",
+        },
+        source: { type: "booking", id: String(updatedBooking._id) },
+        correlationId: String(updatedBooking._id),
+        idempotencyKey: `admin_reassign_old:${updatedBooking._id}:${oldTechnicianId}:${Date.now()}`,
+      }).catch(() => {});
     }
     notifyTechnicianAssignedByAdmin(updatedBooking, toTechnicianId, io);
 
@@ -2459,14 +2484,27 @@ export const adminNotifyScheduledPoolBooking = async ({
         bookingId: booking._id,
       });
     }
+    const scheduledTime = [booking.scheduledDateLocal, booking.scheduledTimeLocal]
+      .filter(Boolean)
+      .join(" ");
+    const bookingCode = String(booking._id).slice(-6).toUpperCase();
+    const earnings = Number(booking.technicianAmount) > 0
+      ? Number(booking.technicianAmount).toFixed(0)
+      : undefined;
     await notify({
-      eventType: "JOB_NEW",
+      eventType: "SCHEDULED_POOL_JOB_AVAILABLE",
       recipientId: tech.technicianId,
       recipientType: "technician",
       data: {
         bookingId: String(booking._id),
+        bookingCode,
+        bookingType: "schedule",
+        scheduledAt: booking.scheduledAt ? new Date(booking.scheduledAt).toISOString() : "",
         serviceName: booking.serviceId?.serviceName || "Scheduled Service",
+        scheduledTime: scheduledTime || booking.slotLabel || "",
+        slotLabel: booking.slotLabel || null,
         locality: booking.addressSnapshot?.locality || booking.addressSnapshot?.city || "your zone",
+        earnings,
         payoutRupees: booking.technicianAmount || undefined,
       },
       source: { type: "booking", id: String(booking._id) },

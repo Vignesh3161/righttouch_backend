@@ -230,12 +230,59 @@ const withTimeout = (promise, ms, label) =>
  * On transport failure returns { success:false, error, retryable:true } so
  * callers/outboxes can retry instead of silently treating the send as done.
  */
-export const buildFcmMulticastMessage = (tokens, { title, body, data = {}, badge = 1 } = {}) => {
+const TECH_URGENT_CHANNEL_EVENTS = new Set([
+  "new_job",
+  "job_new",
+  "job_broadcast",
+  "scheduled_pool_job_available",
+  "job_assigned_by_admin",
+  "job_assigned_by_owner",
+  "job_reassigned_away",
+  "booking:travel_reminder",
+  "booking:travel_escalation",
+  "booking:backup_offer",
+  "booking:backup_replaced",
+  "start_travel_cta",
+  "start_travel_urgent",
+  "backup_offer",
+  "reminder_min15",
+  "reminder_enforceotw",
+]);
+
+const resolveAndroidChannelId = ({ stringData, channelId, recipientType } = {}) => {
+  if (typeof channelId === "string" && channelId.trim()) {
+    return channelId.trim();
+  }
+  const eventKeys = [stringData?.type, stringData?.eventType, stringData?.socketEvent]
+    .map((v) => String(v || "").trim().toLowerCase())
+    .filter(Boolean);
+  if (eventKeys.some((k) => TECH_URGENT_CHANNEL_EVENTS.has(k))) {
+    return "righttouch_job_offers";
+  }
+  if (
+    recipientType === "technician" &&
+    eventKeys.some((k) => k === "booking_cancelled" || k === "job_cancelled_by_customer" || k === "travel_reminder")
+  ) {
+    return "righttouch_job_offers";
+  }
+  return "righttouch_alerts";
+};
+
+export const buildFcmMulticastMessage = (
+  tokens,
+  { title, body, data = {}, badge = 1, channelId } = {},
+  options = {}
+) => {
   const stringData = Object.fromEntries(
     Object.entries(data || {}).map(([k, v]) => [k, String(v ?? "")])
   );
   const badgeCount = Number(badge) || 1;
   const androidIcon = process.env.FCM_ANDROID_ICON?.trim();
+  const resolvedChannelId = resolveAndroidChannelId({
+    stringData,
+    channelId,
+    recipientType: options?.recipientType,
+  });
 
   return {
     tokens,
@@ -248,7 +295,7 @@ export const buildFcmMulticastMessage = (tokens, { title, body, data = {}, badge
       priority: "high",
       ttl: 86400 * 1000, // 24 hours
       notification: {
-        channelId: "righttouch_alerts",
+        channelId: resolvedChannelId,
         ...(androidIcon ? { icon: androidIcon } : {}),
         color: "#16A34A",
         sound: "default",
@@ -280,7 +327,7 @@ export const buildFcmMulticastMessage = (tokens, { title, body, data = {}, badge
   };
 };
 
-export const sendFcmMulticast = async (tokens, { title, body, data = {}, badge = 1 }) => {
+export const sendFcmMulticast = async (tokens, { title, body, data = {}, badge = 1, channelId }, options = {}) => {
   const fcmApp = getFcmApp();
   if (!fcmApp) return { skipped: true, reason: "fcm_not_configured" };
 
@@ -290,7 +337,7 @@ export const sendFcmMulticast = async (tokens, { title, body, data = {}, badge =
 
   try {
     const messaging = getMessaging(fcmApp);
-    const message = buildFcmMulticastMessage(tokens, { title, body, data, badge });
+    const message = buildFcmMulticastMessage(tokens, { title, body, data, badge, channelId }, options);
 
     const resp = await withTimeout(
       messaging.sendEachForMulticast(message),

@@ -143,9 +143,27 @@ export const upsertPermissions = async ({
   const existing = await Permission.findOne({ userId, deviceId }).lean();
   const historyWrites = [];
 
+  const hasValidPermissionsObject = Boolean(
+    existing &&
+      existing.permissions &&
+      typeof existing.permissions === "object" &&
+      !Array.isArray(existing.permissions)
+  );
+
   const buildUpdate = (doc) => {
+    const permissionsMap = {};
+    for (const key of ALL_PERMISSION_KEYS) {
+      const prev =
+        doc?.permissions?.[key] || { status: "not_requested", backgroundStatus: null };
+      permissionsMap[key] = {
+        status: prev.status || "not_requested",
+        backgroundStatus: prev.backgroundStatus ?? null,
+        updatedAt: prev.updatedAt || now,
+      };
+    }
+
     for (const key of Object.keys(parsed)) {
-      const prev = (doc?.permissions?.[key]) || { status: "not_requested", backgroundStatus: null };
+      const prev = permissionsMap[key] || { status: "not_requested", backgroundStatus: null };
       const next = parsed[key];
 
       const statusChanged = prev.status !== next.status;
@@ -171,11 +189,24 @@ export const upsertPermissions = async ({
         });
       }
 
-      setFields[`permissions.${key}.status`] = next.status;
-      setFields[`permissions.${key}.updatedAt`] = now;
-      if (next.backgroundStatus !== null) {
-        setFields[`permissions.${key}.backgroundStatus`] = next.backgroundStatus;
+      if (hasValidPermissionsObject) {
+        setFields[`permissions.${key}.status`] = next.status;
+        setFields[`permissions.${key}.updatedAt`] = now;
+        if (next.backgroundStatus !== null) {
+          setFields[`permissions.${key}.backgroundStatus`] = next.backgroundStatus;
+        }
+      } else {
+        permissionsMap[key] = {
+          status: next.status,
+          backgroundStatus:
+            next.backgroundStatus !== null ? next.backgroundStatus : prev.backgroundStatus,
+          updatedAt: now,
+        };
       }
+    }
+
+    if (!hasValidPermissionsObject) {
+      setFields.permissions = permissionsMap;
     }
   };
 
@@ -186,11 +217,6 @@ export const upsertPermissions = async ({
     role: normRole,
     deviceId,
   };
-  for (const key of ALL_PERMISSION_KEYS) {
-    if (!(key in parsed)) {
-      setOnInsertFields[`permissions.${key}`] = { status: "not_requested", updatedAt: now };
-    }
-  }
 
   const doc = await Permission.findOneAndUpdate(
     { userId, deviceId },

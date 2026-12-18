@@ -1205,7 +1205,7 @@ const notifyScheduledPoolEntry = async ({ booking, io }) => {
     try {
       await notify({
         eventType: "SCHEDULED_POOL_JOB_AVAILABLE",
-        recipientId: profile.userId,
+        recipientId: profile._id,
         recipientType: "technician",
         data: {
           bookingId: String(booking._id),

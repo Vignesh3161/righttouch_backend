@@ -134,6 +134,12 @@ const TEMPLATES = {
       body: reason || `The post-completion cancellation penalty was ${status || "cleared"}.`.trim(),
     }),
   },
+  PENALTY_REVERSED: {
+    en: ({ amountRupees, walletCreditRupees, duesReducedRupees, reason } = {}) => ({
+      title: "✅ Penalty Reversed",
+      body: `Penalty of ₹${amountRupees || 0} was reversed${Number(walletCreditRupees) > 0 ? ` (₹${walletCreditRupees} credited to wallet)` : ""}${Number(duesReducedRupees) > 0 ? ` (₹${duesReducedRupees} reduced from dues)` : ""}${reason ? `: ${reason}` : "."}`.trim(),
+    }),
+  },
   HOLD_RELEASED: {
     en: ({ bookingCode } = {}) => ({
       title: "✅ Earnings Hold Released",
@@ -320,6 +326,12 @@ const TEMPLATES = {
     en: ({ status } = {}) => ({
       title: "Complaint Status Updated",
       body: `Complaint status changed to ${status || "UPDATED"}.`.trim(),
+    }),
+  },
+  COMPLAINT_WITHDRAWN: {
+    en: ({ reportId } = {}) => ({
+      title: "Complaint Withdrawn",
+      body: `Complaint #${reportId || ""} was withdrawn by the customer.`.trim(),
     }),
   },
 };

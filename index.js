@@ -444,6 +444,27 @@ io.on(SOCKET_EVENTS.CONNECTION, (socket) => {
         return ack?.({ success: false, throttled: true, retryAfterMs: 3000 });
       }
 
+      if (payload?.latitude != null && payload?.longitude != null) {
+        const coords = normalizeCoordinates(payload.latitude, payload.longitude, {
+          accuracy: payload?.accuracy,
+          isMocked: payload?.isMocked,
+        });
+        if (coords.valid && checkTechLocationBudget(techProfileId)) {
+          await handleLocationUpdate(
+            techProfileId,
+            coords.latitude,
+            coords.longitude,
+            io,
+            "socket",
+            {
+              accuracy: coords.accuracy,
+              isMocked: payload?.isMocked,
+              forceMatching: payload?.forceRefresh === true,
+            }
+          ).catch(() => {});
+        }
+      }
+
       // Cursor short-circuit: if the client's `since` is >= the tech's
       // lastJobsChangeAt, nothing changed — answer without the heavy query.
       let latestVersion = 0;

@@ -384,13 +384,15 @@ export const handleLocationUpdate = async (
       await revalidateActiveBroadcasts(technicianProfileId, latitude, longitude, io, userId);
     }
 
-    // 2. Rate Limit Gate (Job matching once every 30 seconds)
+    // 2. Rate Limit Gate (Job matching once every 30 seconds, bypassed when
+    // recovering online or explicitly forced by client live refresh)
     const lastMatch = profile.lastMatchingAt ? new Date(profile.lastMatchingAt).getTime() : 0;
     const now = Date.now();
     const secondsSinceLastMatch = (now - lastMatch) / 1000;
+    const shouldForceMatch = restoredOnline || options?.forceMatching === true;
 
-    if (secondsSinceLastMatch >= 30) {
-        console.log(`🔍 Tech ${technicianProfileId}: Triggering job matching (last match ${secondsSinceLastMatch.toFixed(0)}s ago)`);
+    if (isOnlineNow && (shouldForceMatch || secondsSinceLastMatch >= 30)) {
+        console.log(`🔍 Tech ${technicianProfileId}: Triggering job matching (last match ${secondsSinceLastMatch.toFixed(0)}s ago${shouldForceMatch ? ", forced" : ""})`);
 
         // Update lastMatchingAt BEFORE calculation to prevent race conditions
         await TechnicianProfile.updateOne(
