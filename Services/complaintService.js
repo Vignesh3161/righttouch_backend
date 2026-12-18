@@ -676,7 +676,10 @@ export const adminListComplaintsInternal = async ({
   page = null,
   limit = null,
 } = {}) => {
-  const normalizedStatus = overdue
+  const normalizedRawStatus = typeof status === "string" ? status.trim().toLowerCase() : status;
+  const wantsActiveGroup =
+    !overdue && (normalizedRawStatus === "active" || normalizedRawStatus === "open,under_review");
+  const normalizedStatus = overdue || wantsActiveGroup
     ? null
     : status === "all"
       ? null
@@ -744,6 +747,8 @@ export const adminListComplaintsInternal = async ({
   if (overdue) {
     summaryQuery.status = { $in: ["open", "under_review"] };
     summaryQuery.slaDeadline = { $lte: new Date() };
+  } else if (wantsActiveGroup) {
+    summaryQuery.status = { $in: ["open", "under_review"] };
   } else if (normalizedStatus !== null) {
     summaryQuery.status = normalizedStatus;
   }

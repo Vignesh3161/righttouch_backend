@@ -166,10 +166,14 @@ export const getAdminOverview = async (req, res) => {
         : []
       : null;
 
+    const activeTechIds = scopedTechIds
+      ? scopedTechIds
+      : await TechnicianProfile.find({ workStatus: { $ne: "deleted" } }).distinct("_id");
+
     const techIdScope = scopedTechIds ? { technicianId: { $in: scopedTechIds } } : {};
 
     const [
-      // 1. Matches Services/complaintService.js:731-732 & 748 (status="open")
+      // 1. Matches Services/complaintService.js active unresolved complaints (status="open" | "under_review")
       openComplaints,
       // 2. Matches Services/complaintService.js:744-746 (overdue=true)
       overdueComplaints,
@@ -177,10 +181,10 @@ export const getAdminOverview = async (req, res) => {
       unassignedComplaints,
       // 4. Matches Controllers/serviceBookController.js:4264-4268 (assignment="unassigned") & 4369-4387
       bookingsWaitingForTechnician,
-      // 5. Matches Controllers/serviceBookController.js:4283-4291 (hasNoShow=true) & expired jobs today
+      // 5. Matches Controllers/serviceBookController.js:4283-4291 (failedOrNoShow=true) & expired jobs today
       failedOrNoShowToday,
-      // 6. Matches Controllers/technicianKycController.js:554 & AdminManagement.js:1255 (kycFilter="pending")
-      pendingKyc,
+      // 6. Matches AdminManagement.js:1291-1300 (kycFilter="pending": !verified && !rejected)
+      settledOrRejectedKycTechIds,
       // 7. Matches TechnicianPayouts.js:102 (status="requested,pending") & Controllers/adminWalletController.js:580-594
       pendingWithdrawals,
       // 8. Matches AdminPayments.js / refundUtils.js:98-102 (getRefundBucket "awaiting")
@@ -197,7 +201,7 @@ export const getAdminOverview = async (req, res) => {
       healthRatingsAgg,
     ] = await Promise.all([
       Report.countDocuments({
-        status: "open",
+        status: { $in: ["open", "under_review"] },
         ...(complaintScope || {}),
       }),
       Report.countDocuments({
@@ -228,11 +232,15 @@ export const getAdminOverview = async (req, res) => {
           { customerNoShowStatus: { $exists: true, $nin: [null, "none"] } },
         ],
       }),
-      TechnicianKyc.countDocuments({
-        verificationStatus: "pending",
-        kycVerified: { $ne: true },
-        ...techIdScope,
-      }),
+      activeTechIds.length
+        ? TechnicianKyc.distinct("technicianId", {
+            technicianId: { $in: activeTechIds },
+            $or: [
+              { kycVerified: true },
+              { verificationStatus: { $in: ["approved", "rejected"] } },
+            ],
+          })
+        : Promise.resolve([]),
       WithdrawalRequest.countDocuments({
         status: { $in: ["requested", "pending"] },
         ...techIdScope,
@@ -320,6 +328,12 @@ export const getAdminOverview = async (req, res) => {
         },
       ]),
     ]);
+
+    const settledKycSet = new Set((settledOrRejectedKycTechIds || []).map((id) => String(id)));
+    const pendingKyc = Math.max(
+      0,
+      activeTechIds.filter((id) => !settledKycSet.has(String(id))).length
+    );
 
     const hb = healthBookingsAgg[0] || {
       bookings: 0,

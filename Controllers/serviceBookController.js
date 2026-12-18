@@ -4156,6 +4156,7 @@ export const getOwnerAllBookings = async (req, res) => {
       districtId,
       assignment,
       hasNoShow,
+      failedOrNoShow,
       search,
       from,
       to,
@@ -4323,10 +4324,21 @@ export const getOwnerAllBookings = async (req, res) => {
       }
     }
 
-    if (String(hasNoShow).toLowerCase() === "true") {
+    if (String(failedOrNoShow).toLowerCase() === "true") {
       query.$and = query.$and || [];
       query.$and.push({
         $or: [
+          { status: "expired" },
+          { noShowAt: { $ne: null } },
+          { customerNoShowStatus: { $exists: true, $nin: [null, "none"] } },
+          { customerNoShowCompensationStatus: { $exists: true, $nin: [null, "none"] } },
+        ],
+      });
+    } else if (String(hasNoShow).toLowerCase() === "true") {
+      query.$and = query.$and || [];
+      query.$and.push({
+        $or: [
+          { noShowAt: { $ne: null } },
           { customerNoShowStatus: { $exists: true, $nin: [null, "none"] } },
           { customerNoShowCompensationStatus: { $exists: true, $nin: [null, "none"] } },
         ],
