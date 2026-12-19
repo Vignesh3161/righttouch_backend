@@ -2212,11 +2212,16 @@ export const runScheduledPoolWatchdog = async ({ io = null, now = new Date(), li
   let expiredCount = 0;
   for (const row of expiredCandidates) {
     try {
-      const outcome = await expireUnassignedBooking(row._id, {
+      const outcome = await expireUnassignedBooking(
+        row._id,
+        `watchdog:${process.pid || "node"}`,
         now,
-        reason: "Scheduled appointment window elapsed with no technician accepted",
-        io,
-      });
+        {
+          cancelReason: "no_technician_accept",
+          reason: "Scheduled appointment window elapsed with no technician accepted",
+          io,
+        }
+      );
       if (outcome?.expired) expiredCount += 1;
     } catch (expErr) {
       console.error("[Watchdog] Failed to expire scheduled pool booking:", expErr?.message || expErr);

@@ -103,31 +103,52 @@ export const releaseLease = async (bookingId, expectedOwner = null) => {
 /**
  * Helper to notify customer via Socket/Push (Avoid SMS to prevent OTP mangling)
  */
-const notifyCustomer = async (booking, message, io) => {
+const notifyCustomer = async (booking, message, io, { isCancellation = false, eventType = "BOOKING_UPDATE" } = {}) => {
     try {
         if (!booking.customerId) return;
 
-        // Push notification is free and safe for custom text
+        const title = eventType === "BOOKING_EXPIRED"
+            ? "Booking Expired"
+            : (isCancellation ? "Booking Cancelled" : "Booking Update");
+
+        // High-priority push notification delivered even when app is closed/backgrounded
         const { sendPushNotification } = await import("./sendNotification.js");
         await sendPushNotification(booking.customerId.toString(), {
-            title: "Booking Update",
+            title,
             body: message,
-            data: { bookingId: booking._id.toString(), type: "BOOKING_UPDATE" }
-        }, { recipientType: "customer" });
+            data: { bookingId: booking._id.toString(), type: eventType, eventType }
+        }, { recipientType: "customer", priority: "high" });
 
         // Socket for real-time — room-scoped DTO only (never global io.emit)
         if (io) {
-            io.to(`customer_${booking.customerId}`).emit("booking_cancelled", {
-                ...toBookingCancelledDTO(booking, booking.cancelReason || "no_technician_accept"),
-                message
-            });
-            const { emitBookingStatusToCustomer } = await import("./customerRealtime.js");
-            emitBookingStatusToCustomer({
-                io,
-                booking,
-                status: "cancelled",
-                extra: { cancelReason: booking.cancelReason || "no_technician_accept", message },
-            });
+            if (eventType === "BOOKING_EXPIRED") {
+                io.to(`customer_${booking.customerId}`).emit("booking_expired", {
+                    bookingId: booking._id.toString(),
+                    status: "expired",
+                    cancelReason: booking.cancelReason || "technician_no_action",
+                    message,
+                });
+            } else if (isCancellation) {
+                io.to(`customer_${booking.customerId}`).emit("booking_cancelled", {
+                    ...toBookingCancelledDTO(booking, booking.cancelReason || "no_technician_accept"),
+                    message
+                });
+            } else {
+                io.to(`customer_${booking.customerId}`).emit("booking_reminder", {
+                    bookingId: booking._id.toString(),
+                    type: eventType,
+                    message,
+                });
+            }
+            if (isCancellation || eventType === "BOOKING_EXPIRED") {
+                const { emitBookingStatusToCustomer } = await import("./customerRealtime.js");
+                emitBookingStatusToCustomer({
+                    io,
+                    booking,
+                    status: eventType === "BOOKING_EXPIRED" ? "expired" : "cancelled",
+                    extra: { cancelReason: booking.cancelReason || "no_technician_accept", message },
+                });
+            }
         }
     } catch (err) {
         console.error("notifyCustomer error:", err.message);
@@ -753,9 +774,14 @@ export const initBookingCrons = (io) => {
             if (!dbReady()) return;
             const now = new Date();
 
+            const { getReminderConfig } = await import("./companyProfile.js");
+            const rCfg = await getReminderConfig();
+            const h1Lead = rCfg.scheduledReminderMinutes || 60;
+            const h1HalfWin = Math.max(2, Math.floor((rCfg.scheduledReminderWindowMinutes || 10) / 2));
+
             const reminderSpecs = [
                 { flag: "h24", minOffsetMin: 23 * 60 + 50, maxOffsetMin: 24 * 60 + 10 },
-                { flag: "h1", minOffsetMin: 55, maxOffsetMin: 65 },
+                { flag: "h1", minOffsetMin: Math.max(1, h1Lead - h1HalfWin), maxOffsetMin: h1Lead + h1HalfWin },
                 { flag: "min15", minOffsetMin: 13, maxOffsetMin: 17 },
             ];
 

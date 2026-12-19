@@ -99,9 +99,33 @@ const ProductBookingSchema = new mongoose.Schema(
 
     paymentStatus: {
       type: String,
-      enum: ["pending", "paid", "refunded", "completed"],
+      enum: ["pending", "advance_paid", "paid", "refunded", "completed"],
       default: "pending",
     },
+
+    // E-Commerce Direct Order vs Project Quote metadata (Item 11)
+    orderType: {
+      type: String,
+      enum: ["quotation", "direct"],
+      default: "quotation",
+      index: true,
+    },
+    paymentOption: {
+      type: String,
+      enum: ["pay_now", "cod"],
+      default: "pay_now",
+    },
+    advancePercent: { type: Number, min: 0, max: 100, default: 100 },
+    advanceAmountPaise: { type: Number, min: 0, default: 0 },
+    codBalancePaise: { type: Number, min: 0, default: 0 },
+    codBalanceCollectedAt: { type: Date, default: null },
+    expectedDeliveryDate: { type: Date, default: null },
+    deliveryStatus: {
+      type: String,
+      enum: ["ordered", "packed", "shipped", "out_for_delivery", "delivered", "cancelled"],
+      default: "ordered",
+    },
+    deliveredAt: { type: Date, default: null },
 
     paymentProvider: {
       type: String,

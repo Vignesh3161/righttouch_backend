@@ -826,6 +826,39 @@ export const settleBookingEarningsIfEligible = async (bookingId) => {
       } catch (err) {
         console.error(`[Settlement] reward award failed for booking ${booking._id}:`, err.message);
       }
+      // Real-time wallet balance update for technician app
+      try {
+        const { getIo } = await import("./ioAccess.js");
+        const { SOCKET_EVENTS, SOCKET_ROOMS } = await import("./socketConstants.js");
+        const io = typeof getIo === "function" ? getIo() : null;
+        if (io && booking.technicianId) {
+          const freshTech = await TechnicianProfile.findById(booking.technicianId)
+            .select("userId availableBalancePaise lifetimeEarnedPaise outstandingDuesPaise")
+            .lean();
+          const payload = {
+            bookingId: String(booking._id),
+            technicianId: String(booking.technicianId),
+            availableBalancePaise: freshTech?.availableBalancePaise ?? 0,
+            lifetimeEarnedPaise: freshTech?.lifetimeEarnedPaise ?? 0,
+            outstandingDuesPaise: freshTech?.outstandingDuesPaise ?? 0,
+            creditedPaise: toPaise((verification.jobAmountPaise || 0) + (verification.tipAmountPaise || 0)),
+            jobAmountPaise: verification.jobAmountPaise || 0,
+            tipAmountPaise: verification.tipAmountPaise || 0,
+            type: "JOB_SETTLEMENT",
+            updatedAt: new Date().toISOString(),
+          };
+          const walletEvent = SOCKET_EVENTS.WALLET_UPDATED || "wallet_updated";
+          const payEvent = SOCKET_EVENTS.PAYMENT_RECEIVED || "payment_received";
+          io.to(`technician_${booking.technicianId}`).emit(walletEvent, payload);
+          if (freshTech?.userId) {
+            const userRoom = SOCKET_ROOMS?.user ? SOCKET_ROOMS.user(freshTech.userId) : `user:${freshTech.userId}`;
+            io.to(userRoom).emit(walletEvent, payload);
+            io.to(userRoom).emit(payEvent, payload);
+          }
+        }
+      } catch (err) {
+        console.error(`[Settlement] socket wallet emit failed for booking ${booking._id}:`, err.message);
+      }
     }
     return result;
   });

@@ -1322,6 +1322,10 @@ export const createTechnician = async (req, res) => {
     if (finalFname !== undefined) userUpdate.fname = finalFname;
     if (finalLname !== undefined) userUpdate.lname = finalLname;
     if (finalGender !== undefined) userUpdate.gender = finalGender;
+    const finalEmail = email !== undefined ? email : u.email;
+    if (finalEmail !== undefined && String(finalEmail).trim() !== "") {
+      userUpdate.email = String(finalEmail).trim().toLowerCase();
+    }
 
     if (Object.keys(userUpdate).length > 0) {
       await mongoose.model("User").findByIdAndUpdate(req.user?.userId, userUpdate, {

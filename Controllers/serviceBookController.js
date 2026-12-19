@@ -1627,6 +1627,8 @@ export const getTechnicianJobHistory = async (req, res) => {
       status: { $in: ["completed", "cancelled"] },
     })
       .populate("customerId", "fname lname mobileNumber email")
+      .populate("addressId")
+      .populate("paymentId", "status totalPaise basePaise gstPaise tipPaise discountPaise paymentMethod paidAt")
       .populate({
         path: "serviceId",
         populate: { path: "categoryId" }
@@ -3050,7 +3052,7 @@ export const cancelBooking = async (req, res) => {
         emitJobsChanged(req.io, cancelled.technicianId, { action: "booking_cancelled_by_customer", bookingId: id });
       }
       await notify({
-        eventType: "BOOKING_CANCELLED",
+        eventType: "JOB_CANCELLED_BY_CUSTOMER",
         recipientId: cancelled.technicianId,
         recipientType: "technician",
         data: {
@@ -3063,6 +3065,30 @@ export const cancelBooking = async (req, res) => {
         source: { type: "booking", id: String(id) },
         idempotencyKey: `customer_cancel:${id}:tech:${cancelled.technicianId}`,
       }).catch(() => {});
+      // Immediate high-priority FCM push so closed/background technician apps receive it at once.
+      try {
+        const { sendNotificationToUser } = await import("../Utils/sendNotification.js");
+        const techProfile = await TechnicianProfile.findById(cancelled.technicianId)
+          .select("userId")
+          .lean();
+        if (techProfile?.userId) {
+          await sendNotificationToUser(
+            techProfile.userId,
+            "Booking Cancelled by Customer",
+            `Booking ${code} was cancelled by the customer. Do not travel to this job.`,
+            {
+              eventType: "JOB_CANCELLED_BY_CUSTOMER",
+              type: "JOB_CANCELLED_BY_CUSTOMER",
+              bookingId: String(id),
+              bookingCode: String(code),
+              cancelledBy: "customer",
+            },
+            { priority: "high", channelId: "righttouch_job_offers" }
+          );
+        }
+      } catch (pushErr) {
+        console.error("cancelBooking immediate tech push failed:", pushErr?.message);
+      }
     }
     if (req.io) {
       // RT4: live admin feed for customer cancellations.

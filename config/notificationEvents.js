@@ -487,6 +487,30 @@ export const NOTIFICATION_EVENTS = {
     socketEvent: SOCKET_EVENTS.COMPLAINT_STATUS_UPDATED,
     recipientTypes: ["technician", "customer"],
   },
+  BOOKING_EXPIRED: {
+    defaultChannels: ["socket", "push"],
+    priority: "high",
+    category: "booking",
+    dndAllowed: false,
+    socketEvent: SOCKET_EVENTS.BOOKING_EXPIRED || "booking_expired",
+    recipientTypes: ["customer"],
+  },
+  PAYMENT_DUE: {
+    defaultChannels: ["socket", "push"],
+    priority: "high",
+    category: "financial",
+    dndAllowed: false,
+    socketEvent: SOCKET_EVENTS.PAYMENT_DUE || "payment_due",
+    recipientTypes: ["customer"],
+  },
+  BOOKING_REMINDER: {
+    defaultChannels: ["socket", "push"],
+    priority: "high",
+    category: "booking",
+    dndAllowed: false,
+    socketEvent: SOCKET_EVENTS.BOOKING_REMINDER || "booking_reminder",
+    recipientTypes: ["customer", "technician"],
+  },
 };
 
 export const isValidEventType = (t) => Object.prototype.hasOwnProperty.call(NOTIFICATION_EVENTS, t);

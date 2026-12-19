@@ -95,6 +95,8 @@ import { makePermissionRouter } from "./Routes/permissionRoutes.js";
 import { makeDeviceRouter } from "./Routes/deviceRoutes.js";
 import notificationRoutes from "./Routes/notificationRoutes.js";
 import adminDispatchRoutes from "./Routes/adminDispatchRoutes.js";
+import platformConfigRoutes from "./Routes/platformConfigRoutes.js";
+import warrantyClaimRoutes from "./Routes/warrantyClaimRoutes.js";
 
 // 🛡 SINGLE ACTIVE SESSION registry (module scope — Socket Analysis Fix #9)
 const activeSocketByUser = new Map(); // userId -> socket.id
@@ -864,6 +866,8 @@ App.use("/api", userZoneRoutes);
    4. SHARED & SYSTEM ROUTES
    -------------------------------------------------------------------------- */
 App.use("/api/admin/dispatch", adminDispatchRoutes);
+App.use("/api/config", platformConfigRoutes);
+App.use("/api/warranty-claims", warrantyClaimRoutes);
 
 App.use(apiNotFound);
 

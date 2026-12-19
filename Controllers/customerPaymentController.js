@@ -277,11 +277,37 @@ export const getReceipt = async (req, res) => {
     if (!payment || payment.status !== "success") return fail(res, 404, "Receipt not available yet");
     const receipt = await ensureReceipt(payment._id);
     if (!receipt) return fail(res, 404, "Receipt not generated");
+    const { getCompanyInvoiceProfile } = await import("../Utils/companyProfile.js");
+    const liveCompany = await getCompanyInvoiceProfile();
+    const effectiveReceipt = {
+      ...receipt,
+      supplierName: receipt.supplierName || liveCompany.legalName || liveCompany.brandName,
+      supplierBrandName: receipt.supplierBrandName || liveCompany.brandName,
+      supplierGstin: receipt.supplierGstin || liveCompany.gstin || "",
+      supplierAddress: receipt.supplierAddress || liveCompany.address || "",
+      supplierEmail: receipt.supplierEmail || liveCompany.supportEmail || "",
+      companyLogoUrl: receipt.companyLogoUrl || liveCompany.logoUrl || "",
+    };
     return ok(res, 200, "Receipt", {
-      receiptNumber: receipt.receiptNumber,
-      invoiceHtml: buildInvoiceHtml(receipt),
-      invoiceUrl: receipt.invoiceUrl,
-      issuedAt: receipt.issuedAt,
+      receiptNumber: effectiveReceipt.receiptNumber,
+      invoiceHtml: buildInvoiceHtml(effectiveReceipt),
+      invoiceUrl: effectiveReceipt.invoiceUrl,
+      issuedAt: effectiveReceipt.issuedAt,
+      supplierName: effectiveReceipt.supplierName,
+      supplierBrandName: effectiveReceipt.supplierBrandName,
+      supplierGstin: effectiveReceipt.supplierGstin,
+      supplierAddress: effectiveReceipt.supplierAddress,
+      supplierEmail: effectiveReceipt.supplierEmail,
+      companyLogoUrl: effectiveReceipt.companyLogoUrl,
+      sacCode: effectiveReceipt.sacCode || liveCompany.serviceSacCode,
+      basePaise: effectiveReceipt.basePaise,
+      gstPaise: effectiveReceipt.gstPaise,
+      tipPaise: effectiveReceipt.tipPaise,
+      catalogDiscountPaise: effectiveReceipt.catalogDiscountPaise || 0,
+      discountPaise: effectiveReceipt.discountPaise || 0,
+      totalPaise: effectiveReceipt.totalPaise,
+      customerName: effectiveReceipt.customerName,
+      customerAddress: effectiveReceipt.customerAddress,
     });
   } catch (err) {
     console.error("getReceipt Error:", err);

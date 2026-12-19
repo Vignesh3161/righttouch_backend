@@ -48,12 +48,12 @@ export const sendScheduledReminder = async (booking, type, io) => {
         const msg = messages[type];
         if (!msg) return { success: false, reason: "Unknown reminder type" };
 
-        // 1️⃣ Push Notification (stubbed until FCM is integrated)
+        // 1️⃣ Push Notification (high-priority so background/closed apps receive it immediately)
         await sendPushNotification(technicianProfileId, {
             title: msg.title,
             body: msg.body,
-            data: { type: `reminder_${type}`, bookingId: booking._id.toString() },
-        });
+            data: { type: `reminder_${type}`, bookingId: booking._id.toString(), eventType: "BOOKING_REMINDER" },
+        }, { priority: "high", channelId: "righttouch_job_offers" });
 
         // 2️⃣ Socket notification
         if (io) {
@@ -63,6 +63,39 @@ export const sendScheduledReminder = async (booking, type, io) => {
                 scheduledAt: booking.scheduledAt,
                 message: msg.body,
             });
+        }
+
+        // 2️⃣b Customer 1-hour reminder (both customer and technician receive it)
+        if (type === "h1" && booking.customerId) {
+            try {
+                const { getReminderConfig } = await import("./companyProfile.js");
+                const cfg = await getReminderConfig();
+                if (cfg.enableCustomerReminder !== false) {
+                    const customerMsg = {
+                        title: "⏰ Reminder: Technician Arriving Soon",
+                        body: `Your technician ${techName} is scheduled to arrive within 1 hour (${scheduledDate}).`,
+                    };
+                    await sendPushNotification(booking.customerId.toString(), {
+                        title: customerMsg.title,
+                        body: customerMsg.body,
+                        data: {
+                            type: "reminder_h1",
+                            eventType: "BOOKING_REMINDER",
+                            bookingId: booking._id.toString(),
+                        },
+                    }, { recipientType: "customer", priority: "high" });
+                    if (io) {
+                        io.to(`customer_${booking.customerId}`).emit("booking_reminder", {
+                            type: "h1",
+                            bookingId: booking._id.toString(),
+                            scheduledAt: booking.scheduledAt,
+                            message: customerMsg.body,
+                        });
+                    }
+                }
+            } catch (custErr) {
+                console.warn(`⚠️ Customer h1 reminder failed for booking ${booking._id}:`, custErr?.message);
+            }
         }
 
         // 3️⃣ SMS (only for 1h and 15min reminders where urgency is high)

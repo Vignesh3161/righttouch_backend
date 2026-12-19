@@ -42,11 +42,24 @@ const productSchema = new mongoose.Schema({
     max: 100,
   },
 
-  // Quotation support — products can be bought directly or require a quote.
+  // Quotation support — products can be bought directly or require a project quote.
   quoteRequired: {
     type: Boolean,
     default: false,
   },
+
+  // E-Commerce direct shopping vs separate Project Quote flow (Item 11)
+  purchaseMode: {
+    type: String,
+    enum: ["direct_buy", "project_quote"],
+    default: "project_quote",
+  },
+  mrpPaise: { type: Number, min: 0, default: 0 },
+  sellingPricePaise: { type: Number, min: 0, default: 0 },
+  stockCount: { type: Number, min: 0, default: 0 },
+  deliveryDays: { type: Number, min: 1, max: 30, default: 5 },
+  codAvailable: { type: Boolean, default: true },
+  advancePercent: { type: Number, min: 1, max: 100, default: 10 },
 
   // Prefer paise for new estimate fields (kept separate from legacy rupee
   // estimatedPriceFrom/To to avoid float drift; convert at the boundary).

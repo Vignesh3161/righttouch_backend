@@ -191,6 +191,9 @@ export const completeProfileInternal = async ({ userId, role, body }) => {
     if (body.fname !== undefined) userUpdateData.fname = body.fname;
     if (body.lname !== undefined) userUpdateData.lname = body.lname;
     if (body.gender !== undefined) userUpdateData.gender = body.gender;
+    if (body.email !== undefined && String(body.email).trim() !== "") {
+      userUpdateData.email = String(body.email).trim().toLowerCase();
+    }
 
     if (updateData.latitude !== undefined || updateData.longitude !== undefined) {
       const latNum = toFiniteNumber(updateData.latitude);
@@ -378,6 +381,19 @@ export const updateMyProfileInternal = async ({ userId, role, body }) => {
       const lngNum = toFiniteNumber(updateData.longitude);
       const loc = buildLocation(latNum, lngNum);
       if (loc) updateData.location = loc;
+    }
+    const userUpdateData = {};
+    if (body.fname !== undefined) userUpdateData.fname = body.fname;
+    if (body.lname !== undefined) userUpdateData.lname = body.lname;
+    if (body.gender !== undefined) userUpdateData.gender = body.gender;
+    if (body.email !== undefined && String(body.email).trim() !== "") {
+      userUpdateData.email = String(body.email).trim().toLowerCase();
+    }
+    if (Object.keys(userUpdateData).length > 0) {
+      await User.findByIdAndUpdate(userId, userUpdateData, {
+        returnDocument: "after",
+        runValidators: true,
+      });
     }
     const updated = await TechnicianProfile.findOneAndUpdate(
       { userId },
