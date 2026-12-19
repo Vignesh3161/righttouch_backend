@@ -1661,6 +1661,49 @@ export const getTechnicianJobHistory = async (req, res) => {
   }
 };
 
+/* =====================================================
+   GET SINGLE BOOKING DETAIL (TECHNICIAN) — ITEM 3
+===================================================== */
+export const getTechnicianBookingDetail = async (req, res) => {
+  try {
+    const bookingId = req.params.id;
+    const techProfileId = req.user?.technicianProfileId;
+    const userId = req.user?.userId;
+    if (!mongoose.Types.ObjectId.isValid(bookingId)) {
+      return res.status(400).json({ success: false, message: "Invalid booking ID", result: {} });
+    }
+    const booking = await ServiceBooking.findOne({
+      _id: bookingId,
+      technicianId: { $in: [techProfileId, userId].filter(Boolean) },
+    })
+      .populate("customerId", "fname lname mobileNumber")
+      .populate("addressId")
+      .populate("paymentId", "status totalAmountPaise baseAmountPaise gstAmountPaise tipAmountPaise paymentMethod paidAt")
+      .populate({
+        path: "serviceId",
+        populate: { path: "categoryId" },
+      })
+      .lean();
+
+    if (!booking) {
+      return res.status(404).json({ success: false, message: "Booking not found", result: {} });
+    }
+
+    const { baseAmount, ...safe } = booking;
+    return res.status(200).json({
+      success: true,
+      message: "Booking detail fetched",
+      result: {
+        ...safe,
+        quantity: Math.max(1, Math.floor(Number(booking.quantity) || 1)),
+        technicianAmount: booking.technicianAmount || booking.serviceId?.technicianAmount || 0,
+      },
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message, result: {} });
+  }
+};
+
 
 /* =====================================================
    GET CURRENT JOBS (TECHNICIAN & OWNER)

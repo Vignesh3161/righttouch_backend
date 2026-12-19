@@ -59,7 +59,7 @@ import {
   deleteOrphanedKyc,
   deleteAllOrphanedKyc,
 } from "../Controllers/technicianKycController.js";
-import { updateBookingStatus, getTechnicianJobHistory, getTechnicianCurrentJobs, uploadWorkImages, getAdminJobHistory, technicianCancelBooking, getTechnicianCancelQuote, getAllAcceptedJobs, getAcceptedScheduledJobs, getTechnicianScheduledCalendar, acceptCancelledJob, requestCompletionOtp, resendCompletionOtp, verifyCompletionOtp, getCompletionStatus, reportCustomerNoShow } from "../Controllers/serviceBookController.js";
+import { updateBookingStatus, getTechnicianJobHistory, getTechnicianBookingDetail, getTechnicianCurrentJobs, uploadWorkImages, getAdminJobHistory, technicianCancelBooking, getTechnicianCancelQuote, getAllAcceptedJobs, getAcceptedScheduledJobs, getTechnicianScheduledCalendar, acceptCancelledJob, requestCompletionOtp, resendCompletionOtp, verifyCompletionOtp, getCompletionStatus, reportCustomerNoShow } from "../Controllers/serviceBookController.js";
 import { createWalletTransaction, getWalletTransactions, requestWithdrawal, getMyWithdrawalRequests, cancelMyWithdrawal } from "../Controllers/technicianWalletController.js";
 import { getMyZone, getServicesInMyZone } from "../Controllers/zoneAvailabilityController.js";
 import {
@@ -355,6 +355,7 @@ router.get("/jobs/accepted", Auth, authorizeRoles("Admin", "Owner", "Technician"
 router.get("/jobs/accepted/scheduled", Auth, authorizeRoles("Admin", "Owner", "Technician"), getAcceptedScheduledJobs); // Technician/Owner/Admin — accepted scheduled jobs
 router.get("/jobs/scheduled", Auth, authorizeRoles("Admin", "Owner", "Technician"), getTechnicianScheduledCalendar); // Technician/Owner/Admin — scheduled jobs grouped by date & slot
 router.get("/jobs/history", Auth, isTechnician, getTechnicianJobHistory);
+router.get("/booking/:id", Auth, isTechnician, getTechnicianBookingDetail);
 
 /* ================= ADMIN JOB HISTORY (WITH DELETED TECHNICIAN SUPPORT) ================= */
 router.get("/admin/jobs/history", Auth, authorizeRoles("Admin", "Owner"), getAdminJobHistory); // Owner/Admin only
