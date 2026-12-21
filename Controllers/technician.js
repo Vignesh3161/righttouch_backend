@@ -252,19 +252,21 @@ const normalizeServiceIdsInput = (body) => {
 // bank values. Pass `includeFullBank: true` only for the owning technician's
 // self-service read. Never log decrypted values (only the technician id).
 const enrichTechnicianWithActivationStatus = async (technicianDoc, opts = {}) => {
-  const { includeFullBank = false } = opts || {};
+  const { includeFullBank = false, preloadedKyc, hasPreloadedKyc = false } = opts || {};
   try {
     if (!technicianDoc) return null;
 
-    const techObj = technicianDoc.toObject ? technicianDoc.toObject() : technicianDoc;
+    const techObj = technicianDoc.toObject ? technicianDoc.toObject() : { ...technicianDoc };
 
-    // Check KYC approval & bank details
-    const kyc = await TechnicianKyc.findOne({
-      technicianId: technicianDoc._id,
-    });
+    // Reuse batch-fetched KYC record when available to eliminate N+1 queries.
+    const kyc = hasPreloadedKyc
+      ? preloadedKyc || null
+      : await TechnicianKyc.findOne({ technicianId: technicianDoc._id });
 
-    const isKycApproved = kyc && kyc.verificationStatus === "approved";
-    const isBankVerified = kyc && (kyc.bankVerified === true || kyc.bankVerificationStatus === "approved");
+    const isKycApproved = Boolean(kyc && kyc.verificationStatus === "approved");
+    const isBankVerified = Boolean(
+      kyc && (kyc.bankVerified === true || kyc.bankVerificationStatus === "approved")
+    );
     const isTrainingCompleted = technicianDoc.trainingCompleted === true;
 
     // Decrypt & populate bank details on technician object if present on KYC
@@ -303,7 +305,8 @@ const enrichTechnicianWithActivationStatus = async (technicianDoc, opts = {}) =>
 };
 
 /* ================= HELPER: ENFORCE ONLINE PREREQUISITE INTEGRITY ================= */
-const enforceOnlinePrerequisites = async (technicianDoc) => {
+const enforceOnlinePrerequisites = async (technicianDoc, opts = {}) => {
+  const { preloadedKyc, hasPreloadedKyc = false } = opts || {};
   try {
     if (!technicianDoc) return null;
 
@@ -314,13 +317,21 @@ const enforceOnlinePrerequisites = async (technicianDoc) => {
       techObj.trainingCompleted === true &&
       techObj.workStatus === "approved";
 
-    // Also check KYC approval
+    // Also check KYC approval (skip DB query if caller already supplied preloadedKyc or isActiveTechnician proved approval)
     if (canBeOnline) {
-      const kyc = await TechnicianKyc.findOne({
-        technicianId: technicianDoc._id || technicianDoc.technicianId,
-      }).select("verificationStatus");
+      let isApproved = techObj.isActiveTechnician === true;
+      if (!isApproved) {
+        const kyc = hasPreloadedKyc
+          ? preloadedKyc || null
+          : await TechnicianKyc.findOne({
+              technicianId: technicianDoc._id || technicianDoc.technicianId,
+            })
+              .select("verificationStatus")
+              .lean();
+        isApproved = Boolean(kyc && kyc.verificationStatus === "approved");
+      }
 
-      if (!kyc || kyc.verificationStatus !== "approved") {
+      if (!isApproved) {
         techObj.availability = techObj.availability || {};
         techObj.availability.isOnline = false;
         console.warn(
@@ -338,6 +349,38 @@ const enforceOnlinePrerequisites = async (technicianDoc) => {
     console.error("enforceOnlinePrerequisites error:", error);
     return technicianDoc;
   }
+};
+
+const enrichAndEnforceTechniciansBatch = async (technicians = [], { includeFullBank = false } = {}) => {
+  if (!Array.isArray(technicians) || technicians.length === 0) return [];
+
+  const techIds = technicians.map((t) => t?._id).filter(Boolean);
+  const kycDocs =
+    techIds.length > 0
+      ? await TechnicianKyc.find({ technicianId: { $in: techIds } })
+      : [];
+  const kycByTechId = new Map(
+    kycDocs.map((doc) => [String(doc.technicianId), doc])
+  );
+
+  return Promise.all(
+    technicians.map(async (tech) => {
+      const kyc = kycByTechId.get(String(tech._id)) || null;
+      const enriched = await enrichTechnicianWithActivationStatus(tech, {
+        includeFullBank,
+        preloadedKyc: kyc,
+        hasPreloadedKyc: true,
+      });
+      const enforced = await enforceOnlinePrerequisites(enriched, {
+        preloadedKyc: kyc,
+        hasPreloadedKyc: true,
+      });
+      return {
+        ...enforced,
+        coveragePending: !(enforced.enabledDistrictIds || []).some(Boolean),
+      };
+    })
+  );
 };
 
 /* ================= ADD TECHNICIAN SKILLS (APPEND) ================= */
@@ -1490,29 +1533,22 @@ export const getAllTechnicians = async (req, res) => {
         path: "userId",
         select: "fname lname gender mobileNumber email lastLoginAt",
       })
-      .populate("primaryDistrictId", "name code city state")
-      .populate("primaryCityId", "name code city state")
-      .populate("enabledDistrictIds", "name code city state")
-      .populate("allowedCityIds", "name code city state")
-      .populate("enabledCityZoneIds", "name zoneCode operationalCityId")
+      .populate("primaryDistrictId", "name code city state active isActive isJobEnabled")
+      .populate("primaryCityId", "name code city state active isActive isJobEnabled")
+      .populate("enabledDistrictIds", "name code city state active isActive isJobEnabled")
+      .populate("allowedCityIds", "name code city state active isActive isJobEnabled")
+      .populate("enabledCityZoneIds", "name zoneCode operationalCityId active")
       .select("-password")
       .sort({ createdAt: -1 })
       .skip((page - 1) * limit)
       .limit(limit)
       .lean();
 
-    // Enrich each technician with activation status AND enforce online prerequisites.
+    // Batch-enrich each technician with activation status & enforce online prerequisites (1 KYC query per page).
     // C3: masked bank details on listing responses — never full values.
-    const enrichedTechnicians = await Promise.all(
-      technicians.map(async (tech) => {
-        const enriched = await enrichTechnicianWithActivationStatus(tech, { includeFullBank: false });
-        const enforced = await enforceOnlinePrerequisites(enriched);
-        return {
-          ...enforced,
-          coveragePending: !(enforced.enabledDistrictIds || []).some(Boolean),
-        };
-      })
-    );
+    const enrichedTechnicians = await enrichAndEnforceTechniciansBatch(technicians, {
+      includeFullBank: false,
+    });
 
     return res.status(200).json({
       success: true,
@@ -1570,6 +1606,11 @@ export const getTechnicianById = async (req, res) => {
         path: "userId",
         select: "fname lname gender mobileNumber email lastLoginAt",
       })
+      .populate("primaryDistrictId", "name code city state active isActive isJobEnabled")
+      .populate("primaryCityId", "name code city state active isActive isJobEnabled")
+      .populate("enabledDistrictIds", "name code city state active isActive isJobEnabled")
+      .populate("allowedCityIds", "name code city state active isActive isJobEnabled")
+      .populate("enabledCityZoneIds", "name zoneCode operationalCityId active")
       .select("-password");
 
     if (!technician) {
@@ -2149,7 +2190,10 @@ export const updateTechnicianStatus = async (req, res) => {
             success: false,
             message: approvalErr.message,
             code: approvalErr.code || "TECHNICIAN_APPROVAL_FAILED",
-            result: {},
+            gate: approvalErr.gate || null,
+            result: {
+              gate: approvalErr.gate || null,
+            },
           });
         }
 

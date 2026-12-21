@@ -1035,9 +1035,11 @@ export const verifyTechnicianKyc = async (req, res) => {
       if (missingFields.length > 0) {
         return res.status(400).json({
           success: false,
-          message: "Cannot approve KYC. Missing required identity documents",
+          code: "KYC_FIELDS_MISSING",
+          message: `Cannot approve KYC. Missing required fields: ${missingFields.join(", ")}`,
+          missingFields,
           result: {
-            missingFields: missingFields,
+            missingFields,
             details: "Please ensure all documents (Aadhaar, PAN, Driving License with images) are complete before approval."
           },
         });

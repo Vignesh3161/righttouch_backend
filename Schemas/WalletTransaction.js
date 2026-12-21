@@ -41,6 +41,7 @@ const walletTransactionSchema = new mongoose.Schema(
         "ADMIN_ADJUSTMENT",
         "BONUS",
         "PAYOUT_HOLD",
+        "PAYOUT_SETTLED",
         "PAYOUT_REVERSAL",
         "DUE_RECOVERY",
         "REFUND",

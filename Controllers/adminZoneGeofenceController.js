@@ -288,16 +288,37 @@ export const listDistricts = async (req, res) => {
     }
 
     const safePage = clampPage(page);
-    const safeLimit = clampLimit(limit);
+    const safeLimit = clampLimit(limit, 20, 500);
     const skip = (safePage - 1) * safeLimit;
     const [districts, total] = await Promise.all([
       OperationalCity.find(query).sort({ name: 1 }).skip(skip).limit(safeLimit).lean(),
       OperationalCity.countDocuments(query),
     ]);
 
+    const districtIds = districts.map((d) => d._id).filter(Boolean);
+    const zoneCountMap = new Map();
+    if (districtIds.length > 0) {
+      const zoneCounts = await CityZone.aggregate([
+        { $match: { operationalCityId: { $in: districtIds }, active: { $ne: false } } },
+        { $group: { _id: "$operationalCityId", count: { $sum: 1 } } },
+      ]);
+      zoneCounts.forEach((entry) => {
+        zoneCountMap.set(String(entry._id), Number(entry.count || 0));
+      });
+    }
+
+    const enrichedDistricts = districts.map((d) => {
+      const activeZonesCount = zoneCountMap.get(String(d._id)) || 0;
+      return {
+        ...d,
+        activeZonesCount,
+        hasActiveZone: activeZonesCount > 0,
+      };
+    });
+
     return res.status(200).json({
       success: true,
-      result: districts,
+      result: enrichedDistricts,
       pagination: { total, page: safePage, limit: safeLimit, pages: Math.ceil(total / safeLimit) },
     });
   } catch (error) {

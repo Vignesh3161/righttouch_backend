@@ -3177,6 +3177,7 @@ export const recordOfflineTechnicianPayment = async (req, res) => {
 
     let withdrawal = null;
     let walletDeducted = false;
+    let balanceAfterPaise = Math.max(0, Number(tech?.availableBalancePaise) || 0);
 
     await session.withTransaction(async () => {
       const latestTech = await TechnicianProfile.findById(technicianId).session(session);
@@ -3203,6 +3204,7 @@ export const recordOfflineTechnicianPayment = async (req, res) => {
       const postBalance =
         (Math.round(updatedTech?.availableBalancePaise) || 0) -
         (Math.round(updatedTech?.outstandingDuesPaise) || 0);
+      balanceAfterPaise = Math.max(0, Math.round(updatedTech?.availableBalancePaise) || 0);
 
       [withdrawal] = await WithdrawalRequest.create(
         [
@@ -3349,6 +3351,7 @@ export const recordOfflineTechnicianPayment = async (req, res) => {
         paymentDate: effectiveDate,
         referenceNumber: withdrawal.payoutReference,
         walletDeducted,
+        availableBalanceAfterPaise: balanceAfterPaise,
       },
     });
   } catch (error) {
@@ -3704,7 +3707,7 @@ export const getTechnicianWalletOverview = async (req, res) => {
         .select("_id payoutCode status origin amountPaise requestedAmountPaise netPayoutAmountPaise createdAt")
         .lean(),
       WithdrawalRequest.find({ technicianId })
-        .select("_id payoutCode status origin amountPaise requestedAmountPaise netPayoutAmountPaise tdsDeductedPaise payoutMode utr proofUrl createdAt paidAt")
+        .select("_id payoutCode status origin amountPaise requestedAmountPaise netPayoutAmountPaise tdsDeductedPaise payoutMode utr payoutReference payoutProvider adminNote proofUrl createdAt paidAt")
         .sort({ createdAt: -1 })
         .limit(10)
         .lean(),
@@ -3727,6 +3730,12 @@ export const getTechnicianWalletOverview = async (req, res) => {
     );
     const maximumWithdrawalAmountPaise = toPaise(autoConfig.maxWithdrawalAmountPaise);
     const { availablePaise, lienPaise, withdrawablePaise: maxWithdrawablePaise } = getTechnicianWithdrawableSummary(tech, maintenanceFloorPaise);
+
+    const txPayoutInfo = await loadPayoutInfo(recentTransactions);
+    const enrichedTransactions = recentTransactions.map((tx) => ({
+      ...tx,
+      payout: tx.withdrawalId ? txPayoutInfo.get(String(tx.withdrawalId)) || null : null,
+    }));
 
     return res.json({
       success: true,
@@ -3769,7 +3778,7 @@ export const getTechnicianWalletOverview = async (req, res) => {
         adminDirectMaxWithdrawablePaise: maxWithdrawablePaise,
         activeWithdrawal: activeWithdrawal || null,
         recentWithdrawals,
-        recentTransactions,
+        recentTransactions: enrichedTransactions,
         prePayoutContext,
       },
     });
@@ -3783,7 +3792,7 @@ const loadPayoutInfo = async (rows) => {
   const ids = [...new Set(rows.map((row) => row.withdrawalId).filter(Boolean).map(String))];
   if (ids.length === 0) return new Map();
   const withdrawals = await WithdrawalRequest.find({ _id: { $in: ids } })
-    .select("status origin utr payoutMode paidAt paidBy approvedBy")
+    .select("status origin utr payoutCode payoutReference payoutProvider payoutMode requestedAt paidAt paidBy approvedBy")
     .populate("paidBy approvedBy", "fname lname role")
     .lean();
   const nameOf = (u) => (u ? `${u.fname || ""} ${u.lname || ""}`.trim() || u.role || null : null);
@@ -3794,7 +3803,11 @@ const loadPayoutInfo = async (rows) => {
         status: w.status,
         origin: w.origin || null,
         utr: w.utr || null,
+        payoutCode: w.payoutCode || null,
+        payoutReference: w.payoutReference || null,
+        payoutProvider: w.payoutProvider || null,
         payoutMode: w.payoutMode || null,
+        paymentDate: w.paidAt || w.requestedAt || null,
         paidAt: w.paidAt || null,
         paidBy: nameOf(w.paidBy),
         approvedBy: nameOf(w.approvedBy),
@@ -3854,6 +3867,8 @@ export const getWalletTransactions = async (req, res) => {
       const regex = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
       query.$or = [
         { idempotencyKey: regex },
+        { referenceId: regex },
+        { reasonNote: regex },
         { note: regex },
         { reason: regex },
       ];

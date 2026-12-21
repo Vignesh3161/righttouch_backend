@@ -41,6 +41,50 @@ const isMissingId = (v) =>
 const idError = (res, code, message) =>
   res.status(400).json({ success: false, code, message, result: {} });
 
+const buildDistrictCoverageResponse = async (technicianId, message, grantedDistrictId = null) => {
+  const updatedPermissions = await technicianDistrictService.listTechnicianDistrictPermissions(technicianId);
+  const enabledDistricts = updatedPermissions.filter((d) => d.isEnabled !== false);
+  const allowedDistricts = enabledDistricts.map((d) => ({
+    _id: d.districtId,
+    id: d.districtId,
+    name: d.name || "",
+    code: d.code || "",
+    city: d.city || "",
+    state: d.state || "",
+    isEnabled: true,
+    active: d.active,
+    isActive: d.isActive,
+    isJobEnabled: d.isJobEnabled,
+    activeZonesCount: d.activeZonesCount,
+    hasActiveZone: d.hasActiveZone,
+  }));
+  const validDistricts = allowedDistricts.filter(
+    (d) => d.isActive !== false && d.isJobEnabled !== false && d.hasActiveZone
+  );
+  const grantedItem = grantedDistrictId
+    ? allowedDistricts.find((d) => String(d.districtId || d._id) === String(grantedDistrictId))
+    : null;
+  const warning =
+    grantedItem && !grantedItem.hasActiveZone
+      ? `District "${grantedItem.name || "Selected"}" currently has 0 active zones in Zone Management. Add or activate at least one zone before work approval.`
+      : null;
+
+  return {
+    success: true,
+    message,
+    warning,
+    result: {
+      allowedDistricts,
+      enabledDistrictIds: allowedDistricts.map((d) => d.id),
+      permissions: updatedPermissions,
+      hasValidCoverage: validDistricts.length > 0,
+      coveragePending: validDistricts.length === 0,
+      warning,
+    },
+    allowedDistricts,
+  };
+};
+
 /* =====================================================
    GET TECHNICIAN DISTRICT PERMISSIONS
    GET /api/admin/technicians/:technicianId/districts
@@ -146,24 +190,8 @@ export const addTechnicianDistrictPermission = async (req, res) => {
       action: "district_permission_granted",
     });
 
-    const updatedPermissions = await technicianDistrictService.listTechnicianDistrictPermissions(technicianId);
-    const enabledDistricts = (updatedPermissions || []).filter((d) => d.isEnabled !== false);
-    const allowedDistricts = enabledDistricts.map((d) => ({
-      _id: d.districtId || d._id,
-      id: d.districtId || d._id,
-      name: d.name || d.districtName || "",
-      isEnabled: true,
-    }));
-
-    return res.status(200).json({
-      success: true,
-      message: result.message,
-      result: {
-        allowedDistricts,
-        enabledDistrictIds: allowedDistricts.map((d) => d.id),
-      },
-      allowedDistricts,
-    });
+    const payload = await buildDistrictCoverageResponse(technicianId, result.message, districtId);
+    return res.status(200).json(payload);
   } catch (err) {
     return res
       .status(err.statusCode || 400)
@@ -216,7 +244,12 @@ export const toggleTechnicianDistrictPermission = async (req, res) => {
       action: isEnabled ? "district_permission_enabled" : "district_permission_disabled",
     });
 
-    return res.status(200).json({ success: true, message: result.message });
+    const payload = await buildDistrictCoverageResponse(
+      technicianId,
+      result.message,
+      isEnabled ? districtId : null
+    );
+    return res.status(200).json(payload);
   } catch (err) {
     return res
       .status(err.statusCode || 400)
@@ -264,7 +297,8 @@ export const removeTechnicianDistrictPermission = async (req, res) => {
       action: "district_permission_removed",
     });
 
-    return res.status(200).json({ success: true, message: result.message });
+    const payload = await buildDistrictCoverageResponse(technicianId, result.message);
+    return res.status(200).json(payload);
   } catch (err) {
     return res
       .status(err.statusCode || 400)

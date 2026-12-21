@@ -233,6 +233,67 @@ export const getAllowedDistrictsForTechnician = async (techProfile) => {
 };
 
 /**
+ * Lists all district permission rows for a technician enriched with district
+ * status and active zone counts so admins see exact activation readiness.
+ */
+export const listTechnicianDistrictPermissions = async (technicianId) => {
+  if (!technicianId || !mongoose.Types.ObjectId.isValid(technicianId)) return [];
+
+  const rows = await TechnicianDistrictPermission.find({ technicianId })
+    .populate("districtId", "name code city state active isActive isJobEnabled")
+    .lean();
+
+  const districtIds = [
+    ...new Set(
+      rows
+        .map((row) => String(row.districtId?._id || row.districtId || ""))
+        .filter((id) => mongoose.Types.ObjectId.isValid(id))
+    ),
+  ];
+
+  const zoneCountsByDistrict = new Map();
+  if (districtIds.length > 0) {
+    const zoneAgg = await CityZone.aggregate([
+      {
+        $match: {
+          operationalCityId: { $in: districtIds.map((id) => new mongoose.Types.ObjectId(id)) },
+          active: { $ne: false },
+        },
+      },
+      { $group: { _id: "$operationalCityId", count: { $sum: 1 } } },
+    ]);
+    zoneAgg.forEach((entry) => {
+      zoneCountsByDistrict.set(String(entry._id), Number(entry.count || 0));
+    });
+  }
+
+  return rows
+    .filter((row) => row.districtId)
+    .map((row) => {
+      const distObj = typeof row.districtId === "object" ? row.districtId : null;
+      const distId = String(distObj?._id || row.districtId || "");
+      const activeZonesCount = zoneCountsByDistrict.get(distId) || 0;
+      return {
+        _id: distId,
+        id: distId,
+        districtId: distId,
+        permissionId: String(row._id),
+        name: distObj?.name || "",
+        districtName: distObj?.name || "",
+        code: distObj?.code || "",
+        city: distObj?.city || "",
+        state: distObj?.state || "",
+        isEnabled: row.isEnabled !== false,
+        active: distObj?.active !== false,
+        isActive: distObj?.isActive !== false && distObj?.active !== false,
+        isJobEnabled: distObj?.isJobEnabled !== false,
+        activeZonesCount,
+        hasActiveZone: activeZonesCount > 0,
+      };
+    });
+};
+
+/**
  * Evaluates whether a technician is authorized to work in a specific district.
  * Checks district status, job enablement, primary district, and additional permissions.
  */
@@ -374,56 +435,74 @@ export const ensureApprovedDistrictZones = async ({ technicianId }) => {
   const validDistricts = [];
   const approvedZoneIds = [];
 
-  for (const districtId of grantedDistrictIds) {
-    const district = await OperationalCity.findById(districtId)
+  if (grantedDistrictIds.length > 0) {
+    const cities = await OperationalCity.find({ _id: { $in: grantedDistrictIds } })
       .select("active isActive isJobEnabled")
       .lean();
+    const cityMap = new Map(cities.map((c) => [String(c._id), c]));
 
-    if (!district) {
-      warnings.push({
-        code: "DISTRICT_MISSING",
-        districtId,
-        message: "Granted district no longer exists.",
-      });
-      continue;
-    }
-    if (district.active === false || district.isActive === false) {
-      warnings.push({
-        code: "DISTRICT_INACTIVE",
-        districtId,
-        message: "Granted district is inactive.",
-      });
-      continue;
-    }
-    if (district.isJobEnabled === false) {
-      warnings.push({
-        code: "DISTRICT_JOBS_DISABLED",
-        districtId,
-        message: "Granted district job assignment is disabled.",
-      });
-      continue;
-    }
-
-    const zones = await CityZone.find({
-      operationalCityId: districtId,
-      active: { $ne: false },
-    })
-      .select("_id")
-      .lean();
-
-    if (zones.length === 0) {
-      warnings.push({
-        code: "NO_ACTIVE_ZONES",
-        districtId,
-        message: "Granted district has no active zones.",
-      });
-      continue;
+    const eligibleIds = [];
+    for (const districtId of grantedDistrictIds) {
+      const district = cityMap.get(districtId);
+      if (!district) {
+        warnings.push({
+          code: "DISTRICT_MISSING",
+          districtId,
+          message: "Granted district no longer exists.",
+        });
+        continue;
+      }
+      if (district.active === false || district.isActive === false) {
+        warnings.push({
+          code: "DISTRICT_INACTIVE",
+          districtId,
+          message: "Granted district is inactive.",
+        });
+        continue;
+      }
+      if (district.isJobEnabled === false) {
+        warnings.push({
+          code: "DISTRICT_JOBS_DISABLED",
+          districtId,
+          message: "Granted district job assignment is disabled.",
+        });
+        continue;
+      }
+      eligibleIds.push(districtId);
     }
 
-    validDistricts.push({ _id: district._id, districtId });
-    for (const zone of zones) {
-      const zoneId = String(zone._id);
-      if (!approvedZoneIds.includes(zoneId)) approvedZoneIds.push(zoneId);
+    if (eligibleIds.length > 0) {
+      const activeZones = await CityZone.find({
+        operationalCityId: { $in: eligibleIds },
+        active: { $ne: false },
+      })
+        .select("_id operationalCityId")
+        .lean();
+
+      const zonesByCity = new Map();
+      for (const zone of activeZones) {
+        const key = String(zone.operationalCityId);
+        if (!zonesByCity.has(key)) zonesByCity.set(key, []);
+        zonesByCity.get(key).push(zone);
+      }
+
+      for (const districtId of eligibleIds) {
+        const zones = zonesByCity.get(districtId) || [];
+        if (zones.length === 0) {
+          warnings.push({
+            code: "NO_ACTIVE_ZONES",
+            districtId,
+            message: "Granted district has no active zones.",
+          });
+          continue;
+        }
+        const district = cityMap.get(districtId);
+        validDistricts.push({ _id: district._id, districtId });
+        for (const zone of zones) {
+          const zoneId = String(zone._id);
+          if (!approvedZoneIds.includes(zoneId)) approvedZoneIds.push(zoneId);
+        }
+      }
     }
   }
 
@@ -591,6 +670,7 @@ export const removeDistrictPermission = async ({ technicianId, districtId, admin
 export default {
   syncAllowedCityIds,
   getAllowedDistrictsForTechnician,
+  listTechnicianDistrictPermissions,
   isTechnicianAllowedInDistrict,
   addDistrictPermission,
   ensureApprovedDistrictZones,
