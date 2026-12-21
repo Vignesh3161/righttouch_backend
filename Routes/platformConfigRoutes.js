@@ -2,6 +2,7 @@ import express from "express";
 import GlobalSetting from "../Schemas/GlobalSetting.js";
 import { Auth, authorizeRoles } from "../Middleware/Auth.js";
 import { ok, fail } from "../Utils/apiResponse.js";
+import { writeAuditLog } from "../Utils/audit.js";
 import {
   COMPANY_INVOICE_PROFILE_KEY,
   REMINDER_CONFIG_KEY,
@@ -12,6 +13,19 @@ import {
 } from "../Utils/companyProfile.js";
 
 const router = express.Router();
+
+const GSTIN_REGEX = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$/;
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+const isSafeHttpsUrl = (value) => {
+  if (!value) return true;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+};
 
 const upsertSetting = async (key, value, req) => {
   await GlobalSetting.findOneAndUpdate(
@@ -41,23 +55,46 @@ router.get("/company-invoice-profile", async (_req, res) => {
 router.put(
   "/company-invoice-profile",
   Auth,
-  authorizeRoles("Owner", "Admin"),
+  authorizeRoles("Owner"),
   async (req, res) => {
     try {
       const b = req.body || {};
       const current = await getCompanyInvoiceProfile();
+      const gstin = typeof b.gstin === "string" ? b.gstin.trim().toUpperCase() : current.gstin;
+      const logoUrl = typeof b.logoUrl === "string" ? b.logoUrl.trim() : current.logoUrl;
+      const supportEmail = typeof b.supportEmail === "string" ? b.supportEmail.trim() : current.supportEmail;
+
+      if (gstin && !GSTIN_REGEX.test(gstin)) {
+        return fail(res, 400, "Invalid GSTIN format");
+      }
+      if (!isSafeHttpsUrl(logoUrl)) {
+        return fail(res, 400, "logoUrl must be a valid https:// URL");
+      }
+      if (supportEmail && !EMAIL_REGEX.test(supportEmail)) {
+        return fail(res, 400, "Invalid supportEmail format");
+      }
+
       const next = {
         brandName: typeof b.brandName === "string" ? b.brandName.trim() : current.brandName,
         legalName: typeof b.legalName === "string" ? b.legalName.trim() : current.legalName,
         tagline: typeof b.tagline === "string" ? b.tagline.trim() : current.tagline,
-        gstin: typeof b.gstin === "string" ? b.gstin.trim().toUpperCase() : current.gstin,
-        logoUrl: typeof b.logoUrl === "string" ? b.logoUrl.trim() : current.logoUrl,
+        gstin,
+        logoUrl,
         address: typeof b.address === "string" ? b.address.trim() : current.address,
-        supportEmail: typeof b.supportEmail === "string" ? b.supportEmail.trim() : current.supportEmail,
+        supportEmail,
         serviceSacCode: typeof b.serviceSacCode === "string" ? b.serviceSacCode.trim() : current.serviceSacCode,
         productSacCode: typeof b.productSacCode === "string" ? b.productSacCode.trim() : current.productSacCode,
       };
       await upsertSetting(COMPANY_INVOICE_PROFILE_KEY, next, req);
+      await writeAuditLog({
+        actorId: req.user?.userId,
+        actorRole: req.user?.role,
+        action: "COMPANY_INVOICE_PROFILE_UPDATED",
+        targetType: "GlobalSetting",
+        targetId: COMPANY_INVOICE_PROFILE_KEY,
+        before: current,
+        after: next,
+      }).catch(() => {});
       return ok(res, 200, "Company invoice profile updated", next);
     } catch (err) {
       return fail(res, 500, "Failed to update company invoice profile", { error: err.message });
@@ -66,7 +103,7 @@ router.put(
 );
 
 // --- Reminder Config (Item 9: dynamic 1-hour & payment reminders) ---
-router.get("/reminders", Auth, authorizeRoles("Owner", "Admin"), async (_req, res) => {
+router.get("/reminders", Auth, authorizeRoles("Owner"), async (_req, res) => {
   try {
     const config = await getReminderConfig();
     return ok(res, 200, "Reminder configuration", config);
@@ -75,7 +112,7 @@ router.get("/reminders", Auth, authorizeRoles("Owner", "Admin"), async (_req, re
   }
 });
 
-router.put("/reminders", Auth, authorizeRoles("Owner", "Admin"), async (req, res) => {
+router.put("/reminders", Auth, authorizeRoles("Owner"), async (req, res) => {
   try {
     const b = req.body || {};
     const current = await getReminderConfig();
@@ -88,6 +125,15 @@ router.put("/reminders", Auth, authorizeRoles("Owner", "Admin"), async (req, res
       enableTechnicianReminder: b.enableTechnicianReminder !== undefined ? Boolean(b.enableTechnicianReminder) : current.enableTechnicianReminder,
     };
     await upsertSetting(REMINDER_CONFIG_KEY, next, req);
+    await writeAuditLog({
+      actorId: req.user?.userId,
+      actorRole: req.user?.role,
+      action: "REMINDER_CONFIG_UPDATED",
+      targetType: "GlobalSetting",
+      targetId: REMINDER_CONFIG_KEY,
+      before: current,
+      after: next,
+    }).catch(() => {});
     return ok(res, 200, "Reminder configuration updated", next);
   } catch (err) {
     return fail(res, 500, "Failed to update reminder config", { error: err.message });
@@ -104,7 +150,7 @@ router.get("/ecommerce", async (_req, res) => {
   }
 });
 
-router.put("/ecommerce", Auth, authorizeRoles("Owner", "Admin"), async (req, res) => {
+router.put("/ecommerce", Auth, authorizeRoles("Owner"), async (req, res) => {
   try {
     const b = req.body || {};
     const current = await getEcommerceConfig();
@@ -117,6 +163,15 @@ router.put("/ecommerce", Auth, authorizeRoles("Owner", "Admin"), async (req, res
       freeDeliveryAbovePaise: Math.max(0, Math.round(Number(b.freeDeliveryAbovePaise ?? current.freeDeliveryAbovePaise) || 0)),
     };
     await upsertSetting(ECOMMERCE_CONFIG_KEY, next, req);
+    await writeAuditLog({
+      actorId: req.user?.userId,
+      actorRole: req.user?.role,
+      action: "ECOMMERCE_CONFIG_UPDATED",
+      targetType: "GlobalSetting",
+      targetId: ECOMMERCE_CONFIG_KEY,
+      before: current,
+      after: next,
+    }).catch(() => {});
     return ok(res, 200, "E-commerce configuration updated", next);
   } catch (err) {
     return fail(res, 500, "Failed to update e-commerce config", { error: err.message });

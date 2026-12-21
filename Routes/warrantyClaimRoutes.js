@@ -1,5 +1,5 @@
 import express from "express";
-import { Auth, authorizeRoles } from "../Middleware/Auth.js";
+import { Auth, authorizeRoles, requireScreenPermission } from "../Middleware/Auth.js";
 import {
   listWarrantyEligibleItems,
   createWarrantyClaim,
@@ -16,7 +16,7 @@ router.get("/my-claims", Auth, listMyWarrantyClaims);
 router.post("/", Auth, createWarrantyClaim);
 
 // Admin / Owner endpoints
-router.get("/admin", Auth, authorizeRoles("Owner", "Admin"), adminListWarrantyClaims);
-router.put("/admin/:id", Auth, authorizeRoles("Owner", "Admin"), adminUpdateWarrantyClaim);
+router.get("/admin", Auth, authorizeRoles("Owner", "Admin"), requireScreenPermission("complaints", "view"), adminListWarrantyClaims);
+router.put("/admin/:id", Auth, authorizeRoles("Owner", "Admin"), requireScreenPermission("complaints", "resolve"), adminUpdateWarrantyClaim);
 
 export default router;

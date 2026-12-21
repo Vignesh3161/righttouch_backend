@@ -740,7 +740,7 @@ App.get("/health/ready", async (req, res) => {
   });
 });
 
-App.get("/health/fcm", async (req, res) => {
+App.get("/health/fcm", Auth, authorizeRoles("Owner"), async (req, res) => {
   const { isFcmEnabled, validateFcmConfig } = await import("./Utils/firebase.js");
   const fcmEnabled = isFcmEnabled();
   const validation = fcmEnabled ? validateFcmConfig() : { valid: false, reason: "not_initialized" };
@@ -756,7 +756,7 @@ App.get("/health/fcm", async (req, res) => {
   return fail(res, 503, "FCM unavailable", result);
 });
 
-App.get("/health/metrics", async (req, res) => {
+App.get("/health/metrics", Auth, authorizeRoles("Owner"), async (req, res) => {
   const { notificationMetrics } = await import("./Utils/notificationMetrics.js");
   return ok(res, 200, "Notification metrics", notificationMetrics.getSummary());
 });

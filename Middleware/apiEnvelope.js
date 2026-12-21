@@ -92,11 +92,14 @@ export const apiErrorHandler = (err, req, res, next) => {
   }
   if (err?.details !== undefined) extra.details = err.details;
 
-  return fail(
-    res,
-    status,
-    err?.message || "Internal server error",
-    {},
-    extra
-  );
+  const safeMessage =
+    status >= 500 && process.env.NODE_ENV === "production"
+      ? "Internal server error"
+      : err?.message || "Internal server error";
+
+  if (status >= 500) {
+    console.error(`[API ${status}]`, err?.message || err);
+  }
+
+  return fail(res, status, safeMessage, {}, extra);
 };

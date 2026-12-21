@@ -70,7 +70,7 @@ export const getAdminUnreadCounts = async (req, res) => {
 
 export const markAdminItemRead = async (req, res) => {
   try {
-    const { module, id, markAll } = req.body;
+    const { module, id, markAll } = req.body || {};
     const userId = req.user?.userId;
     const now = new Date();
 
@@ -78,6 +78,13 @@ export const markAdminItemRead = async (req, res) => {
       return res.status(400).json({
         success: false,
         message: "Invalid or missing module name"
+      });
+    }
+
+    if (id && !Report.db.base.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid item id"
       });
     }
 

@@ -7,6 +7,7 @@ const warrantyClaimSchema = new Schema(
   {
     claimCode: { type: String, required: true, unique: true, index: true },
     customerId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
+    districtId: { type: Schema.Types.ObjectId, ref: "OperationalCity", default: null, index: true },
     sourceType: {
       type: String,
       enum: ["service_booking", "product_booking"],

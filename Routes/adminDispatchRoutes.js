@@ -152,6 +152,7 @@ router.get("/failed", Auth, adminOnly, canViewScheduling, async (req, res) => {
       BookingOutbox.find({ ...scopeFilter, status: "failed" })
         .populate("bookingId", "status serviceId customerId bookingType scheduledAt districtId")
         .sort({ updatedAt: -1, createdAt: -1 })
+        .skip(skip)
         .limit(limit)
         .lean(),
       BookingOutbox.countDocuments({ ...scopeFilter, status: "failed" }),
@@ -210,6 +211,7 @@ router.get("/pending", Auth, adminOnly, canViewScheduling, async (req, res) => {
       BookingOutbox.find(query)
         .populate("bookingId", "status serviceId customerId bookingType scheduledAt districtId")
         .sort({ nextAttemptAt: 1, createdAt: -1 })
+        .skip(skip)
         .limit(limit)
         .lean(),
       BookingOutbox.countDocuments(query),
@@ -242,6 +244,9 @@ router.get("/pending", Auth, adminOnly, canViewScheduling, async (req, res) => {
 // POST /api/admin/dispatch/:id/retry — Manually retry a failed/pending item
 router.post("/:id/retry", Auth, adminOnly, canDispatchScheduling, async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, message: "Invalid dispatch item ID" });
+    }
     let item = await DispatchOutbox.findById(req.params.id);
     if (!item) {
       item = await BookingOutbox.findById(req.params.id);

@@ -4,6 +4,16 @@ import WarrantyClaim from "../Schemas/WarrantyClaim.js";
 import ServiceBooking from "../Schemas/ServiceBooking.js";
 import ProductBooking from "../Schemas/ProductBooking.js";
 import { ok, fail } from "../Utils/apiResponse.js";
+import { writeAuditLog } from "../Utils/audit.js";
+
+const isSafeHttpsUrl = (value) => {
+  try {
+    const parsed = new URL(String(value));
+    return parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+};
 
 /**
  * Parse human warranty period strings like "30 days", "6 months", "1 year", "2 yrs" into days.
@@ -141,6 +151,7 @@ export const createWarrantyClaim = async (req, res) => {
     let warrantyStartAt = new Date();
     let serviceId = null;
     let productId = null;
+    let districtId = null;
 
     if (sourceType === "service_booking") {
       const b = await ServiceBooking.findOne({ _id: sourceId, customerId: userId })
@@ -151,6 +162,7 @@ export const createWarrantyClaim = async (req, res) => {
       itemTitle = b.serviceId?.serviceName || b.serviceName || "Service";
       warrantyStartAt = b.completedAt || b.updatedAt || b.createdAt;
       serviceId = b.serviceId?._id || null;
+      districtId = b.districtId || null;
     } else {
       const p = await ProductBooking.findOne({ _id: sourceId, customerId: userId })
         .populate("productId", "productName warrantyPeriod")
@@ -160,6 +172,7 @@ export const createWarrantyClaim = async (req, res) => {
       itemTitle = p.productId?.productName || "Product";
       warrantyStartAt = p.deliveredAt || p.updatedAt || p.createdAt;
       productId = p.productId?._id || null;
+      districtId = p.districtId || null;
     }
 
     const days = parseWarrantyDays(warrantyPeriodLabel);
@@ -171,9 +184,14 @@ export const createWarrantyClaim = async (req, res) => {
       return fail(res, 400, "The warranty period for this item has expired.");
     }
 
+    const sanitizedImages = Array.isArray(evidenceImages)
+      ? evidenceImages.slice(0, 5).map((u) => String(u).trim()).filter(isSafeHttpsUrl)
+      : [];
+
     const claim = await WarrantyClaim.create({
       claimCode: makeClaimCode(),
       customerId: userId,
+      districtId,
       sourceType,
       sourceId,
       serviceId,
@@ -184,7 +202,7 @@ export const createWarrantyClaim = async (req, res) => {
       warrantyExpiresAt,
       issueTitle: issueTitle.trim(),
       issueDescription: issueDescription.trim(),
-      evidenceImages: Array.isArray(evidenceImages) ? evidenceImages.slice(0, 5).map(String) : [],
+      evidenceImages: sanitizedImages,
       status: "submitted",
     });
 
@@ -199,6 +217,7 @@ export const listMyWarrantyClaims = async (req, res) => {
     const userId = req.user?.userId;
     const claims = await WarrantyClaim.find({ customerId: userId })
       .sort({ createdAt: -1 })
+      .limit(100)
       .lean();
     return ok(res, 200, "My warranty claims", { claims });
   } catch (err) {
@@ -211,6 +230,13 @@ export const adminListWarrantyClaims = async (req, res) => {
     const filter = {};
     if (req.query.status && req.query.status !== "all") {
       filter.status = String(req.query.status);
+    }
+    if (req.user?.role !== "Owner") {
+      const scope = Array.isArray(req.scopedDistrictIds) ? req.scopedDistrictIds : [];
+      if (scope.length === 0) {
+        return ok(res, 200, "Warranty claims", { claims: [] });
+      }
+      filter.districtId = { $in: scope };
     }
     const claims = await WarrantyClaim.find(filter)
       .populate("customerId", "fname lname mobileNumber email")
@@ -226,6 +252,18 @@ export const adminListWarrantyClaims = async (req, res) => {
 export const adminUpdateWarrantyClaim = async (req, res) => {
   try {
     const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return fail(res, 400, "Invalid warranty claim ID");
+    }
+    const existingClaim = await WarrantyClaim.findById(id).lean();
+    if (!existingClaim) return fail(res, 404, "Warranty claim not found");
+    if (req.user?.role !== "Owner") {
+      const scope = Array.isArray(req.scopedDistrictIds) ? req.scopedDistrictIds.map(String) : [];
+      if (!existingClaim.districtId || !scope.includes(String(existingClaim.districtId))) {
+        return fail(res, 403, "Warranty claim is outside your assigned districts");
+      }
+    }
+
     const { status, adminNotes, resolutionNotes, assignedTechnicianId, visitScheduledAt } = req.body || {};
     const validStatuses = ["submitted", "under_review", "approved", "visit_scheduled", "resolved", "rejected"];
     if (status && !validStatuses.includes(status)) {
@@ -237,14 +275,32 @@ export const adminUpdateWarrantyClaim = async (req, res) => {
     if (status) update.status = status;
     if (typeof adminNotes === "string") update.adminNotes = adminNotes.trim();
     if (typeof resolutionNotes === "string") update.resolutionNotes = resolutionNotes.trim();
-    if (assignedTechnicianId && mongoose.Types.ObjectId.isValid(assignedTechnicianId)) {
-      update.assignedTechnicianId = assignedTechnicianId;
+    if (assignedTechnicianId !== undefined) {
+      if (assignedTechnicianId && !mongoose.Types.ObjectId.isValid(assignedTechnicianId)) {
+        return fail(res, 400, "Invalid assignedTechnicianId");
+      }
+      update.assignedTechnicianId = assignedTechnicianId || null;
     }
-    if (visitScheduledAt) update.visitScheduledAt = new Date(visitScheduledAt);
+    if (visitScheduledAt !== undefined && visitScheduledAt !== null && visitScheduledAt !== "") {
+      const parsedDate = new Date(visitScheduledAt);
+      if (Number.isNaN(parsedDate.getTime())) {
+        return fail(res, 400, "Invalid visitScheduledAt date");
+      }
+      update.visitScheduledAt = parsedDate;
+    }
     if (status === "resolved") update.resolvedAt = new Date();
 
     const updated = await WarrantyClaim.findByIdAndUpdate(id, { $set: update }, { returnDocument: "after" });
     if (!updated) return fail(res, 404, "Warranty claim not found");
+    await writeAuditLog({
+      actorId: req.user?.userId,
+      actorRole: req.user?.role,
+      action: "WARRANTY_CLAIM_UPDATED",
+      targetType: "WarrantyClaim",
+      targetId: id,
+      before: { status: existingClaim.status },
+      after: { status: updated.status },
+    }).catch(() => {});
     return ok(res, 200, "Warranty claim updated", updated);
   } catch (err) {
     return fail(res, 500, "Failed to update warranty claim", { error: err.message });
