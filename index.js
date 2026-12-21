@@ -212,14 +212,7 @@ App.use((req, res, next) => {
   next();
 });
 
-// Rate Limiting
-const limiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 1000,
-  handler: (req, res) => fail(res, 429, "Too many requests from this IP"),
-  validate: { trustProxy: false },
-});
-App.use("/api", limiter);
+// Rate limiting is applied below via `generalLimiter` (with trust-proxy-aware req.ip).
 
 // MongoDB Connection (Moved downstream)
 
