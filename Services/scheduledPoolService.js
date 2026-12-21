@@ -18,6 +18,7 @@ import { notify } from "./notificationService.js";
 import { getSlotForTime, startOfBusinessDayUtc } from "../Utils/slots.js";
 import { buildTechnicianMoneyFields } from "../Utils/jobPayload.js";
 import {
+  getScheduledPoolConfig,
   getScheduledOverdueCustomerNotifyMinutes,
   isScheduledPoolClaimable,
   isScheduledPoolBooking,
