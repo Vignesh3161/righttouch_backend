@@ -120,7 +120,7 @@ router.post("/complaints/:id/penalty/approve", Auth, owner, ownerApproveComplain
 router.post("/complaints/:id/penalty/reject", Auth, owner, ownerRejectComplaintPenalty);
 router.post("/complaints/:id/penalty/waive", Auth, owner, ownerWaiveComplaintPenalty);
 router.post("/complaints/:id/penalty/reversal/recommend", Auth, admin, canAdjudicatePenalties, adminRecommendComplaintPenaltyReversal);
-router.post("/complaints/:id/penalty/reversal/approve", Auth, admin, canAdjudicatePenalties, ownerApproveComplaintPenaltyReversal);
-router.post("/complaints/:id/penalty/reversal/reject", Auth, admin, canAdjudicatePenalties, ownerRejectComplaintPenaltyReversal);
+router.post("/complaints/:id/penalty/reversal/approve", Auth, owner, ownerApproveComplaintPenaltyReversal);
+router.post("/complaints/:id/penalty/reversal/reject", Auth, owner, ownerRejectComplaintPenaltyReversal);
 
 export default router;
