@@ -14,7 +14,8 @@ import Service from "../Schemas/Service.js";
 import { findNearbyTechnicians } from "./findNearbyTechnicians.js";
 import { emitJobsChanged } from "./sendNotification.js";
 import { canArriveBy, computeLatestArrival, haversineMeters, scheduleChainFeasible } from "./feasibility.js";
-import { geoSearch, getTechLastPing } from "./technicianGeo.js";
+import { geoSearch, getTechLastPing, getTechLastPings } from "./technicianGeo.js";
+import { lookupActiveCity, invalidateGeoPolygonSnapshot } from "./geoPolygonSnapshot.js";
 import { resolveServiceAvailability } from "../Services/serviceAvailabilityService.js";
 import { evaluateTechnicianEligibility, getAllowedDistrictIds, getAllowedZoneIds, hasDistrictPermission, hasZonePermission, checkCurrentDistrictMatch, checkCurrentZoneMatch, calculateDistanceMeters, getEffectiveRadiusMeters, getTechnicianOrigin, MAX_PREFILTER_RADIUS_M } from "../Services/technicianEligibilityService.js";
 import { STALENESS_SECONDS, stalenessCutoff, getGpsState } from "./locationConfig.js";
@@ -53,48 +54,13 @@ const envInt = (name, fallback, min, max) => {
 const MATCH_CANDIDATE_LIMIT = envInt("MATCH_CANDIDATE_LIMIT", 100, 1, 500);
 const MATCH_EVAL_CONCURRENCY = envInt("MATCH_EVAL_CONCURRENCY", 10, 1, 50);
 
-// 🌊 NEAREST-FIRST OFFER WAVES (instant bookings only). OFF unless
-// DISPATCH_WAVES_ENABLED=true, so default behaviour is unchanged.
-// A booking is first offered to technicians within START_KM of it (and always
-// to at least MIN_TECHS nearest eligible ones). Every INTERVAL the ring grows
-// by STEP_KM, until each technician's own radius is the only limit. The ring
-// depends only on the booking's age, so the booking-side match and each
-// technician's GPS scan apply exactly the same rule.
-const WAVES_ENABLED = process.env.DISPATCH_WAVES_ENABLED === "true";
-const WAVE_START_KM = Math.max(0.5, Number(process.env.DISPATCH_WAVE_START_KM) || 3);
-const WAVE_STEP_KM = Math.max(0.5, Number(process.env.DISPATCH_WAVE_STEP_KM) || 2);
-const WAVE_INTERVAL_MS = envInt("DISPATCH_WAVE_INTERVAL_SECONDS", 30, 10, 600) * 1000;
-const WAVE_MIN_TECHS = envInt("DISPATCH_WAVE_MIN_TECHS", 3, 1, 50);
-const waveTimersByBooking = new Map(); // bookingId -> timeout
-
-const isWaveBooking = (booking) => WAVES_ENABLED && booking?.bookingType !== "schedule";
-
-/** Max straight-line distance (m) the booking may be offered at right now. */
-export const getWaveMaxDistanceMeters = (booking, now = Date.now()) => {
-  if (!isWaveBooking(booking)) return Infinity;
-  const createdMs = booking?.createdAt ? new Date(booking.createdAt).getTime() : now;
-  const ageMs = Math.max(0, now - (Number.isFinite(createdMs) ? createdMs : now));
-  const km = WAVE_START_KM + Math.floor(ageMs / WAVE_INTERVAL_MS) * WAVE_STEP_KM;
-  return km * 1000;
-};
-
-const msUntilNextWave = (booking, now = Date.now()) => {
-  const createdMs = booking?.createdAt ? new Date(booking.createdAt).getTime() : now;
-  const ageMs = Math.max(0, now - createdMs);
-  return WAVE_INTERVAL_MS - (ageMs % WAVE_INTERVAL_MS) + 250;
-};
-
-const scheduleNextWave = (bookingId, booking, io) => {
-  const key = String(bookingId);
-  if (waveTimersByBooking.has(key)) return;
-  const timer = setTimeout(() => {
-    waveTimersByBooking.delete(key);
-    matchAndBroadcastBooking(key, io).catch((err) =>
-      console.warn(`[WAVES] next wave failed booking=${key}: ${err.message}`)
-    );
-  }, msUntilNextWave(booking));
-  timer.unref?.();
-  waveTimersByBooking.set(key, timer);
+// Per-technician reject/skip lines are written for every candidate of every
+// booking and every technician scan, which floods stdout under load. They are
+// kept for debugging: set DEBUG_MATCHING=true to print them. The per-booking
+// CANDIDATE_FUNNEL summary is always logged.
+const MATCH_DEBUG_LOGS = process.env.DEBUG_MATCHING === "true";
+const matchDebugLog = (...args) => {
+  if (MATCH_DEBUG_LOGS) console.log(...args);
 };
 const MATCH_LEASE_TTL_MS = envInt("MATCHING_LEASE_TTL_MS", 30 * 1000, 5000, 5 * 60 * 1000);
 
@@ -161,6 +127,7 @@ export const getActiveOperationalPolygon = async (districtId = null) => {
 
 /** Invalidate the in-memory polygon cache so edits propagate immediately. */
 export const invalidateOperationalPolygonCache = (districtId = null) => {
+  invalidateGeoPolygonSnapshot();
   if (districtId) {
     polygonCacheByDistrict.delete(String(districtId));
     return;
@@ -177,6 +144,11 @@ export const resolveOperationalCityFromCoordinates = async (latitude, longitude)
   const lat = Number(latitude);
   const lng = Number(longitude);
   if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+
+  // Fast path: in-memory polygon test. Returns undefined when the answer is
+  // not certain (near a border, overlap, odd geometry) → original query below.
+  const inMemory = await lookupActiveCity(lat, lng);
+  if (inMemory !== undefined) return inMemory;
 
   const city = await OperationalCity.findOne({
     active: true,
@@ -692,28 +664,28 @@ export const broadcastPendingJobsToTechnician = async (technicianProfileId, io, 
     const serviceById = new Map(services.map((s) => [String(s._id), s]));
 
     // Create or revive broadcast records for each matched job
+    // Per-scan memo: the technician's own district/zone, their Redis ping and
+    // a service's availability are the same for every job in this scan.
+    const scanGeoCache = new Map();
+    // One read for this technician's existing offers on every nearby job
+    // (was one findOne per job inside the loop).
+    const existingOfferRows = eligibleBookings.length
+      ? await JobBroadcast.find({
+          technicianId: tech._id,
+          bookingId: { $in: eligibleBookings.map((b) => b._id) },
+        }).select("bookingId status expiresAt version").lean()
+      : [];
+    const existingOfferByBooking = new Map(existingOfferRows.map((r) => [String(r.bookingId), r]));
+    const scanAvailabilityCache = new Map();
     for (const booking of eligibleBookings) {
       const bookingTraceId = `loc_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       
-      // 🔒 MATCHING LEASE — prevents duplicate matching for same booking across workers
+      // 🔒 MATCHING LEASE — prevents duplicate matching for same booking across
+      // workers. It is now claimed only after the read-only checks below pass,
+      // right before the first write, so skipped jobs cost no booking writes.
       const LOC_MATCH_LEASE_TTL_MS = 30 * 1000; // 30 second lease
-      const leaseClaimed = await ServiceBooking.findOneAndUpdate(
-        {
-          _id: booking._id,
-          status: { $in: ["pending", "broadcasted"] },
-          technicianId: null,
-          scheduledAt: booking.scheduledAt || null,
-          $or: [{ matchingLeaseUntil: null }, { matchingLeaseUntil: { $lte: new Date() } }],
-        },
-        { $set: { matchingLeaseUntil: new Date(Date.now() + LOC_MATCH_LEASE_TTL_MS), matchingLeaseOwner: bookingTraceId } },
-        { returnDocument: "after", select: "_id matchingLeaseOwner" }
-      );
-      
-      if (!leaseClaimed) {
-        console.log(`🔒 [LOC MATCH LEASE] Booking ${booking._id} already being matched by another worker, skipping`);
-        continue;
-      }
-      
+      let leaseHeld = false;
+
       try {
         if (booking.technicianId) {
           continue;
@@ -751,25 +723,22 @@ export const broadcastPendingJobsToTechnician = async (technicianProfileId, io, 
           booking.bookingType !== "schedule" &&
           (distanceMeters == null || distanceMeters > techEffectiveRadiusM)
         ) {
-          console.log(`🚫 Skipped job ${booking._id} for tech ${tech._id} — distance beyond effective radius (${Math.round(distanceMeters || 0)}m > ${techEffectiveRadiusM}m)`);
+          matchDebugLog(`🚫 Skipped job ${booking._id} for tech ${tech._id} — distance beyond effective radius (${Math.round(distanceMeters || 0)}m > ${techEffectiveRadiusM}m)`);
           continue;
         }
 
-        // 🌊 Offer waves: not this technician's turn yet (ring still smaller
-        // than their distance). The booking-side wave timer widens it.
-        if (isWaveBooking(booking) && distanceMeters > getWaveMaxDistanceMeters(booking)) {
-          matchDebugLog(`🌊 Skipped job ${booking._id} for tech ${tech._id} — outside current offer wave`);
-          continue;
+        const availKey = `${booking.serviceId}|${booking.districtId || ""}|${booking.cityZoneId || ""}`;
+        if (!scanAvailabilityCache.has(availKey)) {
+          scanAvailabilityCache.set(availKey, await resolveServiceAvailability({
+            serviceId: booking.serviceId,
+            districtId: booking.districtId,
+            cityZoneId: booking.cityZoneId,
+          }));
         }
-
-        const avail = await resolveServiceAvailability({
-          serviceId: booking.serviceId,
-          districtId: booking.districtId,
-          cityZoneId: booking.cityZoneId,
-        });
+        const avail = scanAvailabilityCache.get(availKey);
 
         if (!avail.available) {
-          console.log(`🚫 Skipped job ${booking._id} for tech ${tech._id} — service not available in zone (${avail.reason})`);
+          matchDebugLog(`🚫 Skipped job ${booking._id} for tech ${tech._id} — service not available in zone (${avail.reason})`);
           continue;
         }
 
@@ -778,11 +747,11 @@ export const broadcastPendingJobsToTechnician = async (technicianProfileId, io, 
           technician: tech,
           booking,
           mode: "BROADCAST",
-          context: { technicianKyc },
+          context: { technicianKyc, techGeoCache: scanGeoCache, redisPingMs },
         });
 
         if (!eligibility.eligible) {
-          console.log(`🚫 Skipped job ${booking._id} for tech ${tech._id} — ${eligibility.reasons.join(", ")}`);
+          matchDebugLog(`🚫 Skipped job ${booking._id} for tech ${tech._id} — ${eligibility.reasons.join(", ")}`);
           continue;
         }
 
@@ -792,24 +761,30 @@ export const broadcastPendingJobsToTechnician = async (technicianProfileId, io, 
           queue: techQueue,
         });
         if (!feasibility.feasible) {
-          console.log(`⏱ Skipped job ${booking._id} for tech ${tech._id} — ${feasibility.reason} (arrives ${feasibility.projectedArrival})`);
+          matchDebugLog(`⏱ Skipped job ${booking._id} for tech ${tech._id} — ${feasibility.reason} (arrives ${feasibility.projectedArrival})`);
           continue;
         }
 
-        const stillOpen = await ServiceBooking.exists({
-          _id: booking._id,
-          status: { $in: ["pending", "broadcasted"] },
-          technicianId: null,
-          scheduledAt: booking.scheduledAt || null,
-        });
-        if (!stillOpen) {
+        // Claiming the lease also proves the booking is still open (same filter
+        // the old `stillOpen` check used), so that extra read is gone.
+        const leaseClaimed = await ServiceBooking.findOneAndUpdate(
+          {
+            _id: booking._id,
+            status: { $in: ["pending", "broadcasted"] },
+            technicianId: null,
+            scheduledAt: booking.scheduledAt || null,
+            $or: [{ matchingLeaseUntil: null }, { matchingLeaseUntil: { $lte: new Date() } }],
+          },
+          { $set: { matchingLeaseUntil: new Date(Date.now() + LOC_MATCH_LEASE_TTL_MS), matchingLeaseOwner: bookingTraceId } },
+          { returnDocument: "after", select: "_id matchingLeaseOwner" }
+        );
+        if (!leaseClaimed) {
+          matchDebugLog(`🔒 [LOC MATCH LEASE] Booking ${booking._id} closed or being matched by another worker, skipping`);
           continue;
         }
+        leaseHeld = true;
 
-        const existing = await JobBroadcast.findOne({
-          bookingId: booking._id,
-          technicianId: tech._id,
-        }).select("status expiresAt version").lean();
+        const existing = existingOfferByBooking.get(String(booking._id)) || null;
 
         if (existing && ["accepted", "rejected"].includes(existing.status)) {
           continue;
@@ -847,8 +822,10 @@ export const broadcastPendingJobsToTechnician = async (technicianProfileId, io, 
         let broadcast = null;
         const expiresAt = new Date(Date.now() + 60 * 60 * 1000);
         if (existing) {
+          // Never revive an offer the technician accepted/rejected after the
+          // pre-read above (the filter makes this atomic).
           broadcast = await JobBroadcast.findOneAndUpdate(
-            { bookingId: booking._id, technicianId: tech._id },
+            { bookingId: booking._id, technicianId: tech._id, status: { $nin: ["accepted", "rejected"] } },
             { status: "sent", expiresAt, purgeAt: offerPurgeAt(expiresAt), $inc: { version: 1 } },
             { returnDocument: "after" }
           );
@@ -914,11 +891,13 @@ export const broadcastPendingJobsToTechnician = async (technicianProfileId, io, 
           console.error(`❌ Error broadcasting job ${booking._id} to tech ${tech._id}:`, err);
         }
       } finally {
-        // 🔓 Release matching lease
-        await ServiceBooking.updateOne(
-          { _id: booking._id, matchingLeaseOwner: bookingTraceId },
-          { $set: { matchingLeaseUntil: null, matchingLeaseOwner: null } }
-        ).catch(() => {});
+        // 🔓 Release matching lease (only if this scan took it)
+        if (leaseHeld) {
+          await ServiceBooking.updateOne(
+            { _id: booking._id, matchingLeaseOwner: bookingTraceId },
+            { $set: { matchingLeaseUntil: null, matchingLeaseOwner: null } }
+          ).catch(() => {});
+        }
       }
     }
 
@@ -1292,7 +1271,20 @@ const notifyScheduledPoolEntry = async ({ booking, io }) => {
  * @param {Object} io - Socket.io instance for real-time notifications
  * @param {string} [traceId] - Optional trace ID for end-to-end tracking
  */
+// Bumped whenever a booking is (re)matched: created, released, re-broadcast,
+// re-assigned. GPS-triggered technician scans use it to skip work when no
+// booking changed since their last scan (see technicianLocation.js).
+let openJobsVersion = 0;
+let openJobsChangedAt = Date.now();
+export const getOpenJobsVersion = () => openJobsVersion;
+export const markOpenJobsChanged = () => {
+  openJobsVersion += 1;
+  openJobsChangedAt = Date.now();
+};
+export const getOpenJobsChangedAt = () => openJobsChangedAt;
+
 export const matchAndBroadcastBooking = async (bookingId, io, traceId) => {
+  markOpenJobsChanged();
   const trc = traceId || `trc_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
   const matchStartTime = Date.now();
   
@@ -1336,6 +1328,7 @@ export const matchAndBroadcastBooking = async (bookingId, io, traceId) => {
     return Boolean(res && res.matchedCount > 0);
   };
   
+  let matchThrew = false;
   try {
     const booking = await ServiceBooking.findById(bookingId);
     if (!booking) {
@@ -1654,6 +1647,10 @@ export const matchAndBroadcastBooking = async (bookingId, io, traceId) => {
     ]);
     const profileById = new Map(techProfiles.map((t) => [String(t._id), t]));
     eligibilityContext.kycByTechId = new Map(kycDocs.map((k) => [String(k.technicianId), k]));
+    // One Redis MGET for every candidate's last ping instead of one GET each.
+    // Scheduled offers don't read GPS, so skip the call for them. If Redis is
+    // down the map is empty and each candidate falls back to its own lookup.
+    const redisPingByTechId = isScheduledBooking ? null : await getTechLastPings(technicianIds);
     // Build userId map for correct room targeting
     const techUserIds = new Map(techProfiles.map((t) => [String(t._id), String(t.userId)]));
 
@@ -1677,7 +1674,7 @@ export const matchAndBroadcastBooking = async (bookingId, io, traceId) => {
         );
         if (!techProfile || (!hasOrigin && !isScheduledBooking)) {
           bumpReason("MISSING_LOCATION");
-          console.log(`REJECT TECHNICIAN`, JSON.stringify({
+          matchDebugLog(`REJECT TECHNICIAN`, JSON.stringify({
             technicianId: techId,
             bookingId: booking._id,
             reasons: ["MISSING_LOCATION"]
@@ -1689,12 +1686,14 @@ export const matchAndBroadcastBooking = async (bookingId, io, traceId) => {
           technician: techProfile,
           booking,
           mode: "BROADCAST",
-          context: eligibilityContext,
+          context: redisPingByTechId && redisPingByTechId.size > 0
+            ? { ...eligibilityContext, redisPingMs: redisPingByTechId.get(String(techId)) ?? null }
+            : eligibilityContext,
         });
 
         if (!eligibility.eligible) {
           for (const reason of eligibility.reasons) bumpReason(reason);
-          console.log(`REJECT TECHNICIAN`, JSON.stringify({
+          matchDebugLog(`REJECT TECHNICIAN`, JSON.stringify({
             technicianId: techId,
             bookingId: booking._id,
             reasons: eligibility.reasons
@@ -1712,7 +1711,7 @@ export const matchAndBroadcastBooking = async (bookingId, io, traceId) => {
 
         if (!feasibility.feasible) {
           bumpReason(feasibility.reason || "FEASIBILITY_FAILED");
-          console.log(`REJECT TECHNICIAN`, JSON.stringify({
+          matchDebugLog(`REJECT TECHNICIAN`, JSON.stringify({
             technicianId: techId,
             bookingId: booking._id,
             reasons: [feasibility.reason || "FEASIBILITY_FAILED"]
@@ -2079,6 +2078,7 @@ export const matchAndBroadcastBooking = async (bookingId, io, traceId) => {
     };
 
   } catch (error) {
+    matchThrew = true;
     console.error("❌ matchAndBroadcastBooking Error:", error);
     recordMetric(METRIC_KEYS.MATCHING_ERROR);
     return {
@@ -2089,10 +2089,16 @@ export const matchAndBroadcastBooking = async (bookingId, io, traceId) => {
       error: error.message,
     };
   } finally {
-    // 🔓 Release matching lease
+    // 🔓 Release matching lease (and record that a full matching run finished)
     await ServiceBooking.updateOne(
       { _id: bookingId, matchingLeaseOwner: trc },
-      { $set: { matchingLeaseUntil: null, matchingLeaseOwner: null } }
+      {
+        $set: {
+          matchingLeaseUntil: null,
+          matchingLeaseOwner: null,
+          ...(matchThrew ? {} : { initialMatchAt: new Date() }),
+        },
+      }
     ).catch(() => {});
   }
 };

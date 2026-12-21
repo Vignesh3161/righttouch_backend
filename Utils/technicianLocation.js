@@ -5,7 +5,7 @@ import User from "../Schemas/User.js";
 import TechnicianLocationHistory from "../Schemas/TechnicianLocationHistory.js";
 import JobBroadcast from "../Schemas/TechnicianBroadcast.js";
 import ServiceBooking from "../Schemas/ServiceBooking.js";
-import { broadcastPendingJobsToTechnician } from "./technicianMatching.js";
+import { broadcastPendingJobsToTechnician, getOpenJobsVersion } from "./technicianMatching.js";
 import { geoAdd, setTechLastPing } from "./technicianGeo.js";
 import { resolveZoneFromCoordinates } from "./resolveZoneFromCoordinates.js";
 import { getDistrictFromCoordinates } from "../Services/districtService.js";
@@ -28,6 +28,82 @@ const CUSTOMER_LOCATION_EMIT_INTERVAL_MS = 15 * 1000;
 const lastAdminLocationEmitByTech = new Map();
 const ADMIN_LOCATION_EMIT_INTERVAL_MS = 60 * 1000;
 
+// ⚡ GPS hot-path load shedding (behaviour-preserving):
+// A stationary technician pings every ~5s. Zone/district resolution and the
+// active-booking lookup cannot change while they stand still, so those Mongo
+// reads run on a >10m move, or at most once per interval when stationary.
+// Cached results are reused in between.
+const STATIONARY_ZONE_REFRESH_MS = 60 * 1000;
+const STATIONARY_ACTIVE_BOOKING_REFRESH_MS = CUSTOMER_LOCATION_EMIT_INTERVAL_MS;
+const lastZoneResolveByTech = new Map(); // techId -> { at, districtId, zoneId }
+const lastActiveBookingCheckByTech = new Map(); // techId -> at (ms)
+
+// G3: re-check a technician's live offers after a real move (>100 m since the
+// last re-check) or once a minute, instead of on every >10 m move.
+const REVALIDATE_MIN_MOVE_M = 100;
+const REVALIDATE_MAX_INTERVAL_MS = 60 * 1000;
+const lastRevalidateByTech = new Map(); // techId -> { at, lat, lng }
+
+const HISTORY_MIN_MOVE_M = 25;
+const HISTORY_MOVING_INTERVAL_MS = 15 * 1000;
+const lastHistoryPosByTech = new Map(); // techId -> { at, lat, lng }
+
+// T3: a GPS-triggered job scan is skipped when the technician moved <200 m
+// since their last scan AND no booking was (re)matched since then. A full
+// scan still runs at least every 5 minutes, and every forced/restored scan.
+const SCAN_SKIP_MAX_MOVE_M = 200;
+const SCAN_FORCE_INTERVAL_MS = 5 * 60 * 1000;
+const lastScanByTech = new Map(); // techId -> { at, lat, lng, jobsVersion }
+
+const metersBetween = (lat1, lng1, lat2, lng2) => {
+    const toRad = (d) => (d * Math.PI) / 180;
+    const dLat = toRad(lat2 - lat1);
+    const dLng = toRad(lng2 - lng1);
+    const h = Math.sin(dLat / 2) ** 2 +
+        Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+    return 6371000 * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
+};
+
+// Technician card (name, mobile, photo, rating) sent with each customer
+// live-tracking update. It was re-read with a populate every 15s per active
+// job; keep it for 60s per technician instead.
+const TRACKING_CARD_TTL_MS = 60 * 1000;
+const trackingCardByTech = new Map(); // techId -> { at, card }
+const getTechnicianTrackingCard = async (technicianProfileId) => {
+    const key = String(technicianProfileId);
+    const hit = trackingCardByTech.get(key);
+    if (hit && Date.now() - hit.at < TRACKING_CARD_TTL_MS) return hit.card;
+    const card = await TechnicianProfile.findById(technicianProfileId)
+        .select("userId profileImage rating")
+        .populate({ path: "userId", select: "fname lname mobileNumber" })
+        .lean();
+    trackingCardByTech.set(key, { at: Date.now(), card });
+    return card;
+};
+
+// Throttle maps are keyed per technician/booking and were never cleared.
+// Drop entries untouched for 30 min so long-running processes don't grow.
+const THROTTLE_MAP_IDLE_MS = 30 * 60 * 1000;
+const throttleMapSweeper = setInterval(() => {
+    const cutoff = Date.now() - THROTTLE_MAP_IDLE_MS;
+    const sweep = (map, getMs) => {
+        for (const [key, value] of map) {
+            if (getMs(value) < cutoff) map.delete(key);
+        }
+    };
+    sweep(lastHistoryWriteByTech, (v) => v);
+    sweep(lastCustomerEmitByBooking, (v) => v);
+    sweep(lastAdminLocationEmitByTech, (v) => v);
+    sweep(lastActiveBookingCheckByTech, (v) => v);
+    sweep(lastZoneResolveByTech, (v) => v?.at || 0);
+    sweep(trackingCardByTech, (v) => v?.at || 0);
+    sweep(lastRevalidateByTech, (v) => v?.at || 0);
+    sweep(lastCapturedAtByTech, (v) => v || 0);
+    sweep(lastHistoryPosByTech, (v) => v?.at || 0);
+    sweep(lastScanByTech, (v) => v?.at || 0);
+}, 10 * 60 * 1000);
+throttleMapSweeper.unref?.();
+
 /**
  * Common logic to update technician location from HTTP or Socket.
  * Includes rate limiting, coordinate/accuracy/mock validation, Redis heartbeat,
@@ -41,7 +117,54 @@ const ADMIN_LOCATION_EMIT_INTERVAL_MS = 60 * 1000;
  * @param {Object} [options] - { accuracy, isMocked }
  * @returns {Object} result
  */
-export const handleLocationUpdate = async (
+// Fix 4: newest app-side capture time seen per technician (optional
+// `capturedAt` from the app). Pings captured earlier are ignored.
+const lastCapturedAtByTech = new Map(); // techId -> capturedAt ms
+const parseCapturedAt = (value) => {
+    if (value == null || value === "") return null;
+    const ms = typeof value === "number" ? value : Date.parse(value);
+    if (!Number.isFinite(ms) || ms <= 0) return null;
+    return Math.min(ms, Date.now()); // a fast phone clock can't block later pings
+};
+
+// Fix 3: one location update per technician at a time. A ping that arrives
+// while one is running waits; if several wait, only the newest is processed
+// and every waiter gets that result.
+const locationUpdateQueueByTech = new Map(); // techId -> { pending: {args, promise, resolve, reject} | null }
+
+export const handleLocationUpdate = (technicianProfileId, ...rest) => {
+    const key = String(technicianProfileId);
+    const entry = locationUpdateQueueByTech.get(key);
+    if (!entry) {
+        const fresh = { pending: null };
+        locationUpdateQueueByTech.set(key, fresh);
+        return runLocationQueue(key, fresh, [technicianProfileId, ...rest]);
+    }
+    if (entry.pending) {
+        entry.pending.args = [technicianProfileId, ...rest];
+        return entry.pending.promise;
+    }
+    let resolve, reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    entry.pending = { args: [technicianProfileId, ...rest], promise, resolve, reject };
+    return promise;
+};
+
+const runLocationQueue = async (key, entry, args) => {
+    try {
+        return await handleLocationUpdateOnce(...args);
+    } finally {
+        const next = entry.pending;
+        if (next) {
+            entry.pending = null;
+            runLocationQueue(key, entry, next.args).then(next.resolve, next.reject);
+        } else {
+            locationUpdateQueueByTech.delete(key);
+        }
+    }
+};
+
+const handleLocationUpdateOnce = async (
     technicianProfileId,
     latitude,
     longitude,
@@ -50,6 +173,21 @@ export const handleLocationUpdate = async (
     options = {}
 ) => {
     recordLocationUpdate(via);
+
+    const capturedAt = parseCapturedAt(options?.capturedAt);
+    if (capturedAt != null) {
+        const techKey = String(technicianProfileId);
+        const lastCaptured = lastCapturedAtByTech.get(techKey) || 0;
+        if (capturedAt < lastCaptured) {
+            return {
+                success: true,
+                locationUpdated: false,
+                matchCalculation: false,
+                memo: "Older ping ignored",
+            };
+        }
+        lastCapturedAtByTech.set(techKey, capturedAt);
+    }
 
     const coords = normalizeCoordinates(latitude, longitude, {
         accuracy: options?.accuracy,
@@ -224,7 +362,11 @@ export const handleLocationUpdate = async (
     // 🚕 CUSTOMER LIVE TRACKING — if this technician is on an active job,
     // forward the fresh ping to the customer's rooms (throttled). The customer
     // booking detail screen renders status + ETA from this without polling.
-    if (isOnlineNow) {
+    const lastActiveCheck = lastActiveBookingCheckByTech.get(techIdStr) || 0;
+    const shouldCheckActiveBooking =
+        significantMove || nowMs - lastActiveCheck >= STATIONARY_ACTIVE_BOOKING_REFRESH_MS;
+    if (isOnlineNow && shouldCheckActiveBooking) {
+        lastActiveBookingCheckByTech.set(techIdStr, nowMs);
         try {
             const activeBooking = await ServiceBooking.findOne({
                 technicianId: technicianProfileId,
@@ -240,10 +382,7 @@ export const handleLocationUpdate = async (
                 if (significantMove || nowMs - lastEmit >= CUSTOMER_LOCATION_EMIT_INTERVAL_MS) {
                     lastCustomerEmitByBooking.set(bookingKey, nowMs);
 
-                    const techForEvent = await TechnicianProfile.findById(technicianProfileId)
-                        .select("userId profileImage rating")
-                        .populate({ path: "userId", select: "fname lname mobileNumber" })
-                        .lean();
+                    const techForEvent = await getTechnicianTrackingCard(technicianProfileId);
 
                     const destLat = activeBooking.addressSnapshot?.latitude;
                     const destLng = activeBooking.addressSnapshot?.longitude;
@@ -296,13 +435,31 @@ export const handleLocationUpdate = async (
     // (which is indistinguishable from outside-coverage). Inactive zones
     // never authorize dispatch — eligibility re-resolves live separately.
     try {
-        const { zone: currentZone } = await resolveZoneFromCoordinates(latitude, longitude, { includeInactive: true });
-        let resolvedDistrictId = currentZone?.operationalCityId || null;
-        let resolvedZoneId = currentZone?._id || null;
+        const cachedZone = lastZoneResolveByTech.get(techIdStr);
+        const shouldResolveZone =
+            significantMove ||
+            !cachedZone ||
+            nowMs - cachedZone.at >= STATIONARY_ZONE_REFRESH_MS;
 
-        if (!resolvedDistrictId) {
-            const gpsDistrict = await getDistrictFromCoordinates(latitude, longitude);
-            resolvedDistrictId = gpsDistrict?._id || null;
+        let resolvedDistrictId;
+        let resolvedZoneId;
+        if (shouldResolveZone) {
+            const { zone: currentZone } = await resolveZoneFromCoordinates(latitude, longitude, { includeInactive: true });
+            resolvedDistrictId = currentZone?.operationalCityId || null;
+            resolvedZoneId = currentZone?._id || null;
+
+            if (!resolvedDistrictId) {
+                const gpsDistrict = await getDistrictFromCoordinates(latitude, longitude);
+                resolvedDistrictId = gpsDistrict?._id || null;
+            }
+            lastZoneResolveByTech.set(techIdStr, {
+                at: nowMs,
+                districtId: resolvedDistrictId,
+                zoneId: resolvedZoneId,
+            });
+        } else {
+            resolvedDistrictId = cachedZone.districtId;
+            resolvedZoneId = cachedZone.zoneId;
         }
 
         const districtChanged = String(resolvedDistrictId || "") !== String(profile.currentDistrictId || "");
@@ -320,9 +477,20 @@ export const handleLocationUpdate = async (
         }
 
         // Throttle location history inserts when stationary (at most once per 60s; always on >10m move)
+        // Fix 6: while moving, save a point after 25 m or 15 s (was every >10 m
+        // move, often every ping); still once a minute when stationary.
         const lastHistMs = lastHistoryWriteByTech.get(techIdStr) || 0;
-        if (significantMove || nowMs - lastHistMs >= STATIONARY_HISTORY_INTERVAL_MS) {
+        const lastHistPos = lastHistoryPosByTech.get(techIdStr);
+        const movedSinceHistM = lastHistPos
+            ? metersBetween(lastHistPos.lat, lastHistPos.lng, latitude, longitude)
+            : Infinity;
+        const shouldWriteHistory =
+            movedSinceHistM >= HISTORY_MIN_MOVE_M ||
+            (significantMove && nowMs - lastHistMs >= HISTORY_MOVING_INTERVAL_MS) ||
+            nowMs - lastHistMs >= STATIONARY_HISTORY_INTERVAL_MS;
+        if (shouldWriteHistory) {
             lastHistoryWriteByTech.set(techIdStr, nowMs);
+            lastHistoryPosByTech.set(techIdStr, { at: nowMs, lat: latitude, lng: longitude });
             TechnicianLocationHistory.create({
                 technicianId: technicianProfileId,
                 location: {
@@ -336,7 +504,7 @@ export const handleLocationUpdate = async (
             }).catch((histErr) => console.error("Location history record error:", histErr.message));
         }
 
-        if (profile.cityZoneId) {
+        if (profile.cityZoneId && shouldResolveZone) {
             // Re-read fresh profile state from DB so concurrent location updates
             // don't cause stale-mismatch races. This is cheap (single doc read)
             // and ensures the flag always reflects the true latest state.
@@ -370,8 +538,8 @@ export const handleLocationUpdate = async (
       const stalenessCutoff = new Date(Date.now() - STALENESS_SECONDS * 1000);
       if (new Date(profile.locationUpdatedAt) < stalenessCutoff) {
         console.log(`⚠️ Tech ${technicianProfileId} GPS is stale, revalidating broadcasts`);
-        const techProfile = await TechnicianProfile.findById(technicianProfileId).select("userId").lean();
-        const userId = techProfile?.userId?.toString();
+        // userId never changes; reuse the profile loaded at the top of this ping.
+        const userId = profile.userId ? String(profile.userId) : undefined;
         await revalidateActiveBroadcasts(technicianProfileId, latitude, longitude, io, userId);
       }
     }
@@ -379,9 +547,19 @@ export const handleLocationUpdate = async (
     // 🔄 REVALIDATE ACTIVE BROADCASTS — if technician moved, check if they're still
     // eligible for previously broadcast jobs. Expire ones they no longer qualify for.
     if (significantMove && isOnlineNow) {
-      const techProfile = await TechnicianProfile.findById(technicianProfileId).select("userId").lean();
-      const userId = techProfile?.userId?.toString();
-      await revalidateActiveBroadcasts(technicianProfileId, latitude, longitude, io, userId);
+      const lastReval = lastRevalidateByTech.get(techIdStr);
+      const movedSinceReval = lastReval
+        ? metersBetween(lastReval.lat, lastReval.lng, latitude, longitude)
+        : Infinity;
+      if (
+        !lastReval ||
+        movedSinceReval > REVALIDATE_MIN_MOVE_M ||
+        nowMs - lastReval.at >= REVALIDATE_MAX_INTERVAL_MS
+      ) {
+        lastRevalidateByTech.set(techIdStr, { at: nowMs, lat: latitude, lng: longitude });
+        const userId = profile.userId ? String(profile.userId) : undefined;
+        await revalidateActiveBroadcasts(technicianProfileId, latitude, longitude, io, userId);
+      }
     }
 
     // 2. Rate Limit Gate (Job matching once every 30 seconds, bypassed when
@@ -391,7 +569,27 @@ export const handleLocationUpdate = async (
     const secondsSinceLastMatch = (now - lastMatch) / 1000;
     const shouldForceMatch = restoredOnline || options?.forceMatching === true;
 
+    // T3: nothing changed since this technician's last scan → skip the scan.
+    const lastScan = lastScanByTech.get(techIdStr);
+    const jobsVersionNow = getOpenJobsVersion();
+    const unchangedSinceLastScan =
+        !shouldForceMatch &&
+        lastScan &&
+        lastScan.jobsVersion === jobsVersionNow &&
+        now - lastScan.at < SCAN_FORCE_INTERVAL_MS &&
+        metersBetween(lastScan.lat, lastScan.lng, latitude, longitude) < SCAN_SKIP_MAX_MOVE_M;
+
+    if (isOnlineNow && unchangedSinceLastScan && secondsSinceLastMatch >= 30) {
+        return {
+            success: true,
+            locationUpdated: significantMove || neverUpdated,
+            matchCalculation: false,
+            memo: "No job changes since last scan",
+        };
+    }
+
     if (isOnlineNow && (shouldForceMatch || secondsSinceLastMatch >= 30)) {
+        lastScanByTech.set(techIdStr, { at: now, lat: latitude, lng: longitude, jobsVersion: jobsVersionNow });
         console.log(`🔍 Tech ${technicianProfileId}: Triggering job matching (last match ${secondsSinceLastMatch.toFixed(0)}s ago${shouldForceMatch ? ", forced" : ""})`);
 
         // Update lastMatchingAt BEFORE calculation to prevent race conditions
@@ -399,6 +597,20 @@ export const handleLocationUpdate = async (
             { _id: technicianProfileId },
             { lastMatchingAt: new Date() }
         );
+
+        // Fix 2: the job-list request passes deferMatching so it can answer
+        // first; new offers still reach the app through the socket/push.
+        if (options?.deferMatching === true) {
+            broadcastPendingJobsToTechnician(technicianProfileId, io).catch((err) =>
+                console.error("Deferred job matching error:", err.message)
+            );
+            return {
+                success: true,
+                locationUpdated: significantMove || neverUpdated,
+                matchCalculation: true,
+                deferred: true,
+            };
+        }
 
         // Perform calculation
         const matchResult = await broadcastPendingJobsToTechnician(technicianProfileId, io);

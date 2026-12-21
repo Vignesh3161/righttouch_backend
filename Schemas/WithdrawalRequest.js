@@ -232,6 +232,13 @@ const withdrawalRequestSchema = new mongoose.Schema(
       default: null,
       trim: true,
     },
+    // Admin "record payment" entries only: whether the amount came out of the
+    // technician's wallet. null on every other payout (they always do).
+    // A revert must not credit back money that was never deducted.
+    walletDeducted: {
+      type: Boolean,
+      default: null,
+    },
 
     payoutReference: {
       type: String,

@@ -440,7 +440,7 @@ export const markBookingOutboxDone = async (bookingId) => {
  */
 export const processBookingCreatedOutbox = async (booking) => {
   const current = await ServiceBooking.findById(booking.aggregateId)
-    .select("status activeBroadcastVersion technicianId autoCancelAt")
+    .select("status activeBroadcastVersion initialMatchAt technicianId autoCancelAt")
     .lean();
 
   if (!current) {
@@ -459,7 +459,16 @@ export const processBookingCreatedOutbox = async (booking) => {
     return { status: "done", reason: "auto_cancel_deadline_passed" };
   }
 
-  if ((current.activeBroadcastVersion || 0) > 0) {
+  // Skip only when a FULL matching run finished. `activeBroadcastVersion > 0`
+  // alone is not enough: one technician's GPS scan can offer the booking while
+  // the inline full match was blocked by its lock, and then nobody else would
+  // ever get the broadcast. Re-running matching is idempotent (unique offer
+  // index + live-offer skip), so an extra run is harmless.
+  // Bookings saved before this field existed have no `initialMatchAt` key at
+  // all (lean reads skip defaults): keep the old rule for them.
+  const legacyAlreadyBroadcast =
+    current.initialMatchAt === undefined && (current.activeBroadcastVersion || 0) > 0;
+  if (current.initialMatchAt || legacyAlreadyBroadcast) {
     return { status: "done", reason: "already_broadcast" };
   }
 

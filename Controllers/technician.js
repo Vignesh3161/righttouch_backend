@@ -154,7 +154,7 @@ export const updateTechnicianLocation = async (req, res) => {
       coords.longitude,
       req.io,
       "http",
-      { accuracy: coords.accuracy, isMocked }
+      { accuracy: coords.accuracy, isMocked, capturedAt: req.body?.capturedAt }
     );
 
     const message = result.matchCalculation
