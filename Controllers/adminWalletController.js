@@ -4196,3 +4196,67 @@ export const uploadWithdrawalReceiptHandler = async (req, res) => {
     });
   }
 };
+
+/**
+ * @desc  Bank / UPI details of one technician for the admin wallet panel.
+ *        By default the account number is masked (last 4 digits). With
+ *        ?reveal=true the Owner gets the full number so it can be copied
+ *        into a bank app; every reveal is written to the audit log.
+ * @route GET /api/admin/wallet/technician/:technicianId/bank-details
+ */
+export const getTechnicianBankDetailsForAdmin = async (req, res) => {
+  try {
+    ensureAdmin(req);
+    const { technicianId } = req.params;
+    if (!technicianId || !isValidObjectId(technicianId)) {
+      return res.status(400).json({ success: false, message: "Valid technicianId is required" });
+    }
+    const wantsReveal = String(req.query.reveal || "").toLowerCase() === "true";
+    const isOwner = String(req.user?.role || "") === "Owner";
+    if (wantsReveal && !isOwner) {
+      return res.status(403).json({ success: false, message: "Only the Owner can view the full account number" });
+    }
+
+    const kyc = await TechnicianKyc.findOne({ technicianId })
+      .select("bankDetails encryptedDek bankVerified bankVerificationStatus")
+      .lean();
+    if (!kyc?.bankDetails) {
+      return res.status(200).json({ success: true, message: "No bank details", result: { hasBankDetails: false } });
+    }
+
+    const dek = await getDekForKycDoc(kyc);
+    const plain = decryptBankDetails(kyc.bankDetails, dek) || {};
+    const acc = String(plain.accountNumber || "").replace(/\s/g, "");
+
+    if (wantsReveal) {
+      await writeAuditLog({
+        actor: req.user.userId,
+        actorRole: req.user.role,
+        action: "TECHNICIAN_BANK_ACCOUNT_REVEALED",
+        targetType: "TechnicianKyc",
+        targetId: kyc._id,
+        after: { technicianId: String(technicianId), accountLast4: acc ? acc.slice(-4) : null },
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Bank details",
+      result: {
+        hasBankDetails: Boolean(acc || plain.upiId),
+        accountHolderName: plain.accountHolderName || "",
+        bankName: plain.bankName || "",
+        branchName: plain.branchName || "",
+        ifscCode: plain.ifscCode || "",
+        upiId: plain.upiId || "",
+        accountNumberLast4: acc ? acc.slice(-4) : "",
+        accountNumber: wantsReveal ? acc : acc ? `XXXX${acc.slice(-4)}` : "",
+        isFullAccountNumber: wantsReveal && Boolean(acc),
+        bankVerified: kyc.bankVerified === true || kyc.bankVerificationStatus === "approved",
+      },
+    });
+  } catch (error) {
+    const status = error?.statusCode || error?.status || 500;
+    return res.status(status).json({ success: false, message: error?.message || "Failed to load bank details" });
+  }
+};
