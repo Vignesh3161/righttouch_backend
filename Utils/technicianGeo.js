@@ -96,7 +96,8 @@ export const geoSearch = async (longitude, latitude, radiusMeters = 10000, limit
       { longitude, latitude },
       { radius: radiusMeters, unit: 'M' },
       ['WITHCOORD', 'WITHDIST'],
-      { COUNT: limit }
+      // ASC so COUNT keeps the NEAREST technicians, not an arbitrary subset.
+      { SORT: 'ASC', COUNT: limit }
     );
 
     return results.map((r) => ({
@@ -182,7 +183,43 @@ export const getTechLastPings = async (technicianIds = []) => {
   }
 };
 
+/**
+ * Remove GEO members whose heartbeat key (`tech_last_ping:<id>`, 6 min TTL)
+ * has expired — technicians who closed the app without going offline. They
+ * stay out of the Redis radius pre-filter until their next ping re-adds them.
+ * Mongo `availability.isOnline` is NOT touched: a missing ping never forces a
+ * technician offline. Matching already re-checks freshness in Mongo, so this
+ * only stops stale members from taking COUNT slots in GEOSEARCH.
+ */
+export const pruneStaleGeoMembers = async ({ batchSize = 200 } = {}) => {
+  try {
+    const client = await getRedisClient();
+    if (!client) return { ok: true, skipped: true, removed: 0 };
+
+    const members = [];
+    for await (const item of client.zScanIterator(GEO_KEY, { COUNT: 500 })) {
+      const member = typeof item === "string" ? item : item?.value;
+      if (member) members.push(member);
+    }
+
+    let removed = 0;
+    for (let i = 0; i < members.length; i += batchSize) {
+      const chunk = members.slice(i, i + batchSize);
+      const pings = await client.mGet(chunk.map((id) => `${PING_KEY_PREFIX}${id}`));
+      const stale = chunk.filter((_, idx) => !pings?.[idx]);
+      if (stale.length) {
+        removed += await client.zRem(GEO_KEY, stale);
+      }
+    }
+    return { ok: true, checked: members.length, removed };
+  } catch (err) {
+    console.warn('[Redis GEO] pruneStaleGeoMembers failed:', err.message);
+    return { ok: false, error: err.message, removed: 0 };
+  }
+};
+
 export default {
+  pruneStaleGeoMembers,
   ensureConnected,
   geoAdd,
   geoSearch,

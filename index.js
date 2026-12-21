@@ -27,7 +27,29 @@ const initRedisAdapter = async (io) => {
     // node-redis emits 'error' on network issues; without listeners Node crashes.
     redisPubClient.on("error", (err) => console.warn(`[Redis adapter] pub client: ${err.message}`));
     redisSubClient.on("error", (err) => console.warn(`[Redis adapter] sub client: ${err.message}`));
-    await Promise.all([redisPubClient.connect(), redisSubClient.connect()]);
+    // node-redis keeps retrying forever when Redis is unreachable, so a bare
+    // `await connect()` never settles and boot stopped here: background
+    // workers (booking outbox, offer dispatch, crons) never started. Give up
+    // after a few seconds and run single-node instead.
+    const ADAPTER_CONNECT_TIMEOUT_MS = 5000;
+    let connectTimer = null;
+    try {
+      await Promise.race([
+        Promise.all([redisPubClient.connect(), redisSubClient.connect()]),
+        new Promise((_, reject) => {
+          connectTimer = setTimeout(
+            () => reject(new Error(`no connection within ${ADAPTER_CONNECT_TIMEOUT_MS / 1000}s`)),
+            ADAPTER_CONNECT_TIMEOUT_MS
+          );
+        }),
+      ]);
+    } catch (connectErr) {
+      // Stop the background reconnect loop of both clients.
+      await Promise.allSettled([redisPubClient.disconnect(), redisSubClient.disconnect()]);
+      throw connectErr;
+    } finally {
+      clearTimeout(connectTimer);
+    }
     io.adapter(createAdapter(redisPubClient, redisSubClient));
     console.log("🔴 Redis Socket.IO adapter connected — multi-server pub/sub enabled");
     console.warn("⚠️ Presence/rate-limit maps remain per-process: single-session kick and socket budgets are best-effort across replicas until moved to a shared store.");
@@ -408,7 +430,7 @@ io.on(SOCKET_EVENTS.CONNECTION, (socket) => {
         coords.longitude,
         io,
         "socket",
-        { accuracy: coords.accuracy, isMocked: data?.isMocked }
+        { accuracy: coords.accuracy, isMocked: data?.isMocked, capturedAt: data?.capturedAt }
       );
 
       // ✅ ACK support back to client
@@ -455,6 +477,9 @@ io.on(SOCKET_EVENTS.CONNECTION, (socket) => {
               accuracy: coords.accuracy,
               isMocked: payload?.isMocked,
               forceMatching: payload?.forceRefresh === true,
+              capturedAt: payload?.capturedAt,
+              // A forced refresh still waits so its answer includes new offers.
+              deferMatching: payload?.forceRefresh !== true,
             }
           ).catch(() => {});
         }
@@ -581,6 +606,8 @@ import { startDispatchWorker, stopDispatchWorker } from "./Utils/dispatchQueue.j
 import { startBookingOutboxWorker, stopBookingOutboxWorker } from "./Utils/bookingOutboxWorker.js";
 import { startTechnicianPresenceSweeper, stopTechnicianPresenceSweeper } from "./Utils/technicianPresenceSweeper.js";
 import { getBroadcastMetrics } from "./Utils/broadcastMetrics.js";
+import { pruneStaleGeoMembers } from "./Utils/technicianGeo.js";
+import { withCronLock } from "./Utils/cronLock.js";
 import { startAttemptExpirySweeper, stopAttemptExpirySweeper } from "./Utils/attemptExpirySweeper.js";
 import { startPaymentNotificationWorker, stopPaymentNotificationWorker } from "./Utils/paymentNotificationWorker.js";
 import { processQuotationDeliveries } from "./Services/quotationDeliveryService.js";
@@ -689,6 +716,19 @@ const startBackgroundWorkers = async () => {
   if (process.env.TECH_AUTO_OFFLINE_ENABLED === "true") {
     startTechnicianPresenceSweeper(io);
   }
+
+  // 🗺 Redis GEO pruner — drops technicians whose heartbeat expired (app
+  // closed without going offline) from the radius pre-filter only. Does not
+  // change online status. One server runs it at a time (cron lock).
+  const geoPruneTimer = setInterval(() => {
+    withCronLock("tech_geo_prune", 50 * 1000, () => pruneStaleGeoMembers())
+      .then((res) => {
+        const removed = res?.result?.removed || 0;
+        if (removed > 0) console.log(`🗺 GEO prune removed ${removed} stale technician(s)`);
+      })
+      .catch((err) => console.warn("[GEO prune] failed:", err.message));
+  }, 60 * 1000);
+  geoPruneTimer.unref?.();
 
   // 📊 Broadcast funnel metrics (5-minute rolling counters; post to logs so
   // "matched but never delivered" is visible without a metrics backend).

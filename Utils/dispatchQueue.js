@@ -80,7 +80,42 @@ export const claimOne = async () => {
 };
 
 /** Exported for regression tests (H25). Production entry remains the poller. */
-export const processRow = async (row) => {
+/**
+ * Rows claimed in the same poll run concurrently, at the same moment. Rows of
+ * one booking used to read that booking (and each its broadcast) separately;
+ * `batchCtx` shares those reads across the batch. The status checks below are
+ * unchanged and just as fresh: the shared read happens when the batch starts,
+ * exactly when each row's own read used to happen.
+ */
+export const buildBatchContext = (batch) => {
+  const bookingReads = new Map();
+  const broadcastIds = batch.map((r) => r.broadcastId).filter(Boolean);
+  const broadcastsPromise = broadcastIds.length
+    ? JobBroadcast.find({ _id: { $in: broadcastIds } })
+        .select("status version expiresAt lastPushedAt lastPushedVersion")
+        .lean()
+        .then((rows) => new Map(rows.map((b) => [String(b._id), b])))
+    : Promise.resolve(new Map());
+  broadcastsPromise.catch(() => {});
+  return {
+    getBooking: (bookingId) => {
+      const key = String(bookingId);
+      if (!bookingReads.has(key)) {
+        bookingReads.set(
+          key,
+          ServiceBooking.findById(bookingId)
+            .select("status bookingType dispatchEligibleAt autoCancelAt")
+            .lean()
+            .exec() // a real Promise: a bare Query re-runs on every await
+        );
+      }
+      return bookingReads.get(key);
+    },
+    getBroadcast: async (broadcastId) => (await broadcastsPromise).get(String(broadcastId)) || null,
+  };
+};
+
+export const processRow = async (row, batchCtx = null) => {
   const { bookingId, technicianId, kind, broadcastId, version, payload } = row;
   const traceId = payload?.traceId || `trc_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
   try {
@@ -88,9 +123,11 @@ export const processRow = async (row) => {
     // 🛡 Pre-send booking status check: if booking was cancelled, accepted, or expired
     // while this outbox row was pending/inflight, skip notification entirely.
     if (bookingId) {
-      const booking = await ServiceBooking.findById(bookingId)
-        .select("status bookingType dispatchEligibleAt autoCancelAt")
-        .lean();
+      const booking = batchCtx
+        ? await batchCtx.getBooking(bookingId)
+        : await ServiceBooking.findById(bookingId)
+            .select("status bookingType dispatchEligibleAt autoCancelAt")
+            .lean();
       if (!booking) {
         await updateClaimedRow(row, {
           $set: { status: "done", completedAt: new Date(), lastError: "booking_missing" },
@@ -137,9 +174,11 @@ export const processRow = async (row) => {
     // produce a valid-looking notification for an unavailable job — the
     // accept path would only 409. Stale rows complete as stale (no retry).
     if (broadcastId) {
-      const live = await JobBroadcast.findById(broadcastId)
-        .select("status version expiresAt lastPushedAt lastPushedVersion")
-        .lean();
+      const live = batchCtx
+        ? await batchCtx.getBroadcast(broadcastId)
+        : await JobBroadcast.findById(broadcastId)
+            .select("status version expiresAt lastPushedAt lastPushedVersion")
+            .lean();
       const stale =
         !live ||
         live.status !== "sent" ||
@@ -267,7 +306,8 @@ export const poll = async () => {
     }
     if (batch.length > 0) {
       running += batch.length;
-      await Promise.allSettled(batch.map(processRow));
+      const batchCtx = buildBatchContext(batch);
+      await Promise.allSettled(batch.map((row) => processRow(row, batchCtx)));
       running -= batch.length;
       emitAdminDashboardEvent(SOCKET_EVENTS.DISPATCH_UPDATED, { count: batch.length });
     }

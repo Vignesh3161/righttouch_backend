@@ -9,6 +9,7 @@ import { resolveServiceAvailability } from "./serviceAvailabilityService.js";
 import { haversineMeters } from "../Utils/feasibility.js";
 import { getGpsState } from "../Utils/locationConfig.js";
 import { getTechLastPing } from "../Utils/technicianGeo.js";
+import { lookupActiveZone } from "../Utils/geoPolygonSnapshot.js";
 
 const MAX_JOB_DISTANCE_KM = 10;
 const MAX_JOB_DISTANCE_METERS = 10000;
@@ -80,12 +81,27 @@ export const hasZonePermission = (tech, targetZoneId) => {
 /**
  * Check if technician's current physical GPS district matches allowed districts
  */
-export const checkCurrentDistrictMatch = async (tech, targetDistrictId) => {
+// Optional memo for the geo lookups below. Callers that evaluate the SAME
+// technician against many jobs (technician-side scan) pass one Map per scan so
+// the technician's own district/zone is resolved once instead of per job. The
+// lookup and the result are identical; only repeated queries are skipped.
+const memoGeo = (cache, key, fn) => {
+  if (!(cache instanceof Map)) return fn();
+  if (!cache.has(key)) {
+    const p = Promise.resolve().then(fn);
+    p.catch(() => cache.delete(key));
+    cache.set(key, p);
+  }
+  return cache.get(key);
+};
+
+export const checkCurrentDistrictMatch = async (tech, targetDistrictId, geoCache = null) => {
   if (!tech?.location?.coordinates) return { match: true, currentDistrictId: null };
   if (!targetDistrictId) return { match: true, currentDistrictId: null };
   
   const [techLng, techLat] = tech.location.coordinates;
-  const currentCity = await resolveOperationalCityFromCoordinates(techLat, techLng);
+  const currentCity = await memoGeo(geoCache, `city:${techLng},${techLat}`, () =>
+    resolveOperationalCityFromCoordinates(techLat, techLng));
   const currentDistIdStr = currentCity?._id ? String(currentCity._id) : null;
   
   if (!currentDistIdStr) return { match: true, currentDistrictId: null };
@@ -99,15 +115,19 @@ export const checkCurrentDistrictMatch = async (tech, targetDistrictId) => {
 /**
  * Check if technician's current physical GPS zone matches allowed zones
  */
-export const checkCurrentZoneMatch = async (tech, targetZoneId) => {
+export const checkCurrentZoneMatch = async (tech, targetZoneId, geoCache = null) => {
   if (!tech?.location?.coordinates) return { match: true, currentZoneId: null };
   if (!targetZoneId) return { match: true, currentZoneId: null };
   
   const [techLng, techLat] = tech.location.coordinates;
-  const currentZone = await CityZone.findOne({
-    polygon: { $geoIntersects: { $geometry: { type: "Point", coordinates: [techLng, techLat] } } },
-    active: true,
-  }).select("_id").lean();
+  const currentZone = await memoGeo(geoCache, `zone:${techLng},${techLat}`, async () => {
+    const inMemory = await lookupActiveZone(techLat, techLng);
+    if (inMemory !== undefined) return inMemory;
+    return CityZone.findOne({
+      polygon: { $geoIntersects: { $geometry: { type: "Point", coordinates: [techLng, techLat] } } },
+      active: true,
+    }).select("_id").lean();
+  });
   
   const currentZoneIdStr = currentZone?._id ? String(currentZone._id) : null;
   // Fail closed: a zoned booking can only be served when the technician's
@@ -256,7 +276,8 @@ export const evaluateTechnicianEligibility = async ({
     if (resolvedCity?._id) targetDistrictId = String(resolvedCity._id);
   }
   if (!targetZoneId && hasJobCoords && !hasShared("jobZoneId")) {
-    const resolvedZone = await CityZone.findOne({
+    const inMemoryZone = await lookupActiveZone(jobLat, jobLng);
+    const resolvedZone = inMemoryZone !== undefined ? inMemoryZone : await CityZone.findOne({
       polygon: { $geoIntersects: { $geometry: { type: "Point", coordinates: [jobLng, jobLat] } } },
       active: true,
     }).select("_id").lean();
@@ -271,11 +292,18 @@ export const evaluateTechnicianEligibility = async ({
 
   // 2. SERVICE AVAILABILITY AT JOB LOCATION
   if (booking.serviceId && targetDistrictId) {
-    const avail = shared.serviceAvailability || await resolveServiceAvailability({
-      serviceId: booking.serviceId._id || booking.serviceId,
-      districtId: targetDistrictId,
-      cityZoneId: targetZoneId,
-    });
+    const availServiceId = booking.serviceId._id || booking.serviceId;
+    // Optional per-call-site memo (job list fetch): same service + district +
+    // zone always resolves to the same availability within one request.
+    const avail = shared.serviceAvailability || await memoGeo(
+      shared.availabilityCache,
+      `avail:${availServiceId}|${targetDistrictId}|${targetZoneId || ""}`,
+      () => resolveServiceAvailability({
+        serviceId: availServiceId,
+        districtId: targetDistrictId,
+        cityZoneId: targetZoneId,
+      })
+    );
     details.serviceAvailable = avail.available;
     if (!avail.available) {
       const primaryReason = avail.reason || "SERVICE_NOT_AVAILABLE";
@@ -388,7 +416,7 @@ export const evaluateTechnicianEligibility = async ({
   // 9. CURRENT PHYSICAL GPS DISTRICT MATCH (instant only)
   if (!isScheduled && details.validGps && targetDistrictId) {
     const { match, currentDistrictId } = shared.currentDistrictCheck ||
-      await checkCurrentDistrictMatch(tech, targetDistrictId);
+      await checkCurrentDistrictMatch(tech, targetDistrictId, shared.techGeoCache);
     details.currentDistrictMatch = match;
     details.currentDistrictId = currentDistrictId;
     if (!match) reasons.push("CURRENT_LOCATION_OUTSIDE_DISTRICT");
@@ -406,7 +434,7 @@ export const evaluateTechnicianEligibility = async ({
   // 11. CURRENT PHYSICAL GPS ZONE MATCH (instant only)
   if (!isScheduled && details.validGps && targetZoneId) {
     const { match, currentZoneId } = shared.currentZoneCheck ||
-      await checkCurrentZoneMatch(tech, targetZoneId);
+      await checkCurrentZoneMatch(tech, targetZoneId, shared.techGeoCache);
     details.currentZoneMatch = match;
     // Only add reason if zone permission was explicitly configured
     if (!match && getAllowedZoneIds(tech).length > 0) {

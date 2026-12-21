@@ -579,6 +579,13 @@ const serviceBookingSchema = new mongoose.Schema(
       type: String,
       default: null,
     },
+    // Set when a full booking-side matching run (matchAndBroadcastBooking)
+    // finishes. The booking_created outbox uses it to know the full broadcast
+    // really ran (a single technician-scan offer is not a full broadcast).
+    initialMatchAt: {
+      type: Date,
+      default: null,
+    },
 
     // 📡 REBROADCAST DIRTY-TRACKING — same H15 class: written via updateOne
     // but previously undeclared (writes stripped). No indexes added.

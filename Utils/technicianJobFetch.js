@@ -4,6 +4,35 @@ import ServiceBooking from "../Schemas/ServiceBooking.js";
 import TechnicianSlot from "../Schemas/TechnicianSlot.js";
 import TechnicianProfile from "../Schemas/TechnicianProfile.js";
 import TechnicianKyc from "../Schemas/TechnicianKYC.js";
+import Service from "../Schemas/Service.js";
+
+// F3: service + category details change rarely but were re-populated on every
+// job-list request. Keep each service (with its category) for 60 s.
+const SERVICE_CACHE_TTL_MS = 60 * 1000;
+const serviceCache = new Map(); // serviceId -> { at, doc|null }
+const attachCachedServices = async (bookings) => {
+    const now = Date.now();
+    const ids = [...new Set(bookings.map((b) => (b.serviceId ? String(b.serviceId) : null)).filter(Boolean))];
+    const missing = ids.filter((id) => {
+        const hit = serviceCache.get(id);
+        return !hit || now - hit.at >= SERVICE_CACHE_TTL_MS;
+    });
+    if (missing.length) {
+        const docs = await Service.find({ _id: { $in: missing } }).populate({ path: "categoryId" }).lean();
+        const byId = new Map(docs.map((d) => [String(d._id), d]));
+        for (const id of missing) serviceCache.set(id, { at: now, doc: byId.get(id) || null });
+    }
+    if (serviceCache.size > 2000) {
+        for (const [key, value] of serviceCache) {
+            if (now - value.at >= SERVICE_CACHE_TTL_MS) serviceCache.delete(key);
+        }
+    }
+    for (const booking of bookings) {
+        if (!booking.serviceId) continue;
+        // Same shape populate produced: the service doc, or null if it no longer exists.
+        booking.serviceId = serviceCache.get(String(booking.serviceId))?.doc ?? null;
+    }
+};
 import { resolveOperationalCityFromCoordinates } from "./technicianMatching.js";
 import { evaluateTechnicianEligibility } from "../Services/technicianEligibilityService.js";
 import { getGpsState } from "./locationConfig.js";
@@ -44,6 +73,7 @@ export const fetchTechnicianJobsInternal = async (technicianProfileId) => {
     // 3. Location validity & freshness gate (<= 90s for fetch).
     // A stable service base location is enough for scheduled offers; instant
     // offers are still filtered per-booking by the eligibility engine.
+    let fetchRedisPing = null; // set only when the GPS gate below read it
     const baseCoords = technician.serviceBaseLocation?.coordinates;
     const hasBaseLocation = Array.isArray(baseCoords)
         && baseCoords.length === 2
@@ -57,6 +87,7 @@ export const fetchTechnicianJobsInternal = async (technicianProfileId) => {
         }
 
         const redisPingMs = await getTechLastPing(technicianProfileId);
+        fetchRedisPing = { value: redisPingMs };
         const gps = getGpsState(technician, "FETCH", redisPingMs);
         if (!gps.valid) {
             console.log(`[fetchJobsInternal] Tech ${technicianProfileId} has invalid/missing GPS coordinates. Hiding jobs.`);
@@ -123,14 +154,19 @@ export const fetchTechnicianJobsInternal = async (technicianProfileId) => {
         ],
     })
         .populate([
-            { path: "serviceId", populate: { path: "categoryId" } },
             { path: "customerId", select: "fname lname mobileNumber" },
             { path: "addressId", select: "name phone addressLine city state pincode latitude longitude" },
         ])
         .sort({ createdAt: -1 })
         .lean();
+    await attachCachedServices(bookings);
 
     const validJobs = [];
+    // Per-request memos: this technician's district/zone, their Redis ping and
+    // each service's availability are the same for every job in this list.
+    const fetchGeoCache = new Map();
+    const fetchAvailabilityCache = new Map();
+    const broadcastByBookingId = new Map(broadcasts.map((br) => [String(br.bookingId), br]));
 
     for (const booking of bookings) {
         const bookingIdStr = String(booking._id);
@@ -159,7 +195,12 @@ export const fetchTechnicianJobsInternal = async (technicianProfileId) => {
             technician,
             booking: isBackupOffer ? { ...booking, technicianId: null } : booking,
             mode: "BROADCAST",
-            context: { technicianKyc: kyc },
+            context: {
+                technicianKyc: kyc,
+                techGeoCache: fetchGeoCache,
+                availabilityCache: fetchAvailabilityCache,
+                ...(fetchRedisPing ? { redisPingMs: fetchRedisPing.value } : {}),
+            },
         });
 
         if (!eligibility.eligible) {
@@ -179,7 +220,7 @@ export const fetchTechnicianJobsInternal = async (technicianProfileId) => {
         const customerName = booking.addressSnapshot?.name ||
             (booking.customerId ? `${booking.customerId.fname || ''} ${booking.customerId.lname || ''}`.trim() : "Customer");
 
-        const broadcastRow = broadcasts.find(br => String(br.bookingId) === bookingIdStr);
+        const broadcastRow = broadcastByBookingId.get(bookingIdStr);
         const jobLocation = resolveBookingJobLocation(booking);
 
         validJobs.push({

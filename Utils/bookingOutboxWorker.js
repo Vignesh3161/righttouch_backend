@@ -15,7 +15,12 @@ import mongoose from "mongoose";
 
 const POLL_INTERVAL_MS = 1500;
 const BATCH_SIZE = 10;
-const CONCURRENCY = 3;
+// Matches run concurrently per server. Default unchanged (3); raise with
+// BOOKING_OUTBOX_CONCURRENCY for booking spikes (1–20).
+const CONCURRENCY = (() => {
+  const raw = Number(process.env.BOOKING_OUTBOX_CONCURRENCY);
+  return Number.isInteger(raw) && raw >= 1 && raw <= 20 ? raw : 3;
+})();
 const CLAIM_TTL_MS = 2 * 60 * 1000;
 const MAX_BACKOFF_MS = 60 * 1000;
 const BACKOFF_BASE_MS = 1000;

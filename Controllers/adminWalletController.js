@@ -2369,6 +2369,7 @@ export const revertPaidWithdrawal = async (req, res) => {
 
     const ip = req.ip || null;
     let reverted = null;
+    let revertCreditedWallet = true;
 
     await session.withTransaction(async () => {
       reverted = await WithdrawalRequest.findOneAndUpdate(
@@ -2391,27 +2392,92 @@ export const revertPaidWithdrawal = async (req, res) => {
         throw err;
       }
 
-      // Restore spendable balance (full gross) and unwind lifetime (net),
-      // guarded so lifetime never goes negative; bump walletVersion.
-      const wallet = await TechnicianProfile.findOneAndUpdate(
-        { _id: existing.technicianId, lifetimeWithdrawnPaise: { $gte: netPaise } },
-        [
-          {
-            $set: {
-              availableBalancePaise: { $add: ["$availableBalancePaise", grossPaise] },
-              lifetimeWithdrawnPaise: { $subtract: ["$lifetimeWithdrawnPaise", netPaise] },
-              walletVersion: { $add: [{ $ifNull: ["$walletVersion", 0] }, 1] },
+      // Admin "record payment" entries: was the amount actually taken from
+      // the wallet? (Older entries have no flag: read their ledger row.)
+      const isManualRecord = existing.payoutProvider === "manual_record";
+      let manualWalletDeducted = true;
+      let manualLegacy = false;
+      if (isManualRecord) {
+        if (typeof existing.walletDeducted === "boolean") {
+          manualWalletDeducted = existing.walletDeducted;
+        } else {
+          manualLegacy = true;
+          const recordRow = await WalletTransaction.findOne({ idempotencyKey: `manual-record:${existing._id}` })
+            .select("netAmountPaise")
+            .session(session)
+            .lean();
+          manualWalletDeducted = Boolean(recordRow && Number(recordRow.netAmountPaise) < 0);
+        }
+      }
+
+      revertCreditedWallet = manualWalletDeducted;
+      if (manualWalletDeducted) {
+        // Restore spendable balance (full gross) and unwind lifetime (net),
+        // guarded so lifetime never goes negative; bump walletVersion.
+        // Older manual records never added to lifetime-withdrawn, so for them
+        // lifetime is reduced only as far as zero instead of being required.
+        const wallet = await TechnicianProfile.findOneAndUpdate(
+          manualLegacy
+            ? { _id: existing.technicianId }
+            : { _id: existing.technicianId, lifetimeWithdrawnPaise: { $gte: netPaise } },
+          [
+            {
+              $set: {
+                availableBalancePaise: { $add: ["$availableBalancePaise", grossPaise] },
+                lifetimeWithdrawnPaise: manualLegacy
+                  ? { $max: [0, { $subtract: [{ $ifNull: ["$lifetimeWithdrawnPaise", 0] }, netPaise] }] }
+                  : { $subtract: ["$lifetimeWithdrawnPaise", netPaise] },
+                walletVersion: { $add: [{ $ifNull: ["$walletVersion", 0] }, 1] },
+              },
             },
-          },
-        ],
-        { updatePipeline: true, session, returnDocument: "after" }
-      );
-      if (!wallet) {
-        const err = new Error(
-          "Lifetime-withdrawn mismatch: cannot unwind this payout cleanly. Escalate to engineering — do not retry blindly."
+          ],
+          { updatePipeline: true, session, returnDocument: "after" }
         );
-        err.statusCode = 409;
-        throw err;
+        if (!wallet) {
+          const err = new Error(
+            "Lifetime-withdrawn mismatch: cannot unwind this payout cleanly. Escalate to engineering — do not retry blindly."
+          );
+          err.statusCode = 409;
+          throw err;
+        }
+
+        // The credit back to the wallet gets its own history row, so the
+        // technician's balance change is always explained.
+        try {
+          await WalletTransaction.create(
+            [
+              {
+                technicianId: existing.technicianId,
+                amountPaise: grossPaise,
+                amount: paiseToRupees(grossPaise),
+                type: "credit",
+                source: "withdraw",
+                entryType: "PAYOUT_REVERSAL",
+                direction: "CREDIT",
+                grossAmountPaise: grossPaise,
+                commissionAmountPaise: 0,
+                gstAmountPaise: 0,
+                netAmountPaise: grossPaise,
+                balanceAfterPaise:
+                  (Math.round(wallet.availableBalancePaise) || 0) -
+                  (Math.round(wallet.outstandingDuesPaise) || 0),
+                referenceId: existing.utr || existing.payoutReference || existing.payoutCode || null,
+                withdrawalId: existing._id,
+                idempotencyKey: `withdrawal-payout-reversal:${existing._id}`,
+                note: `Payout reverted: ${reason}`,
+                reasonNote: `Payout #${existing.payoutCode || existing._id} reverted, amount returned to wallet (${reason})`,
+                createdBy: {
+                  actorType: "ADMIN",
+                  actorId: req.user.userId,
+                  label: req.user.role || "Owner",
+                },
+              },
+            ],
+            { session }
+          );
+        } catch (creditErr) {
+          if (creditErr?.code !== 11000) throw creditErr;
+        }
       }
 
       // Reverse the deduction debits with NEW credit rows (originals kept).
@@ -2547,7 +2613,9 @@ export const revertPaidWithdrawal = async (req, res) => {
 
     try {
       const revertTitle = "Payout record corrected";
-      const revertBody = `Your payout record of ₹${paiseToRupees(netPaise).toFixed(2)} was corrected by Admin and the amount has been returned to your wallet. Reason: ${reason}.`;
+      const revertBody = revertCreditedWallet
+        ? `Your payout record of ₹${paiseToRupees(netPaise).toFixed(2)} was corrected by Admin and the amount has been returned to your wallet. Reason: ${reason}.`
+        : `Your payout record of ₹${paiseToRupees(netPaise).toFixed(2)} was corrected by Admin. It was not taken from your wallet, so your balance is unchanged. Reason: ${reason}.`;
       const revertData = { type: "PAYOUT_REVERTED", withdrawalId: String(existing._id) };
       await Notification.create({
         recipientId: existing.technicianId,
@@ -2573,7 +2641,9 @@ export const revertPaidWithdrawal = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      message: "Payment record reverted; amount returned to wallet.",
+      message: revertCreditedWallet
+        ? "Payment record reverted; amount returned to wallet."
+        : "Payment record reverted. It was never deducted from the wallet, so the balance is unchanged.",
       result: {
         withdrawalId: reverted._id,
         status: reverted.status,
@@ -3175,6 +3245,59 @@ export const recordOfflineTechnicianPayment = async (req, res) => {
       return res.status(404).json({ success: false, message: "Technician not found" });
     }
 
+    // Same form submitted twice (double click / network retry): answer with
+    // the entry already recorded instead of failing on the unique key.
+    if (clientIdempotencyKey) {
+      const replay = await WithdrawalRequest.findOne({ clientIdempotencyKey: String(clientIdempotencyKey) })
+        .select("_id payoutCode status amountPaise payoutMode payoutReference paidAt createdAt walletDeducted technicianId")
+        .lean();
+      if (replay) {
+        if (String(replay.technicianId) !== String(technicianId)) {
+          return res.status(409).json({ success: false, message: "This payment form was already used for another technician. Reopen the form and try again." });
+        }
+        return res.status(200).json({
+          success: true,
+          message: "Manual payment entry already recorded",
+          result: {
+            withdrawalId: replay._id,
+            payoutCode: replay.payoutCode,
+            status: replay.status,
+            amount: paiseToRupees(replay.amountPaise),
+            amountPaise: replay.amountPaise,
+            paymentMethod: replay.payoutMode,
+            paymentDate: replay.paidAt || replay.createdAt,
+            referenceNumber: replay.payoutReference,
+            walletDeducted: replay.walletDeducted !== false,
+            replayed: true,
+          },
+        });
+      }
+    }
+
+    const wantsDeduct = Boolean(deductFromWallet);
+    // A pending entry is completed later with "mark paid", which settles the
+    // amount from the technician's held (in-transit) balance. Without a hold
+    // that step can never succeed, so pending always holds the money.
+    if (targetStatus === "approved" && !wantsDeduct) {
+      return res.status(400).json({
+        success: false,
+        message: "A pending payout must hold the amount from the wallet. Turn on \"Deduct from wallet\", or record it as paid without deduction.",
+      });
+    }
+    if (targetStatus === "approved") {
+      const inProgress = await WithdrawalRequest.findOne({
+        technicianId,
+        status: { $in: ["pending", "requested", "approved", "processing", "manual_review"] },
+      }).select("_id status payoutCode").lean();
+      if (inProgress) {
+        return res.status(409).json({
+          success: false,
+          message: `Technician already has a payout in progress (${inProgress.payoutCode || inProgress._id}, ${inProgress.status}). Complete or cancel it first, or record this one as paid.`,
+          result: { withdrawalId: inProgress._id, status: inProgress.status },
+        });
+      }
+    }
+
     let withdrawal = null;
     let walletDeducted = false;
     let balanceAfterPaise = Math.max(0, Number(tech?.availableBalancePaise) || 0);
@@ -3182,22 +3305,47 @@ export const recordOfflineTechnicianPayment = async (req, res) => {
     await session.withTransaction(async () => {
       const latestTech = await TechnicianProfile.findById(technicianId).session(session);
       const avail = Math.max(0, Number(latestTech?.availableBalancePaise) || 0);
-      const shouldDeduct = Boolean(deductFromWallet) && targetStatus === "paid" && avail >= amountPaiseNum;
 
       let updatedTech = latestTech;
-      if (shouldDeduct) {
+      walletDeducted = false;
+      if (wantsDeduct) {
+        // Every rupee is tracked: if the wallet can't cover it, say so instead
+        // of silently recording the payment without touching the wallet.
+        if (avail < amountPaiseNum) {
+          const err = new Error(
+            `Wallet balance ₹${paiseToRupees(avail).toFixed(2)} is less than ₹${paiseToRupees(amountPaiseNum).toFixed(2)}. Lower the amount, or turn off "Deduct from wallet" to record it without a wallet deduction.`
+          );
+          err.statusCode = 400;
+          throw err;
+        }
         updatedTech = await TechnicianProfile.findOneAndUpdate(
           { _id: technicianId, availableBalancePaise: { $gte: amountPaiseNum } },
-          {
-            $inc: {
-              availableBalancePaise: -amountPaiseNum,
-              totalWithdrawnPaise: amountPaiseNum,
-              walletVersion: 1,
+          [
+            {
+              $set:
+                targetStatus === "paid"
+                  ? {
+                      // Paid now: money leaves the wallet and counts as withdrawn.
+                      availableBalancePaise: { $subtract: ["$availableBalancePaise", amountPaiseNum] },
+                      lifetimeWithdrawnPaise: { $add: [{ $ifNull: ["$lifetimeWithdrawnPaise", 0] }, amountPaiseNum] },
+                      walletVersion: { $add: [{ $ifNull: ["$walletVersion", 0] }, 1] },
+                    }
+                  : {
+                      // Pending: hold it in transit until "mark paid".
+                      availableBalancePaise: { $subtract: ["$availableBalancePaise", amountPaiseNum] },
+                      inTransitPaise: { $add: [{ $ifNull: ["$inTransitPaise", 0] }, amountPaiseNum] },
+                      walletVersion: { $add: [{ $ifNull: ["$walletVersion", 0] }, 1] },
+                    },
             },
-          },
-          { returnDocument: "after", session }
+          ],
+          { updatePipeline: true, returnDocument: "after", session }
         );
-        walletDeducted = Boolean(updatedTech);
+        if (!updatedTech) {
+          const err = new Error("Wallet balance changed while recording. Refresh and try again.");
+          err.statusCode = 409;
+          throw err;
+        }
+        walletDeducted = true;
       }
 
       const payoutCode = generatePayoutCode();
@@ -3227,6 +3375,7 @@ export const recordOfflineTechnicianPayment = async (req, res) => {
             processedAt: targetStatus === "paid" ? effectiveDate : null,
             paidBy: targetStatus === "paid" ? req.user.userId : null,
             payoutProvider: "manual_record",
+            walletDeducted,
             payoutMode,
             payoutReference: cleanRef || payoutCode,
             adminNote: cleanNote,
@@ -3254,9 +3403,12 @@ export const recordOfflineTechnicianPayment = async (req, res) => {
             balanceAfterPaise: postBalance,
             referenceId: cleanRef || payoutCode,
             withdrawalId: withdrawal._id,
-            idempotencyKey: `manual-record:${withdrawal._id}`,
+            // Pending holds use the same key as every other payout hold.
+            idempotencyKey: targetStatus === "paid" ? `manual-record:${withdrawal._id}` : `withdrawal:${withdrawal._id}`,
             note: cleanNote,
-            reasonNote: walletDeducted
+            reasonNote: targetStatus !== "paid"
+              ? `Manual payout held, pending transfer (${payoutMode}${cleanRef ? `, Ref: ${cleanRef}` : ""})`
+              : walletDeducted
               ? `Manual payout recorded (${payoutMode}${cleanRef ? `, Ref: ${cleanRef}` : ""})`
               : `Manual payout entry recorded without wallet deduction (${payoutMode}${cleanRef ? `, Ref: ${cleanRef}` : ""})`,
             createdBy: {
@@ -3268,6 +3420,17 @@ export const recordOfflineTechnicianPayment = async (req, res) => {
         ],
         { session }
       );
+
+      // Paid now: the money has left the platform, so it goes in the
+      // platform ledger like every other completed payout (mark-paid does the
+      // same for payouts completed later).
+      if (targetStatus === "paid") {
+        await postPayoutLedgerEntry({
+          withdrawal: { _id: withdrawal._id, technicianId, amountPaise: amountPaiseNum },
+          providerReference: cleanRef || withdrawal.payoutCode,
+          session,
+        });
+      }
     });
 
     await writeAuditLog({
@@ -3694,7 +3857,8 @@ export const getTechnicianWalletOverview = async (req, res) => {
       return res.status(404).json({ success: false, message: "Technician not found" });
     }
 
-    const [autoConfig, kyc, hasBlock, activeWithdrawal, recentWithdrawals, recentTransactions, prePayoutContext] = await Promise.all([
+    const OVERVIEW_HISTORY_LIMIT = 25;
+    const [autoConfig, kyc, hasBlock, activeWithdrawal, recentWithdrawals, recentTransactions, prePayoutContext, withdrawalCount, transactionCount] = await Promise.all([
       getAutoPayoutConfig(),
       TechnicianKyc.findOne({ technicianId })
         .select("bankVerified bankVerificationStatus bankDetailsFingerprint")
@@ -3707,16 +3871,19 @@ export const getTechnicianWalletOverview = async (req, res) => {
         .select("_id payoutCode status origin amountPaise requestedAmountPaise netPayoutAmountPaise createdAt")
         .lean(),
       WithdrawalRequest.find({ technicianId })
-        .select("_id payoutCode status origin amountPaise requestedAmountPaise netPayoutAmountPaise tdsDeductedPaise payoutMode utr payoutReference payoutProvider adminNote proofUrl createdAt paidAt")
+        .select("_id payoutCode status origin amountPaise requestedAmountPaise netPayoutAmountPaise tdsDeductedPaise payoutMode utr payoutReference payoutProvider walletDeducted adminNote proofUrl createdAt paidAt revertedAt failureReason")
         .sort({ createdAt: -1 })
-        .limit(10)
+        .limit(OVERVIEW_HISTORY_LIMIT)
         .lean(),
       WalletTransaction.find({ technicianId })
-        .select("_id type source entryType direction amountPaise grossAmountPaise commissionAmountPaise gstAmountPaise netAmountPaise balanceAfterPaise referenceId reasonNote createdBy withdrawalId idempotencyKey createdAt")
+        .select("_id type source entryType direction amountPaise grossAmountPaise commissionAmountPaise gstAmountPaise netAmountPaise balanceAfterPaise referenceId reasonNote note createdBy withdrawalId idempotencyKey createdAt")
         .sort({ createdAt: -1 })
-        .limit(10)
+        .limit(OVERVIEW_HISTORY_LIMIT)
         .lean(),
       getTechnicianPrePayoutContext(technicianId).catch(() => null),
+      // Totals so the dashboard can say "showing 25 of N" and link to the rest.
+      WithdrawalRequest.countDocuments({ technicianId }),
+      WalletTransaction.countDocuments({ technicianId }),
     ]);
 
     const settings = resolveTechPayoutSettings(tech, autoConfig);
@@ -3779,6 +3946,7 @@ export const getTechnicianWalletOverview = async (req, res) => {
         activeWithdrawal: activeWithdrawal || null,
         recentWithdrawals,
         recentTransactions: enrichedTransactions,
+        historyCounts: { withdrawals: withdrawalCount, transactions: transactionCount },
         prePayoutContext,
       },
     });
