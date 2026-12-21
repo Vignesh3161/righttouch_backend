@@ -129,6 +129,20 @@ export const upload = multer({
 });
 
 /* ======================================================
+   COMPANY LOGO UPLOAD (invoice branding, max 2 MB)
+====================================================== */
+export const logoUpload = multer({
+  storage: new BunnyStorageEngine({
+    folder: "branding/logo",
+    allowedFormats: ["jpg", "jpeg", "png", "webp"],
+  }),
+  fileFilter: imageFileFilter,
+  limits: {
+    fileSize: 2 * 1024 * 1024, // 2MB
+  },
+});
+
+/* ======================================================
    PRIVATE KYC MULTER UPLOAD (Aadhaar, PAN, DL)
 ====================================================== */
 export const kycUpload = multer({

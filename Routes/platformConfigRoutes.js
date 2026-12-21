@@ -3,6 +3,7 @@ import GlobalSetting from "../Schemas/GlobalSetting.js";
 import { Auth, authorizeRoles } from "../Middleware/Auth.js";
 import { ok, fail } from "../Utils/apiResponse.js";
 import { writeAuditLog } from "../Utils/audit.js";
+import { logoUpload } from "../Utils/bunnyUpload.js";
 import {
   COMPANY_INVOICE_PROFILE_KEY,
   REMINDER_CONFIG_KEY,
@@ -98,6 +99,43 @@ router.put(
       return ok(res, 200, "Company invoice profile updated", next);
     } catch (err) {
       return fail(res, 500, "Failed to update company invoice profile", { error: err.message });
+    }
+  }
+);
+
+// Upload a company logo file for invoices. Stores it in Bunny storage and
+// saves the https link as the invoice profile's logoUrl.
+router.post(
+  "/company-invoice-profile/logo",
+  Auth,
+  authorizeRoles("Owner"),
+  (req, res, next) => {
+    logoUpload.single("logo")(req, res, (err) => {
+      if (!err) return next();
+      const tooBig = err.code === "LIMIT_FILE_SIZE";
+      return fail(res, 400, tooBig ? "Logo must be 2 MB or smaller" : err.message || "Logo upload failed");
+    });
+  },
+  async (req, res) => {
+    try {
+      const logoUrl = String(req.file?.path || "").trim();
+      if (!req.file || !logoUrl) return fail(res, 400, "Choose a PNG, JPG or WebP image to upload");
+      if (!/^https:\/\//i.test(logoUrl)) return fail(res, 500, "Upload did not return a public https link");
+      const current = await getCompanyInvoiceProfile();
+      const next = { ...current, logoUrl };
+      await upsertSetting(COMPANY_INVOICE_PROFILE_KEY, next, req);
+      await writeAuditLog({
+        actorId: req.user?.userId,
+        actorRole: req.user?.role,
+        action: "COMPANY_INVOICE_LOGO_UPLOADED",
+        targetType: "GlobalSetting",
+        targetId: COMPANY_INVOICE_PROFILE_KEY,
+        before: { logoUrl: current.logoUrl },
+        after: { logoUrl },
+      }).catch(() => {});
+      return ok(res, 200, "Logo uploaded", next);
+    } catch (err) {
+      return fail(res, 500, "Failed to save logo", { error: err.message });
     }
   }
 );

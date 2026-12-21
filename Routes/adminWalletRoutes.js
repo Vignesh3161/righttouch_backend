@@ -3,6 +3,7 @@ import { Auth, authorizeRoles, requireScreenPermission } from "../Middleware/Aut
 import { assertBookingOrTechnicianInDistrictScope } from "../Utils/complaintDistrictScope.js";
 
 import {
+  getTechnicianBankDetailsForAdmin,
   getAdminWalletSummary,
   getAllWithdrawalRequests,
   exportWithdrawalRequests,
@@ -112,6 +113,9 @@ router.post("/wallet/withdrawal/:id/release-to-available", Auth, authorizeRoles(
 // summary and payout history before selecting a technician for payout.
 // AR1: Admins need the matching screen permission AND the technician in an
 // assigned district. The platform-wide ledger is Finance (Owner-only module).
+// 🏦 Technician bank/UPI details for the wallet panel. Masked by default;
+// ?reveal=true (Owner only, audited) returns the full account number.
+router.get("/wallet/technician/:technicianId/bank-details", Auth, authorizeRoles("Admin", "Owner"), requireScreenPermission("technicians", "view"), technicianInAdminScope, getTechnicianBankDetailsForAdmin);
 router.get("/wallet/technician/:technicianId", Auth, authorizeRoles("Admin", "Owner"), requireScreenPermission("technicians", "view"), technicianInAdminScope, getTechnicianWalletOverview);
 router.post("/wallet/technician/:technicianId/penalties", Auth, authorizeRoles("Admin", "Owner"), requireScreenPermission("complaints", "adjudicate_penalties"), technicianInAdminScope, createTechnicianPenaltyHandler);
 router.get("/wallet/technician/:technicianId/penalties", Auth, authorizeRoles("Admin", "Owner", "Finance_Approver"), requireScreenPermission("technicians", "view"), technicianInAdminScope, getTechnicianPenaltiesHandler);
