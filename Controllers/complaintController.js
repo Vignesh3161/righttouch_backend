@@ -244,6 +244,7 @@ export const adminListComplaints = async (req, res) => {
       bookingType,
       faultParty,
       penaltyOnly,
+      queue,
       districtId,
       page = 1,
       limit = 20,
@@ -264,6 +265,8 @@ export const adminListComplaints = async (req, res) => {
       bookingType,
       faultParty,
       penaltyOnly: penaltyOnly === "true" || penaltyOnly === true || penaltyOnly === "1",
+      queue: queue || null,
+      queueUserId: req.user?.userId || req.user?._id || null,
       page,
       limit,
     });

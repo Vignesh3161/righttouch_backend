@@ -640,6 +640,57 @@ const populateAdminComplaintQuery = (query) =>
       populate: { path: "userId", select: "fname lname mobileNumber" },
     });
 
+// Work queues for the admin Complaints screen. Each is a filter on top of the
+// usual search / district / category filters.
+const COMPLAINT_ACTIVE_STATUSES = ["open", "under_review"];
+const COMPLAINT_CLOSED_STATUSES = ["resolved_refunded", "resolved_no_refund", "withdrawn", "expired"];
+const COMPLAINT_QUEUE_KEYS = ["active", "new", "mine", "waiting_info", "waiting_owner", "resolved", "overdue"];
+const WAITING_OWNER_CLAUSE = {
+  $or: [
+    { status: { $in: COMPLAINT_ACTIVE_STATUSES }, subStatus: "pending_approval" },
+    { penaltyStatus: { $in: ["pending_owner_approval", "reversal_recommended"] } },
+    { "appeal.status": "pending" },
+  ],
+};
+const buildComplaintQueueClause = (queue, userObjectId) => {
+  switch (queue) {
+    case "active":
+      return { status: { $in: COMPLAINT_ACTIVE_STATUSES } };
+    case "new":
+      return {
+        status: "open",
+        $or: [{ assignedAdminId: null }, { assignedAdminId: { $exists: false } }],
+      };
+    case "mine":
+      return {
+        status: { $in: COMPLAINT_ACTIVE_STATUSES },
+        assignedAdminId: userObjectId || new mongoose.Types.ObjectId("000000000000000000000000"),
+      };
+    case "waiting_info":
+      return { status: { $in: COMPLAINT_ACTIVE_STATUSES }, subStatus: "awaiting_info" };
+    case "waiting_owner":
+      return WAITING_OWNER_CLAUSE;
+    case "resolved":
+      return { status: { $in: COMPLAINT_CLOSED_STATUSES } };
+    case "overdue":
+      return { status: { $in: COMPLAINT_ACTIVE_STATUSES }, slaDeadline: { $lte: new Date() } };
+    default:
+      return {};
+  }
+};
+const countComplaintQueues = async (baseQuery, userObjectId) => {
+  const keys = COMPLAINT_QUEUE_KEYS;
+  const counts = await Promise.all(
+    keys.map((key) =>
+      Report.countDocuments({
+        ...baseQuery,
+        $and: [...(baseQuery.$and || []), buildComplaintQueueClause(key, userObjectId)],
+      })
+    )
+  );
+  return Object.fromEntries(keys.map((key, i) => [key, counts[i]]));
+};
+
 const summarizeComplaintRows = (summaryQuery, penaltyQuery) =>
   Promise.all([
     Report.countDocuments(summaryQuery),
@@ -673,9 +724,17 @@ export const adminListComplaintsInternal = async ({
   bookingType = null,
   faultParty = null,
   penaltyOnly = false,
+  queue = null,
+  queueUserId = null,
   page = null,
   limit = null,
 } = {}) => {
+  const normalizedQueue =
+    typeof queue === "string" && COMPLAINT_QUEUE_KEYS.includes(queue.trim().toLowerCase())
+      ? queue.trim().toLowerCase()
+      : null;
+  if (queue && !normalizedQueue) throw complaintQueryError("Invalid complaint queue");
+  if (normalizedQueue) status = "all";
   const normalizedRawStatus = typeof status === "string" ? status.trim().toLowerCase() : status;
   const wantsActiveGroup =
     !overdue && (normalizedRawStatus === "active" || normalizedRawStatus === "open,under_review");
@@ -796,6 +855,16 @@ export const adminListComplaintsInternal = async ({
   if (penaltyOnly) {
     query.penaltyStatus = { $exists: true, $ne: "none" };
   }
+  const queueUserObjectId =
+    queueUserId && mongoose.isValidObjectId(String(queueUserId))
+      ? new mongoose.Types.ObjectId(String(queueUserId))
+      : null;
+  if (normalizedQueue) {
+    query.$and = [
+      ...(query.$and || []),
+      buildComplaintQueueClause(normalizedQueue, queueUserObjectId),
+    ];
+  }
 
   const paginated =
     (page !== undefined && page !== null) ||
@@ -815,12 +884,18 @@ export const adminListComplaintsInternal = async ({
     penaltyStatus: { $exists: true, $ne: "none" },
   };
 
+  const listHasExtraFilters = Object.keys(query).length !== Object.keys(summaryQuery).length ||
+    Boolean(normalizedQueue);
   const [
     reports,
     [total, statusRows, bookingTypeRows, faultPartyRows, penaltyCount],
+    listTotal,
+    queueCounts,
   ] = await Promise.all([
     findQuery.skip((safePage - 1) * safeLimit).limit(safeLimit).lean(),
     summarizeComplaintRows(summaryQuery, penaltyQuery),
+    listHasExtraFilters ? Report.countDocuments(query) : null,
+    countComplaintQueues(summaryQuery, queueUserObjectId),
   ]);
 
   const byStatus = Object.fromEntries(
@@ -850,12 +925,13 @@ export const adminListComplaintsInternal = async ({
     }
   }
 
-  const totalPages = Math.max(1, Math.ceil(total / safeLimit));
+  const pageTotal = listTotal ?? total;
+  const totalPages = Math.max(1, Math.ceil(pageTotal / safeLimit));
 
   return {
     reports,
     pagination: {
-      total,
+      total: pageTotal,
       page: safePage,
       limit: safeLimit,
       totalPages,
@@ -868,6 +944,7 @@ export const adminListComplaintsInternal = async ({
       byBookingType,
       byFaultParty,
       penaltyCount,
+      queueCounts,
     },
   };
 };
