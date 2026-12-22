@@ -54,13 +54,48 @@ const envInt = (name, fallback, min, max) => {
 const MATCH_CANDIDATE_LIMIT = envInt("MATCH_CANDIDATE_LIMIT", 100, 1, 500);
 const MATCH_EVAL_CONCURRENCY = envInt("MATCH_EVAL_CONCURRENCY", 10, 1, 50);
 
-// Per-technician reject/skip lines are written for every candidate of every
-// booking and every technician scan, which floods stdout under load. They are
-// kept for debugging: set DEBUG_MATCHING=true to print them. The per-booking
-// CANDIDATE_FUNNEL summary is always logged.
-const MATCH_DEBUG_LOGS = process.env.DEBUG_MATCHING === "true";
-const matchDebugLog = (...args) => {
-  if (MATCH_DEBUG_LOGS) console.log(...args);
+// 🌊 NEAREST-FIRST OFFER WAVES (instant bookings only). OFF unless
+// DISPATCH_WAVES_ENABLED=true, so default behaviour is unchanged.
+// A booking is first offered to technicians within START_KM of it (and always
+// to at least MIN_TECHS nearest eligible ones). Every INTERVAL the ring grows
+// by STEP_KM, until each technician's own radius is the only limit. The ring
+// depends only on the booking's age, so the booking-side match and each
+// technician's GPS scan apply exactly the same rule.
+const WAVES_ENABLED = process.env.DISPATCH_WAVES_ENABLED === "true";
+const WAVE_START_KM = Math.max(0.5, Number(process.env.DISPATCH_WAVE_START_KM) || 3);
+const WAVE_STEP_KM = Math.max(0.5, Number(process.env.DISPATCH_WAVE_STEP_KM) || 2);
+const WAVE_INTERVAL_MS = envInt("DISPATCH_WAVE_INTERVAL_SECONDS", 30, 10, 600) * 1000;
+const WAVE_MIN_TECHS = envInt("DISPATCH_WAVE_MIN_TECHS", 3, 1, 50);
+const waveTimersByBooking = new Map(); // bookingId -> timeout
+
+const isWaveBooking = (booking) => WAVES_ENABLED && booking?.bookingType !== "schedule";
+
+/** Max straight-line distance (m) the booking may be offered at right now. */
+export const getWaveMaxDistanceMeters = (booking, now = Date.now()) => {
+  if (!isWaveBooking(booking)) return Infinity;
+  const createdMs = booking?.createdAt ? new Date(booking.createdAt).getTime() : now;
+  const ageMs = Math.max(0, now - (Number.isFinite(createdMs) ? createdMs : now));
+  const km = WAVE_START_KM + Math.floor(ageMs / WAVE_INTERVAL_MS) * WAVE_STEP_KM;
+  return km * 1000;
+};
+
+const msUntilNextWave = (booking, now = Date.now()) => {
+  const createdMs = booking?.createdAt ? new Date(booking.createdAt).getTime() : now;
+  const ageMs = Math.max(0, now - createdMs);
+  return WAVE_INTERVAL_MS - (ageMs % WAVE_INTERVAL_MS) + 250;
+};
+
+const scheduleNextWave = (bookingId, booking, io) => {
+  const key = String(bookingId);
+  if (waveTimersByBooking.has(key)) return;
+  const timer = setTimeout(() => {
+    waveTimersByBooking.delete(key);
+    matchAndBroadcastBooking(key, io).catch((err) =>
+      console.warn(`[WAVES] next wave failed booking=${key}: ${err.message}`)
+    );
+  }, msUntilNextWave(booking));
+  timer.unref?.();
+  waveTimersByBooking.set(key, timer);
 };
 const MATCH_LEASE_TTL_MS = envInt("MATCHING_LEASE_TTL_MS", 30 * 1000, 5000, 5 * 60 * 1000);
 
@@ -727,15 +762,18 @@ export const broadcastPendingJobsToTechnician = async (technicianProfileId, io, 
           continue;
         }
 
-        const availKey = `${booking.serviceId}|${booking.districtId || ""}|${booking.cityZoneId || ""}`;
-        if (!scanAvailabilityCache.has(availKey)) {
-          scanAvailabilityCache.set(availKey, await resolveServiceAvailability({
-            serviceId: booking.serviceId,
-            districtId: booking.districtId,
-            cityZoneId: booking.cityZoneId,
-          }));
+        // 🌊 Offer waves: not this technician's turn yet (ring still smaller
+        // than their distance). The booking-side wave timer widens it.
+        if (isWaveBooking(booking) && distanceMeters > getWaveMaxDistanceMeters(booking)) {
+          matchDebugLog(`🌊 Skipped job ${booking._id} for tech ${tech._id} — outside current offer wave`);
+          continue;
         }
-        const avail = scanAvailabilityCache.get(availKey);
+
+        const avail = await resolveServiceAvailability({
+          serviceId: booking.serviceId,
+          districtId: booking.districtId,
+          cityZoneId: booking.cityZoneId,
+        });
 
         if (!avail.available) {
           matchDebugLog(`🚫 Skipped job ${booking._id} for tech ${tech._id} — service not available in zone (${avail.reason})`);
