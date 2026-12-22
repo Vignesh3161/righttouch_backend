@@ -52,6 +52,50 @@ const envInt = (name, fallback, min, max) => {
 
 const MATCH_CANDIDATE_LIMIT = envInt("MATCH_CANDIDATE_LIMIT", 100, 1, 500);
 const MATCH_EVAL_CONCURRENCY = envInt("MATCH_EVAL_CONCURRENCY", 10, 1, 50);
+
+// 🌊 NEAREST-FIRST OFFER WAVES (instant bookings only). OFF unless
+// DISPATCH_WAVES_ENABLED=true, so default behaviour is unchanged.
+// A booking is first offered to technicians within START_KM of it (and always
+// to at least MIN_TECHS nearest eligible ones). Every INTERVAL the ring grows
+// by STEP_KM, until each technician's own radius is the only limit. The ring
+// depends only on the booking's age, so the booking-side match and each
+// technician's GPS scan apply exactly the same rule.
+const WAVES_ENABLED = process.env.DISPATCH_WAVES_ENABLED === "true";
+const WAVE_START_KM = Math.max(0.5, Number(process.env.DISPATCH_WAVE_START_KM) || 3);
+const WAVE_STEP_KM = Math.max(0.5, Number(process.env.DISPATCH_WAVE_STEP_KM) || 2);
+const WAVE_INTERVAL_MS = envInt("DISPATCH_WAVE_INTERVAL_SECONDS", 30, 10, 600) * 1000;
+const WAVE_MIN_TECHS = envInt("DISPATCH_WAVE_MIN_TECHS", 3, 1, 50);
+const waveTimersByBooking = new Map(); // bookingId -> timeout
+
+const isWaveBooking = (booking) => WAVES_ENABLED && booking?.bookingType !== "schedule";
+
+/** Max straight-line distance (m) the booking may be offered at right now. */
+export const getWaveMaxDistanceMeters = (booking, now = Date.now()) => {
+  if (!isWaveBooking(booking)) return Infinity;
+  const createdMs = booking?.createdAt ? new Date(booking.createdAt).getTime() : now;
+  const ageMs = Math.max(0, now - (Number.isFinite(createdMs) ? createdMs : now));
+  const km = WAVE_START_KM + Math.floor(ageMs / WAVE_INTERVAL_MS) * WAVE_STEP_KM;
+  return km * 1000;
+};
+
+const msUntilNextWave = (booking, now = Date.now()) => {
+  const createdMs = booking?.createdAt ? new Date(booking.createdAt).getTime() : now;
+  const ageMs = Math.max(0, now - createdMs);
+  return WAVE_INTERVAL_MS - (ageMs % WAVE_INTERVAL_MS) + 250;
+};
+
+const scheduleNextWave = (bookingId, booking, io) => {
+  const key = String(bookingId);
+  if (waveTimersByBooking.has(key)) return;
+  const timer = setTimeout(() => {
+    waveTimersByBooking.delete(key);
+    matchAndBroadcastBooking(key, io).catch((err) =>
+      console.warn(`[WAVES] next wave failed booking=${key}: ${err.message}`)
+    );
+  }, msUntilNextWave(booking));
+  timer.unref?.();
+  waveTimersByBooking.set(key, timer);
+};
 const MATCH_LEASE_TTL_MS = envInt("MATCHING_LEASE_TTL_MS", 30 * 1000, 5000, 5 * 60 * 1000);
 
 /** Bounded-concurrency map preserving input order (never unbounded Promise.all). */
@@ -708,6 +752,13 @@ export const broadcastPendingJobsToTechnician = async (technicianProfileId, io, 
           (distanceMeters == null || distanceMeters > techEffectiveRadiusM)
         ) {
           console.log(`🚫 Skipped job ${booking._id} for tech ${tech._id} — distance beyond effective radius (${Math.round(distanceMeters || 0)}m > ${techEffectiveRadiusM}m)`);
+          continue;
+        }
+
+        // 🌊 Offer waves: not this technician's turn yet (ring still smaller
+        // than their distance). The booking-side wave timer widens it.
+        if (isWaveBooking(booking) && distanceMeters > getWaveMaxDistanceMeters(booking)) {
+          matchDebugLog(`🌊 Skipped job ${booking._id} for tech ${tech._id} — outside current offer wave`);
           continue;
         }
 
@@ -1733,6 +1784,45 @@ export const matchAndBroadcastBooking = async (bookingId, io, traceId) => {
       offerRows = cappedIds.map((id) => offerById.get(String(id))).filter(Boolean);
     }
 
+    let waveKeepIds = null;
+    if (isWaveBooking(booking) && technicianIds.length > 0) {
+      const ringM = getWaveMaxDistanceMeters(booking);
+      const offerById = new Map(offerRows.map((o) => [String(o.technicianId), o]));
+      const distOf = (id) => {
+        const d = offerById.get(String(id))?.distanceAtOffer;
+        return Number.isFinite(d) ? d : Infinity;
+      };
+      const byDistance = [...technicianIds].sort((a, b) => distOf(a) - distOf(b));
+      const inWave = byDistance.filter((id, idx) => distOf(id) <= ringM || idx < WAVE_MIN_TECHS);
+      if (inWave.length < byDistance.length) {
+        console.log(`🌊 [TRACE] ${trc} WAVE bookingId=${bookingId} ring=${Math.round(ringM)}m offered=${inWave.length}/${byDistance.length}`);
+        scheduleNextWave(bookingId, booking, io);
+      }
+      // Technicians from an earlier wave who still hold a live offer keep it
+      // (not superseded) and are not notified again; only new ones are sent.
+      const liveOffers = await JobBroadcast.find({
+        bookingId: booking._id,
+        technicianId: { $in: inWave.map((id) => new mongoose.Types.ObjectId(id)) },
+        status: "sent",
+        expiresAt: { $gt: new Date() },
+      }).select("technicianId").lean();
+      const liveSet = new Set(liveOffers.map((o) => String(o.technicianId)));
+      waveKeepIds = inWave;
+      const newIds = inWave.filter((id) => !liveSet.has(String(id)));
+      if (newIds.length === 0) {
+        console.log(`🌊 [TRACE] ${trc} WAVE_NO_NEW bookingId=${bookingId} live=${liveSet.size}`);
+        return {
+          success: true,
+          count: 0,
+          outcome: "WAVE_NO_NEW_TECHNICIANS",
+          retryable: false,
+          message: "Current offer wave already sent",
+        };
+      }
+      technicianIds = newIds;
+      offerRows = newIds.map((id) => offerById.get(String(id))).filter(Boolean);
+    }
+
     console.log(`📊 [TRACE] ${trc} CANDIDATE_FUNNEL bookingId=${bookingId}`, JSON.stringify({
       candidates: evaluations.length,
       eligible: technicianIds.length,
@@ -1921,7 +2011,7 @@ export const matchAndBroadcastBooking = async (bookingId, io, traceId) => {
         // instead of delivering a dead job after the re-broadcast.
         await supersedeStaleOffers({
           bookingId: booking._id,
-          keepTechnicianIds: technicianIds,
+          keepTechnicianIds: waveKeepIds || technicianIds,
           session,
           reason: "superseded_by_rebroadcast",
         });

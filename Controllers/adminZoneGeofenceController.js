@@ -1533,7 +1533,7 @@ export const listAdminTechnicians = async (req, res) => {
 
       const primaryDistrictDoc = tech.primaryDistrictId || tech.primaryCityId;
       const primaryDistrictName = primaryDistrictDoc?.name || primaryDistrictDoc?.city || tech.city || "Unassigned";
-      const radiusVal = tech.coverageRadiusKm || tech.serviceRadius || tech.radius || 10;
+      const radiusVal = tech.serviceRadiusKm || tech.coverageRadiusKm || tech.serviceRadius || tech.radius || 10;
 
       formattedList.push({
         _id: tech._id,
@@ -1620,7 +1620,7 @@ export const getAdminTechnicianDetails = async (req, res) => {
     const lastUpdate = tech.locationUpdatedAt ? new Date(tech.locationUpdatedAt).getTime() : 0;
     const ageSeconds = lastUpdate > 0 ? Math.floor((Date.now() - lastUpdate) / 1000) : 9999;
     const primaryDistrictDoc = tech.primaryDistrictId || tech.primaryCityId;
-    const radiusVal = tech.coverageRadiusKm || tech.serviceRadius || tech.radius || 10;
+    const radiusVal = tech.serviceRadiusKm || tech.coverageRadiusKm || tech.serviceRadius || tech.radius || 10;
 
     return res.status(200).json({
       success: true,

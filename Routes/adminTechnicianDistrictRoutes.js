@@ -9,6 +9,7 @@ import {
   addTechnicianDistrictPermission,
   toggleTechnicianDistrictPermission,
   removeTechnicianDistrictPermission,
+  updateTechnicianServiceRadius,
 } from "../Controllers/adminTechnicianDistrictController.js";
 import {
   getTechnicianZonePermissions,
@@ -259,6 +260,10 @@ router.post("/technicians/:technicianId/districts", canManageCoverage, addTechni
  */
 router.patch("/technicians/:technicianId/districts/:districtId", canManageCoverage, toggleTechnicianDistrictPermission);
 router.delete("/technicians/:technicianId/districts/:districtId", canManageCoverage, removeTechnicianDistrictPermission);
+
+// Instant-job service radius (km) for one technician. Same permission as
+// managing their coverage.
+router.patch("/technicians/:technicianId/service-radius", canManageCoverage, updateTechnicianServiceRadius);
 
 /* ================= ADMIN TECHNICIAN CITY ZONE PERMISSIONS ================= */
 

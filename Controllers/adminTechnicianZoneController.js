@@ -126,7 +126,7 @@ export const getTechnicianZonePermissions = async (req, res) => {
       };
     }
 
-    const radiusVal = tech.coverageRadiusKm || tech.serviceRadius || tech.radius || 10;
+    const radiusVal = tech.serviceRadiusKm || tech.coverageRadiusKm || tech.serviceRadius || tech.radius || 10;
 
     const payload = {
       technicianId: String(tech._id),

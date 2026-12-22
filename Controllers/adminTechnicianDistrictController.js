@@ -305,3 +305,77 @@ export const removeTechnicianDistrictPermission = async (req, res) => {
       .json({ success: false, code: err.code || "DISTRICT_PERMISSION_ERROR", message: err.message, result: {} });
   }
 };
+
+/**
+ * PATCH /admin/technicians/:technicianId/service-radius  { serviceRadiusKm }
+ * Sets how far (straight-line km) a technician is offered INSTANT jobs.
+ * Scheduled jobs keep using approved district/zone, not this radius.
+ */
+export const updateTechnicianServiceRadius = async (req, res) => {
+  try {
+    if (!isOwnerOrAdmin(req)) {
+      return res.status(403).json({ success: false, message: "Owner/Admin access only", result: {} });
+    }
+    const { technicianId } = req.params;
+    if (isMissingId(technicianId) || !isValidObjectId(technicianId)) {
+      return idError(res, "INVALID_TECHNICIAN_ID", "Valid technicianId is required");
+    }
+    const raw = Number(req.body?.serviceRadiusKm);
+    if (!Number.isFinite(raw) || raw < 1 || raw > 100) {
+      return res.status(400).json({ success: false, message: "Service radius must be between 1 and 100 km", result: {} });
+    }
+    const serviceRadiusKm = Math.round(raw * 10) / 10;
+
+    const tech = await TechnicianProfile.findById(technicianId).select("_id serviceRadiusKm primaryDistrictId enabledDistrictIds allowedCityIds primaryCityId").lean();
+    if (!tech) {
+      return res.status(404).json({ success: false, message: "Technician profile not found", result: {} });
+    }
+    await assertTechnicianInAdminDistrict(req, tech);
+
+    const before = Number(tech.serviceRadiusKm) || 10;
+    await TechnicianProfile.updateOne({ _id: technicianId }, { $set: { serviceRadiusKm } });
+
+    const { writeAuditLog } = await import("../Utils/audit.js");
+    await writeAuditLog({
+      actor: req.user?.userId || null,
+      actorRole: req.user?.role || null,
+      action: "TECHNICIAN_SERVICE_RADIUS_UPDATED",
+      targetType: "TechnicianProfile",
+      targetId: technicianId,
+      before: { serviceRadiusKm: before },
+      after: { serviceRadiusKm },
+      reason: String(req.body?.reason || "").trim() || null,
+    }).catch(() => {});
+
+    // A bigger radius can reach jobs that are open right now; a smaller one
+    // must withdraw live offers that are now out of range.
+    const io = req.io || req.app?.get?.("io") || null;
+    (async () => {
+      await emitTechnicianStateChanged({ technicianId, action: "service_radius_updated" }).catch(() => {});
+      try {
+        const { revalidateActiveBroadcasts } = await import("../Utils/technicianLocation.js");
+        const fresh = await TechnicianProfile.findById(technicianId).select("location userId").lean();
+        const coords = fresh?.location?.coordinates;
+        if (Array.isArray(coords) && coords.length === 2 && revalidateActiveBroadcasts) {
+          await revalidateActiveBroadcasts(technicianId, coords[1], coords[0], io, fresh.userId ? String(fresh.userId) : undefined);
+        }
+      } catch (err) {
+        console.error("Service radius revalidation error:", err.message);
+      }
+      try {
+        const { broadcastPendingJobsToTechnician } = await import("../Utils/technicianMatching.js");
+        await broadcastPendingJobsToTechnician(technicianId, io);
+      } catch (err) {
+        console.error("Service radius broadcast error:", err.message);
+      }
+    })();
+
+    return res.status(200).json({
+      success: true,
+      message: `Service radius set to ${serviceRadiusKm} km`,
+      result: { technicianId, serviceRadiusKm, previousServiceRadiusKm: before },
+    });
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({ success: false, message: error.message, result: {} });
+  }
+};
