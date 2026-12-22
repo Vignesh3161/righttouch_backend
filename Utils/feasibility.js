@@ -229,6 +229,19 @@ export const scheduleChainFeasible = ({
     .filter((job) => job?.scheduledAt)
     .sort((a, b) => new Date(a.scheduledAt).getTime() - new Date(b.scheduledAt).getTime());
 
+  // A candidate-only schedule chain needs no travel math: the fixed-slot
+  // conflict check above is the authoritative gate. This lets scheduled offers
+  // reach technicians without a live GPS/base location while still rejecting
+  // any real multi-appointment travel conflict when an origin is available.
+  if (!technicianLocation && jobs.length <= 1 && !activeJob) {
+    return {
+      feasible: true,
+      projectedArrival: null,
+      slackMinutes: null,
+      reason: "schedule_chain_feasible",
+    };
+  }
+
   let cursor = new Date(now).getTime();
   let location = technicianLocation;
   const travelOpts = {

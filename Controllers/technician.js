@@ -29,7 +29,7 @@ import { getDekForKycDoc, decryptBankDetails } from "../Utils/kycFieldCrypto.js"
 import { maskAccount } from "../Utils/kycPrivacy.js";
 import { writeAuditLog } from "../Utils/audit.js";
 import { assertNoUnreviewedSkillAdds } from "../Services/skillRequestService.js";
-import { getAllowedDistrictIds, getAllowedZoneIds } from "../Services/technicianEligibilityService.js";
+import { getAllowedDistrictIds, getAllowedZoneIds, getTechnicianCoverageState } from "../Services/technicianEligibilityService.js";
 import {
   assertTechnicianInAdminDistrict,
   buildTechnicianDistrictFilter,
@@ -375,9 +375,13 @@ const enrichAndEnforceTechniciansBatch = async (technicians = [], { includeFullB
         preloadedKyc: kyc,
         hasPreloadedKyc: true,
       });
+      const coverage = getTechnicianCoverageState(enforced);
       return {
         ...enforced,
-        coveragePending: !(enforced.enabledDistrictIds || []).some(Boolean),
+        coveragePending: coverage.coveragePending,
+        coverageStatus: coverage.status,
+        allowedDistrictCount: coverage.allowedDistrictCount,
+        allowedZoneCount: coverage.allowedZoneCount,
       };
     })
   );
@@ -1630,11 +1634,18 @@ export const getTechnicianById = async (req, res) => {
       includeFullBank: Boolean(isSelf) || viewerRole === "Owner",
     });
     const enforcedTechnician = await enforceOnlinePrerequisites(enrichedTechnician);
+    const coverage = getTechnicianCoverageState(enforcedTechnician);
 
     return res.status(200).json({
       success: true,
       message: "Technician fetched successfully",
-      result: enforcedTechnician,
+      result: {
+        ...enforcedTechnician,
+        coveragePending: coverage.coveragePending,
+        coverageStatus: coverage.status,
+        allowedDistrictCount: coverage.allowedDistrictCount,
+        allowedZoneCount: coverage.allowedZoneCount,
+      },
     });
   } catch (error) {
     return res.status(error.statusCode || 500).json({
@@ -1681,11 +1692,20 @@ export const getMyTechnician = async (req, res) => {
       includeFullBank: true,
     });
     const enforcedTechnician = await enforceOnlinePrerequisites(enrichedTechnician);
+    const coverage = getTechnicianCoverageState(enforcedTechnician);
 
     return res.status(200).json({
       success: true,
       message: "Technician fetched successfully",
-      result: enforcedTechnician,
+      result: {
+        ...enforcedTechnician,
+        coveragePending: coverage.coveragePending,
+        coverageStatus: coverage.status,
+        allowedDistrictCount: coverage.allowedDistrictCount,
+        allowedZoneCount: coverage.allowedZoneCount,
+        allowedDistrictIds: coverage.allowedDistrictIds,
+        allowedZoneIds: coverage.allowedZoneIds,
+      },
     });
   } catch (error) {
     return res.status(error.statusCode || 500).json({

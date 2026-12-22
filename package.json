@@ -15,6 +15,7 @@
     "backfill:product-booking-keys": "node scripts/backfillProductBookingKeys.js",
     "backfill:product-booking-districts": "node scripts/backfillProductBookingDistricts.js",
     "backfill:scheduled-slots": "node scripts/backfillScheduledSlots.js",
+    "sync:district-boundaries": "node scripts/syncDistrictBoundaries.js",
     "migrate:product-carts": "node scripts/migrateProductCartToQuoteRequests.js",
     "seed:detailed-catalog": "node scripts/seedDetailedCatalog.js",
     "create:owner": "node scripts/createOwner.js",

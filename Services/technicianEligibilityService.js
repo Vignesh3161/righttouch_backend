@@ -45,6 +45,27 @@ export const getAllowedZoneIds = (tech) => {
   return Array.from(new Set(ids.filter(Boolean)));
 };
 
+/**
+ * Canonical dispatch-coverage state. A technician can only receive jobs when
+ * admin has granted at least one district AND at least one active zone; the
+ * registration primary district/zone is metadata and never counts.
+ */
+export const getTechnicianCoverageState = (tech) => {
+  const allowedDistrictIds = getAllowedDistrictIds(tech);
+  const allowedZoneIds = getAllowedZoneIds(tech);
+  const coveragePending = allowedDistrictIds.length === 0 || allowedZoneIds.length === 0;
+  return {
+    coveragePending,
+    status: coveragePending ? "COVERAGE_PENDING" : "COVERAGE_ACTIVE",
+    allowedDistrictIds,
+    allowedZoneIds,
+    allowedDistrictCount: allowedDistrictIds.length,
+    allowedZoneCount: allowedZoneIds.length,
+    missingDistricts: allowedDistrictIds.length === 0,
+    missingZones: allowedZoneIds.length === 0,
+  };
+};
+
 /** Registration/current zones (display only — not permission). */
 export const getRegistrationZoneIds = (tech) => {
   if (!tech) return [];
@@ -374,7 +395,8 @@ export const evaluateTechnicianEligibility = async ({
   const origin = getTechnicianOrigin(tech, booking.bookingType);
   details.originSource = origin?.source || null;
   if (isScheduled) {
-    details.validGps = Boolean(origin);
+    // Scheduled eligibility is area/skill based; GPS presence is never a gate.
+    details.validGps = true;
     details.gpsFresh = true;
     details.gpsReason = origin ? "SCHEDULED_ORIGIN" : "SCHEDULED_AREA_PERMISSION_ONLY";
     details.gpsAgeSeconds = null;
@@ -414,7 +436,11 @@ export const evaluateTechnicianEligibility = async ({
   }
 
   // 9. CURRENT PHYSICAL GPS DISTRICT MATCH (instant only)
-  if (!isScheduled && details.validGps && targetDistrictId) {
+  // Scheduled work is not physically restricted by live GPS district; report
+  // the gate as not applicable (true) so eligibility details stay coherent.
+  if (isScheduled) {
+    details.currentDistrictMatch = true;
+  } else if (details.validGps && targetDistrictId) {
     const { match, currentDistrictId } = shared.currentDistrictCheck ||
       await checkCurrentDistrictMatch(tech, targetDistrictId, shared.techGeoCache);
     details.currentDistrictMatch = match;

@@ -1114,6 +1114,11 @@ export const getBookingSchedule = async (req, res) => {
               availability = {
                 enabled: true,
                 available: false,
+                areaUnavailable: true,
+                code: zoneCheck.code || "SERVICE_NOT_AVAILABLE",
+                message:
+                  zoneCheck.error ||
+                  "Service unavailable in this area. This service is currently not available at the selected address.",
                 reason: zoneCheck.reason || "SERVICE_NOT_AVAILABLE",
                 days: {},
               };
