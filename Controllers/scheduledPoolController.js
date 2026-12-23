@@ -23,6 +23,8 @@ import { ensureTechnician } from "../Utils/ensureTechnician.js";
 import { writeAuditLog } from "../Utils/audit.js";
 import mongoose from "mongoose";
 import ServiceBooking from "../Schemas/ServiceBooking.js";
+import TechnicianProfile from "../Schemas/TechnicianProfile.js";
+import { getTechnicianCoverageState } from "../Services/technicianEligibilityService.js";
 import {
   assertDistrictInScope,
   resolveScopedDistrictIds,
@@ -58,6 +60,17 @@ export const technicianListScheduledPool = async (req, res) => {
   try {
     ensureTechnician(req);
     const technicianProfileId = req.user.technicianProfileId;
+    const coverageProfile = await TechnicianProfile.findById(technicianProfileId)
+      .select("enabledDistrictIds allowedCityIds enabledCityZoneIds")
+      .lean();
+    const coverage = getTechnicianCoverageState(coverageProfile);
+    const coverageMeta = {
+      coveragePending: coverage.coveragePending,
+      coverageStatus: coverage.status,
+      allowedDistrictCount: coverage.allowedDistrictCount,
+      allowedZoneCount: coverage.allowedZoneCount,
+    };
+
     const activation = await checkTechnicianActivation(technicianProfileId);
     if (!activation.isActive) {
       // A pending / inactive account is a normal state, not a permission
@@ -68,7 +81,28 @@ export const technicianListScheduledPool = async (req, res) => {
         success: true,
         message: activation.message,
         result: [],
-        meta: { blocked: true, reason: "ACCOUNT_NOT_ACTIVE" },
+        meta: {
+          blocked: true,
+          reason: "ACCOUNT_NOT_ACTIVE",
+          message: activation.message,
+          ...coverageMeta,
+        },
+      });
+    }
+
+    if (coverage.coveragePending) {
+      const message =
+        "Your service area coverage is pending. Please contact support to enable your district and zone before receiving jobs.";
+      return res.status(200).json({
+        success: true,
+        message,
+        result: [],
+        meta: {
+          blocked: true,
+          reason: "COVERAGE_PENDING",
+          message,
+          ...coverageMeta,
+        },
       });
     }
 
@@ -79,6 +113,12 @@ export const technicianListScheduledPool = async (req, res) => {
         ? "Scheduled pool jobs fetched successfully"
         : "No scheduled pool jobs are available right now.",
       result: jobs,
+      meta: {
+        blocked: false,
+        reason: null,
+        message: null,
+        ...coverageMeta,
+      },
     });
   } catch (error) {
     return sendError(res, error, "Failed to fetch scheduled pool jobs");

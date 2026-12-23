@@ -53,6 +53,13 @@ const envInt = (name, fallback, min, max) => {
 
 const MATCH_CANDIDATE_LIMIT = envInt("MATCH_CANDIDATE_LIMIT", 100, 1, 500);
 const MATCH_EVAL_CONCURRENCY = envInt("MATCH_EVAL_CONCURRENCY", 10, 1, 50);
+const MATCH_DEBUG_LOGS = ["1", "true", "yes", "on"].includes(
+  String(process.env.MATCH_DEBUG_LOGS || process.env.MATCH_DEBUG || "").trim().toLowerCase()
+);
+const matchDebugLog = (...args) => {
+  if (!MATCH_DEBUG_LOGS) return;
+  console.log("[MATCH_DEBUG]", ...args);
+};
 
 // 🌊 NEAREST-FIRST OFFER WAVES (instant bookings only). OFF unless
 // DISPATCH_WAVES_ENABLED=true, so default behaviour is unchanged.
@@ -644,7 +651,7 @@ export const broadcastPendingJobsToTechnician = async (technicianProfileId, io, 
     let eligibleBookings = await ServiceBooking.find(bookingQuery);
 
     if (eligibleBookings.length === 0) {
-      console.log(`🔍 [TECH LOCATION SCAN] Tech ${technicianProfileId} at [${lng}, ${lat}] scanned jobs within 10 km radius: 0 matching jobs found.`);
+      console.log(`🔍 [TECH LOCATION SCAN] Tech ${technicianProfileId} at [${lng}, ${lat}] scanned jobs within ${(techEffectiveRadiusM / 1000).toFixed(1)} km radius: 0 matching jobs found.`);
       try {
         const unassignedSample = await ServiceBooking.find({
           technicianId: null,
@@ -657,8 +664,8 @@ export const broadcastPendingJobsToTechnician = async (technicianProfileId, io, 
           for (const ub of unassignedSample) {
             const uCoords = ub.location.coordinates;
             const d = haversineMeters({ latitude: lat, longitude: lng }, { latitude: uCoords[1], longitude: uCoords[0] });
-            const status = d <= 10000 ? "✅ WITHIN" : "❌ EXCEEDS";
-            console.log(`      • Booking ${ub._id}: Customer GPS [${uCoords[0]}, ${uCoords[1]}] | Distance: ${(d / 1000).toFixed(2)} km (${Math.round(d)}m) -> ${status} 10 km radius limit`);
+            const status = d <= techEffectiveRadiusM ? "✅ WITHIN" : "❌ EXCEEDS";
+            console.log(`      • Booking ${ub._id}: Customer GPS [${uCoords[0]}, ${uCoords[1]}] | Distance: ${(d / 1000).toFixed(2)} km (${Math.round(d)}m) -> ${status} ${(techEffectiveRadiusM / 1000).toFixed(1)} km radius limit`);
           }
         }
       } catch (e) {}

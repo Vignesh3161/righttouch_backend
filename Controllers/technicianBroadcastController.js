@@ -5,7 +5,7 @@ import TechnicianProfile from "../Schemas/TechnicianProfile.js";
 import TechnicianBookingOffer from "../Schemas/TechnicianBookingOffer.js";
 import User from "../Schemas/User.js";
 import { notifyCustomerJobAccepted, notifyJobTaken, emitJobsChanged, notifyTechnicianWithFallback } from "../Utils/sendNotification.js";
-import { fetchTechnicianJobsInternal } from "../Utils/technicianJobFetch.js";
+import { fetchTechnicianJobsFeed } from "../Utils/technicianJobFetch.js";
 import { ensureTechnician } from "../Utils/ensureTechnician.js";
 import { checkTechnicianActivation } from "../Utils/technicianActivation.js";
 import { evaluateJobFeasibility, loadCommittedQueues } from "../Utils/technicianMatching.js";
@@ -29,26 +29,18 @@ export const getMyJobs = async (req, res) => {
     ensureTechnician(req);
     const technicianProfileId = req.user.technicianProfileId;
 
-    // 1. Check if technician is Online
-    const techProfile = await TechnicianProfile.findById(technicianProfileId).select("availability.isOnline");
-    if (!techProfile?.availability?.isOnline) {
+    // Canonical feed fetch: activation, offline, coverage and GPS gates all
+    // return explicit meta so the client can distinguish "no jobs" from
+    // "coverage pending" / "offline" / "location required".
+    const { jobs, meta } = await fetchTechnicianJobsFeed(technicianProfileId);
+    if (meta.blocked) {
       return res.status(200).json({
         success: true,
-        message: "You are currently offline. Please go online to see and accept new jobs.",
-        result: []
+        message: meta.message || "No new jobs available right now.",
+        result: [],
+        meta,
       });
     }
-
-    // 2. While the technician is on a job, fetchTechnicianJobsInternal hides
-    // instant offers and keeps scheduled ones.
-
-    // 3. Check Activation Status (KYC, Training, etc.)
-    const activation = await checkTechnicianActivation(technicianProfileId);
-    if (!activation.isActive) {
-      return res.status(200).json({ success: true, message: activation.message, result: [] });
-    }
-
-    const jobs = await fetchTechnicianJobsInternal(technicianProfileId);
 
     // 📑 Instant vs Scheduled feed separation. The client can request
     // `?type=instant` or `?type=schedule`; default returns both for
@@ -73,10 +65,11 @@ export const getMyJobs = async (req, res) => {
       };
     });
 
-    return res.status(200).json({ 
-      success: true, 
-      message: filteredJobs.length > 0 ? "Live jobs fetched successfully" : "No new jobs available in your area right now.", 
-      result: filteredJobs 
+    return res.status(200).json({
+      success: true,
+      message: filteredJobs.length > 0 ? "Live jobs fetched successfully" : "No new jobs available in your area right now.",
+      result: filteredJobs,
+      meta,
     });
   } catch (err) {
     console.error("getMyJobs Error:", err);

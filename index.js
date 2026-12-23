@@ -498,19 +498,32 @@ io.on(SOCKET_EVENTS.CONNECTION, (socket) => {
       }
 
       const since = Number(payload?.since) || 0;
-      if (since >= latestVersion && latestVersion > 0) {
+      const forceRefresh = payload?.forceRefresh === true;
+      if (!forceRefresh && since >= latestVersion && latestVersion > 0) {
         // NOTHING CHANGED — no heavy query, no emit. The ack tells the client
         // to back off; clients should prefer the technician:jobs_changed push
         // and call get_jobs only when the push fires (or on connect/foreground).
         return ack?.({ success: true, unchanged: true, count: 0, latestVersion });
       }
 
-      const jobs = await fetchTechnicianJobsInternal(techProfileId);
-      // Emit the list ONLY when something actually changed.
-      socket.emit(SOCKET_EVENTS.TECH_JOBS_LIST, jobs);
+      const { jobs, meta } = await fetchTechnicianJobsFeed(techProfileId);
+      // Structured payload keeps older clients working (they read `jobs` from
+      // a map) while exposing explicit blocked/coverage metadata to new ones.
+      socket.emit(SOCKET_EVENTS.TECH_JOBS_LIST, {
+        jobs,
+        meta,
+        latestVersion,
+        forceRefresh,
+      });
 
       // ✅ ACK support
-      ack?.({ success: true, unchanged: false, count: jobs.length, latestVersion });
+      ack?.({
+        success: true,
+        unchanged: false,
+        count: jobs.length,
+        latestVersion,
+        meta,
+      });
     } catch (err) {
       console.error("Socket Get Jobs Error:", err.message);
       ack?.({ success: false, message: err.message });
@@ -598,7 +611,7 @@ realtimeNs.on(SOCKET_EVENTS.CONNECTION, (socket) => {
 });
 
 import { handleLocationUpdate } from "./Utils/technicianLocation.js";
-import { fetchTechnicianJobsInternal } from "./Utils/technicianJobFetch.js";
+import { fetchTechnicianJobsFeed } from "./Utils/technicianJobFetch.js";
 import { initBookingCrons } from "./Utils/bookingCron.js";
 import { initPaymentCrons } from "./Utils/paymentCrons.js";
 import { validateFcmConfig } from "./Utils/firebase.js";

@@ -34,7 +34,8 @@ const attachCachedServices = async (bookings) => {
     }
 };
 import { resolveOperationalCityFromCoordinates } from "./technicianMatching.js";
-import { evaluateTechnicianEligibility } from "../Services/technicianEligibilityService.js";
+import { evaluateTechnicianEligibility, getTechnicianCoverageState } from "../Services/technicianEligibilityService.js";
+import { checkTechnicianActivation } from "./technicianActivation.js";
 import { getGpsState } from "./locationConfig.js";
 import { getTechLastPing } from "./technicianGeo.js";
 import { bookingDeadlineFilter } from "./bookingStatus.js";
@@ -45,32 +46,65 @@ import {
 } from "./jobPayload.js";
 
 /**
- * Internal logic to fetch jobs for a technician (shared by Controller and Socket)
- * Enforces strict current distance (<= 10km), service availability, and fresh GPS.
- * Uses unified eligibility engine for consistency with broadcast/accept.
+ * Canonical technician job-feed fetch shared by REST (`my-jobs`) and Socket.IO
+ * (`technician:get_jobs`). Returns both the job DTOs and explicit feed metadata
+ * so clients can distinguish an empty area from ACCOUNT_OFFLINE /
+ * ACCOUNT_NOT_ACTIVE / COVERAGE_PENDING / LOCATION_REQUIRED.
  */
-export const fetchTechnicianJobsInternal = async (technicianProfileId) => {
+export const fetchTechnicianJobsFeed = async (technicianProfileId) => {
     const techId = new mongoose.Types.ObjectId(technicianProfileId);
 
-    // 1. Busy check: current work and accepted instant jobs hide instant offers.
-    const activeJob = await ServiceBooking.findOne({
-        technicianId: techId,
-        $or: [
-            { status: { $in: ["on_the_way", "reached", "in_progress"] } },
-            { status: { $in: ["accepted", "ACCEPTED"] }, bookingType: "instant" },
-        ],
-    }).select("_id status bookingType");
-
-    // 2. Fetch current technician profile and state
+    // 1. Fetch current technician profile and state
     const technician = await TechnicianProfile.findById(technicianProfileId)
         .select("location locationUpdatedAt serviceBaseLocation availability notificationPreferences workStatus profileComplete trainingCompleted primaryDistrictId primaryCityId enabledDistrictIds allowedCityIds enabledCityZoneIds skills serviceRadiusKm")
         .lean();
 
-    if (!technician || technician.workStatus !== "approved" || !technician.availability?.isOnline) {
-        return [];
+    const coverage = getTechnicianCoverageState(technician);
+    const baseMeta = {
+        blocked: false,
+        reason: null,
+        message: null,
+        coveragePending: coverage.coveragePending,
+        coverageStatus: coverage.status,
+        allowedDistrictCount: coverage.allowedDistrictCount,
+        allowedZoneCount: coverage.allowedZoneCount,
+    };
+    const blockedFeed = (reason, message, extra = {}) => ({
+        jobs: [],
+        meta: {
+            ...baseMeta,
+            blocked: true,
+            reason,
+            message,
+            ...extra,
+        },
+    });
+
+    if (!technician) {
+        return blockedFeed("ACCOUNT_NOT_ACTIVE", "Technician profile not found");
     }
 
-    // 3. Location validity & freshness gate (<= 90s for fetch).
+    const activation = await checkTechnicianActivation(technicianProfileId);
+    if (!activation.isActive) {
+        return blockedFeed("ACCOUNT_NOT_ACTIVE", activation.message || "Your account is not active yet.");
+    }
+
+    if (!technician.availability?.isOnline) {
+        return blockedFeed(
+            "ACCOUNT_OFFLINE",
+            "You are currently offline. Please go online to see and accept new jobs."
+        );
+    }
+
+    if (coverage.coveragePending) {
+        return blockedFeed(
+            "COVERAGE_PENDING",
+            "Your service area coverage is pending. Please contact support to enable your district and zone before receiving jobs.",
+            { coveragePending: true, coverageStatus: "COVERAGE_PENDING" }
+        );
+    }
+
+    // 2. Location validity & freshness gate (<= 90s for fetch).
     // A stable service base location is enough for scheduled offers; instant
     // offers are still filtered per-booking by the eligibility engine.
     let fetchRedisPing = null; // set only when the GPS gate below read it
@@ -83,7 +117,10 @@ export const fetchTechnicianJobsInternal = async (technicianProfileId) => {
         const techCoords = technician.location?.coordinates;
         if (!Array.isArray(techCoords) || techCoords.length < 2 || !Number.isFinite(techCoords[0]) || !Number.isFinite(techCoords[1])) {
             console.log(`[fetchJobsInternal] Tech ${technicianProfileId} has invalid/missing GPS coordinates. Hiding jobs.`);
-            return [];
+            return blockedFeed(
+                "LOCATION_REQUIRED",
+                "Turn on location access so we can find jobs near you."
+            );
         }
 
         const redisPingMs = await getTechLastPing(technicianProfileId);
@@ -91,13 +128,28 @@ export const fetchTechnicianJobsInternal = async (technicianProfileId) => {
         const gps = getGpsState(technician, "FETCH", redisPingMs);
         if (!gps.valid) {
             console.log(`[fetchJobsInternal] Tech ${technicianProfileId} has invalid/missing GPS coordinates. Hiding jobs.`);
-            return [];
+            return blockedFeed(
+                "LOCATION_REQUIRED",
+                "Turn on location access so we can find jobs near you."
+            );
         }
         if (!gps.fresh) {
             console.log(`[fetchJobsInternal] Tech ${technicianProfileId} GPS is stale or missing timestamp (${technician.locationUpdatedAt || "none"}, reason=${gps.reason}, age=${gps.ageSeconds}s, threshold=${gps.thresholdSeconds}s). Hiding jobs.`);
-            return [];
+            return blockedFeed(
+                "LOCATION_REQUIRED",
+                "Your location is out of date. Refresh your GPS to see nearby jobs."
+            );
         }
     }
+
+    // 3. Busy check: current work and accepted instant jobs hide instant offers.
+    const activeJob = await ServiceBooking.findOne({
+        technicianId: techId,
+        $or: [
+            { status: { $in: ["on_the_way", "reached", "in_progress"] } },
+            { status: { $in: ["accepted", "ACCEPTED"] }, bookingType: "instant" },
+        ],
+    }).select("_id status bookingType");
 
     const kyc = await TechnicianKyc.findOne({ technicianId: techId })
         .select("verificationStatus bankVerified bankVerificationStatus kycVerified")
@@ -113,7 +165,7 @@ export const fetchTechnicianJobsInternal = async (technicianProfileId) => {
         ]
     }).select("bookingId createdAt expiresAt version").lean();
 
-    if (!broadcasts.length) return [];
+    if (!broadcasts.length) return { jobs: [], meta: baseMeta };
 
     const now = new Date();
     const activeSlots = await TechnicianSlot.find({
@@ -258,12 +310,21 @@ export const fetchTechnicianJobsInternal = async (technicianProfileId) => {
     }
 
     if (validJobs.length > 0) {
-        console.log(`[fetchJobsInternal] ✅ Found ${validJobs.length} eligible job(s) within 10km radius for tech ${techId}:`);
+        console.log(`[fetchJobsInternal] ✅ Found ${validJobs.length} eligible job(s) for tech ${techId}:`);
         validJobs.forEach((job, idx) => {
-            console.log(`   📍 Job [${idx + 1}]: ID ${job.bookingId} (${job.serviceName}) | Distance: ${job.distanceStr} (Radius: 10 km limit)`);
+            console.log(`   📍 Job [${idx + 1}]: ID ${job.bookingId} (${job.serviceName}) | Distance: ${job.distanceStr} (Radius: ${job.jobRadiusKm} km limit)`);
         });
     } else {
-        console.log(`[fetchJobsInternal] Returning 0 eligible jobs within 10km for tech ${techId}`);
+        console.log(`[fetchJobsInternal] Returning 0 eligible jobs for tech ${techId}`);
     }
-    return validJobs;
+    return { jobs: validJobs, meta: baseMeta };
+};
+
+/**
+ * Backward-compatible list-only wrapper. Prefer fetchTechnicianJobsFeed when
+ * callers need the blocked/coverage metadata.
+ */
+export const fetchTechnicianJobsInternal = async (technicianProfileId) => {
+    const { jobs } = await fetchTechnicianJobsFeed(technicianProfileId);
+    return jobs;
 };
