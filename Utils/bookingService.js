@@ -131,8 +131,8 @@ export const resolveServiceZoneAvailability = async ({
  *             timezone: string|null, scheduledDateLocal: string|null,
  *             scheduledTimeLocal: string|null, error?: string }}
  */
-export const resolveScheduleInput = (body, { now = new Date() } = {}) =>
-  normalizeScheduleRequest(body, { now });
+export const resolveScheduleInput = (body, { now = new Date(), allowToday = false } = {}) =>
+  normalizeScheduleRequest(body, { now, allowToday });
 
 /**
  * Compute autoCancelAt from the canonical rules:

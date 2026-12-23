@@ -231,12 +231,18 @@ export const generateScheduleDays = (now = new Date(), tz = BUSINESS_TIMEZONE) =
 
 /**
  * Slot availability window for booking creation:
- * { from: tomorrowStartUtc, to: lastBookableDayEndUtc }
+ * { from: tomorrowStartUtc (or todayStartUtc when allowToday), to: lastBookableDayEndUtc }
  */
-export const scheduleBookingWindow = (now = new Date(), tz = BUSINESS_TIMEZONE) => {
+export const scheduleBookingWindow = (
+  now = new Date(),
+  tz = BUSINESS_TIMEZONE,
+  { allowToday = false } = {}
+) => {
   const todayStart = startOfBusinessDayUtc(now, tz);
   const scheduleDays = getScheduleDaysCount();
-  const from = new Date(todayStart.getTime() + 24 * 60 * 60 * 1000);
+  const from = allowToday
+    ? todayStart
+    : new Date(todayStart.getTime() + 24 * 60 * 60 * 1000);
   const lastDayStart = new Date(todayStart.getTime() + scheduleDays * 24 * 60 * 60 * 1000);
   const to = new Date(lastDayStart.getTime() + 23 * 60 * 60 * 1000 + 59 * 60 * 1000 + 59 * 1000 + 999);
   return { from, to };
@@ -306,7 +312,7 @@ export const getSlotWindow = (localDate, slotValue, tz = BUSINESS_TIMEZONE) => {
 export const validateSlot = (
   scheduledDate,
   scheduledTime,
-  { now = new Date(), timezone = BUSINESS_TIMEZONE, minLeadMinutes = 30 } = {}
+  { now = new Date(), timezone = BUSINESS_TIMEZONE, minLeadMinutes = 30, allowToday = false } = {}
 ) => {
   if (!scheduledDate || !scheduledTime) {
     return { valid: false, error: "scheduledDate and scheduledTime are required" };
@@ -322,7 +328,7 @@ export const validateSlot = (
     return { valid: false, error: "Invalid scheduledDate or scheduledTime format" };
   }
 
-  const { from, to } = scheduleBookingWindow(now, timezone);
+  const { from, to } = scheduleBookingWindow(now, timezone, { allowToday });
   if (scheduledAt < from || scheduledAt > to) {
     return {
       valid: false,
@@ -350,13 +356,13 @@ export const validateSlot = (
  */
 export const validateScheduledAtUtc = (
   scheduledAt,
-  { now = new Date(), timezone = BUSINESS_TIMEZONE, minLeadMinutes = 30 } = {}
+  { now = new Date(), timezone = BUSINESS_TIMEZONE, minLeadMinutes = 30, allowToday = false } = {}
 ) => {
   const date = new Date(scheduledAt);
   if (isNaN(date.getTime())) {
     return { valid: false, error: "Invalid scheduledAt" };
   }
-  const { from, to } = scheduleBookingWindow(now, timezone);
+  const { from, to } = scheduleBookingWindow(now, timezone, { allowToday });
   if (date < from || date > to) {
     return {
       valid: false,

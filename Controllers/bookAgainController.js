@@ -17,13 +17,62 @@ import {
   findBookingByIdempotencyKeyWithRetry,
   isDuplicateKeyError,
 } from "../Utils/bookingService.js";
-import { validateScheduledAtUtc } from "../Utils/slots.js";
+import { BUSINESS_TIMEZONE } from "../Utils/slots.js";
 import { refreshSlotConfigIfStale } from "../Utils/slotConfig.js";
 import { getGstConfig, refreshGstConfigIfStale } from "../Utils/gstConfig.js";
 import { getScheduledPoolConfig } from "../Utils/scheduledPoolConfig.js";
 import { prepareScheduledBooking } from "../Services/slotCapacityService.js";
 import { assertCustomerCanBook } from "../Services/strikeService.js";
 
+export const resolveRebookSchedule = (body = {}, previousBookingType = "instant", { now = new Date() } = {}) => {
+  const hasExplicitType =
+    body?.bookingType !== undefined &&
+    body?.bookingType !== null &&
+    String(body.bookingType).trim() !== "";
+  const rawType = hasExplicitType
+    ? String(body.bookingType).trim().toLowerCase()
+    : String(previousBookingType || "instant").trim().toLowerCase();
+
+  const isScheduled = rawType === "scheduled" || rawType === "schedule";
+  const isInstant = rawType === "instant" || rawType === "now" || rawType === "immediate";
+
+  if (!isScheduled && !isInstant) {
+    return {
+      error: "Invalid bookingType. Must be 'instant' or 'scheduled'",
+      errorCode: "INVALID_BOOKING_TYPE",
+    };
+  }
+
+  if (!isScheduled) {
+    return {
+      bookingType: "instant",
+      scheduledAt: null,
+      timezone: null,
+      scheduledDateLocal: null,
+      scheduledTimeLocal: null,
+    };
+  }
+
+  const { scheduledDate, scheduledTime, scheduledAt } = body || {};
+
+  if (scheduledDate && scheduledTime) {
+    return resolveScheduleInput(
+      { bookingType: "scheduled", scheduledDate, scheduledTime },
+      { now, allowToday: true }
+    );
+  }
+  if (scheduledAt) {
+    return resolveScheduleInput(
+      { bookingType: "scheduled", scheduledAt },
+      { now, allowToday: true }
+    );
+  }
+  return {
+    bookingType: "schedule",
+    error: "scheduledDate (YYYY-MM-DD) and scheduledTime (HH:MM) are required for scheduled rebooking",
+    errorCode: "SCHEDULE_SELECTION_REQUIRED",
+  };
+};
 const toFiniteNumber = (val) => {
   if (val === null || val === undefined || val === "") return null;
   const num = Number(val);
@@ -371,44 +420,16 @@ export const rebookService = async (req, res) => {
     const techAmt = paiseToRupees(snapshot.technicianAmountPaise);
 
     // ⏰ Determine Booking Type & Schedule Timing (timezone-safe, shared utility)
-    const bookingTypeInput = req.body?.bookingType || previousBooking.bookingType;
-    const isScheduled = bookingTypeInput === "scheduled" || bookingTypeInput === "schedule";
-
-    let schedule;
-    if (isScheduled) {
-      const { scheduledDate, scheduledTime, scheduledAt } = req.body;
-
-      if (scheduledDate && scheduledTime) {
-        schedule = resolveScheduleInput({ bookingType: "scheduled", scheduledDate, scheduledTime });
-      } else if (scheduledAt) {
-        const check = validateScheduledAtUtc(new Date(scheduledAt));
-        schedule = check.valid
-          ? {
-              bookingType: "schedule",
-              scheduledAt: check.scheduledAt,
-              timezone: check.timezone,
-              scheduledDateLocal: check.scheduledDateLocal,
-              scheduledTimeLocal: check.scheduledTimeLocal,
-            }
-          : { bookingType: "schedule", error: check.error };
-      } else {
-        return res.status(400).json({
-          success: false,
-          message: "scheduledDate (YYYY-MM-DD) and scheduledTime (HH:MM) are required for scheduled rebooking",
-          result: {},
-        });
-      }
-
-      if (schedule.error) {
-        return res.status(400).json({
-          success: false,
-          message: schedule.error,
-          result: {},
-        });
-      }
-    } else {
-      schedule = { bookingType: "instant", scheduledAt: null, timezone: null, scheduledDateLocal: null, scheduledTimeLocal: null };
+    const schedule = resolveRebookSchedule(req.body, previousBooking.bookingType);
+    if (schedule.error) {
+      return res.status(400).json({
+        success: false,
+        message: schedule.error,
+        code: schedule.errorCode || "INVALID_SCHEDULE",
+        result: {},
+      });
     }
+    const isScheduled = schedule.bookingType === "schedule";
 
     // 📍 Location Resolution (Use body overrides if provided, else fallback to previous booking address)
     const overrideAddressId = typeof req.body?.addressId === "string" ? req.body.addressId.trim() : req.body?.addressId;
@@ -596,7 +617,7 @@ export const rebookService = async (req, res) => {
     const broadcastResult = await broadcastCreatedBooking(newBooking._id, req.io);
 
     const message = isScheduled
-      ? `Rebooked successfully! Scheduled for ${schedule.scheduledAt.toLocaleString("en-IN", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", hour12: true })}`
+      ? `Rebooked successfully! Scheduled for ${schedule.scheduledAt.toLocaleString("en-IN", { timeZone: BUSINESS_TIMEZONE, day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", hour12: true })}`
       : (broadcastResult.count > 0 ? "Booking recreated & broadcasted to nearby technicians" : "Booking recreated (no technicians available in range)");
 
     return res.status(201).json({

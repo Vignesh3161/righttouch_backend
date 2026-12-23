@@ -148,12 +148,14 @@ const allowedDayFor = (day, month, now) => {
   );
 };
 
-const resolveDisplayDate = (rawValue, now) => {
+const resolveDisplayDate = (rawValue, now, { allowToday = false } = {}) => {
   let text = asString(rawValue);
   if (!text) return null;
   const lower = text.toLowerCase();
 
-  if (/\btoday\b/.test(lower)) return null;
+  if (/\btoday\b/.test(lower)) {
+    return allowToday ? localDateInBusinessTimezone(now, BUSINESS_TIMEZONE) : null;
+  }
   if (/\bday\s+after\s+tomorrow\b/.test(lower) || /\bafter\s+tomorrow\b/.test(lower)) {
     return generateScheduleDays(now, BUSINESS_TIMEZONE)[1]?.fullDate || null;
   }
@@ -260,8 +262,8 @@ const extractDateText = (rawValue) => {
     .replace(/^[,\s]+|[,\s]+$/g, "");
 };
 
-const buildFromDateAndTime = (dateValue, timeValue, now, source) => {
-  const isoDate = resolveDisplayDate(dateValue, now);
+const buildFromDateAndTime = (dateValue, timeValue, now, source, { allowToday = false } = {}) => {
+  const isoDate = resolveDisplayDate(dateValue, now, { allowToday });
   if (!isoDate) {
     return errorResult(
       `Scheduled date must be one of the next ${getScheduleDaysCount()} bookable days`,
@@ -277,7 +279,7 @@ const buildFromDateAndTime = (dateValue, timeValue, now, source) => {
   if (!localAt) {
     return errorResult("Invalid scheduled date or time", "INVALID_SCHEDULE", source);
   }
-  const check = validateScheduledAtUtc(localAt, { now });
+  const check = validateScheduledAtUtc(localAt, { now, allowToday });
   if (!check.valid) {
     return errorResult(check.error, "INVALID_SCHEDULE", source);
   }
@@ -321,7 +323,10 @@ export const resolveCartItemSchedule = (
  * @returns canonical schedule object; includes `scheduleIntent` and
  *          `error`/`errorCode` on invalid scheduled requests.
  */
-export const normalizeScheduleRequest = (body = {}, { now = new Date() } = {}) => {
+export const normalizeScheduleRequest = (
+  body = {},
+  { now = new Date(), allowToday = false } = {}
+) => {
   const rawType = asString(body?.bookingType).toLowerCase();
   const instantType = ["instant", "now", "immediate"].includes(rawType);
   const scheduleType = ["schedule", "scheduled"].includes(rawType);
@@ -374,7 +379,7 @@ export const normalizeScheduleRequest = (body = {}, { now = new Date() } = {}) =
       const looksLikeIsoDateTime =
         /^\d{4}-\d{2}-\d{2}[T\s]\d{1,2}:\d{2}/.test(scheduledAtRaw);
       if (looksLikeIsoDateTime && !Number.isNaN(directDate.getTime())) {
-        const check = validateScheduledAtUtc(directDate, { now });
+        const check = validateScheduledAtUtc(directDate, { now, allowToday });
         if (!check.valid) {
           return errorResult(check.error, "INVALID_SCHEDULE", "scheduledAt");
         }
@@ -406,5 +411,5 @@ export const normalizeScheduleRequest = (body = {}, { now = new Date() } = {}) =
     );
   }
 
-  return buildFromDateAndTime(dateValue, timeValue, now, source);
+  return buildFromDateAndTime(dateValue, timeValue, now, source, { allowToday });
 };

@@ -9,6 +9,30 @@ import { SOCKET_EVENTS } from "./socketConstants.js";
 import sendSms from "./sendSMS.js";
 import TechnicianProfile from "../Schemas/TechnicianProfile.js";
 import User from "../Schemas/User.js";
+import { BUSINESS_TIMEZONE } from "./slots.js";
+
+/**
+ * Format a booking's scheduled start timestamp in the business timezone
+ * (Asia/Kolkata by default) so UTC server hosts never emit UTC clock times.
+ */
+export const formatReminderScheduleTime = (booking, tz = BUSINESS_TIMEZONE) => {
+    const effectiveTz = booking?.timezone || tz || "Asia/Kolkata";
+    if (booking?.scheduledAt) {
+        return new Date(booking.scheduledAt).toLocaleString("en-IN", {
+            timeZone: effectiveTz,
+            day: "2-digit",
+            month: "short",
+            year: "numeric",
+            hour: "2-digit",
+            minute: "2-digit",
+            hour12: true,
+        });
+    }
+    if (booking?.scheduledDateLocal && booking?.scheduledTimeLocal) {
+        return `${booking.scheduledDateLocal} ${booking.scheduledTimeLocal}`;
+    }
+    return "your scheduled time";
+};
 
 /**
  * Send a scheduled booking reminder to the assigned technician.
@@ -31,12 +55,7 @@ export const sendScheduledReminder = async (booking, type, io) => {
         const techPhone = techProfile?.userId?.mobileNumber || null;
 
         // Compose message based on type
-        const scheduledDate = booking.scheduledAt
-            ? new Date(booking.scheduledAt).toLocaleString("en-IN", {
-                day: "2-digit", month: "short", year: "numeric",
-                hour: "2-digit", minute: "2-digit", hour12: true,
-            })
-            : "your scheduled time";
+        const scheduledDate = formatReminderScheduleTime(booking);
 
         const messages = {
             h24: { title: "⏰ Reminder: Job Tomorrow", body: `Hi ${techName}, you have a scheduled job tomorrow at ${scheduledDate}. Please be prepared!` },
